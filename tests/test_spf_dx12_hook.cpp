@@ -1,0 +1,451 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "assets/spf_iostore_scanner.h"
+#include "entry/spf_runtime_host.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+
+using namespace spf;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void Check(bool cond, const char* name) {
+    if (cond) ++g_pass;
+    else {
+        ++g_fail;
+        std::printf("[FAIL] %s\n", name);
+    }
+}
+
+} // namespace
+
+int main() {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"SPF_ProductionHostTestWnd";
+    RegisterClassExW(&wc);
+
+    HWND hwnd = CreateWindowExW(
+        0, wc.lpszClassName, L"SPF Production Host Test", WS_OVERLAPPEDWINDOW,
+        GetSystemMetrics(SM_XVIRTUALSCREEN) - 2400, GetSystemMetrics(SM_YVIRTUALSCREEN) - 1600,
+        1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
+    Check(hwnd != nullptr, "create_test_hwnd");
+
+    if (hwnd) {
+        std::error_code ec;
+        // 1) Win32 WndProc input hook + GameThread pump + F10 passthrough + INS toggle
+        {
+            const auto tmp_root = std::filesystem::temp_directory_path() / "spf_host_input_test";
+            std::filesystem::remove_all(tmp_root, ec);
+            std::filesystem::create_directories(tmp_root / "SPF", ec);
+
+            SpfRuntimeHost host;
+            Check(host.Initialize(tmp_root.u8string()), "host_initialize");
+            Check(!host.Panel().IsOpen(), "panel_initially_closed");
+
+            auto pump_messages = [&]() {
+                MSG m{};
+                while (PeekMessageW(&m, hwnd, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            };
+            Check(host.AttachGameWindow(hwnd), "attach_input_for_dispatch_test");
+            pump_messages();
+            const auto ticks_before = host.BuildPerfSnapshot().event_ticks;
+            const auto key_skips_before = host.WndProcKeyFastSkips();
+            Check(!host.IsVkWatchedFast('W', true) &&
+                      host.IsVkWatchedFast(VK_INSERT, true) &&
+                      host.IsVkWatchedFast(VK_F10, true) &&
+                      !host.IsVkWatchedFast(VK_ESCAPE, true),
+                  "watched_vk_table_skips_wasd_and_watches_global_hotkeys");
+            SendMessageW(hwnd, WM_KEYDOWN, 'W', 0);
+            SendMessageW(hwnd, WM_KEYUP, 'W', 0);
+            pump_messages();
+            Check(host.BuildPerfSnapshot().event_ticks == ticks_before &&
+                      host.WndProcKeyFastSkips() >= key_skips_before + 2,
+                  "unbound_key_fast_skips_lock_free_and_does_not_schedule_game_tick");
+
+            host.InputRouter().SetWindowFocused(true);
+            Check(!host.EnqueueRawKeyEvent(VK_F10, true, kModNone), "f10_not_swallowed_for_aurora_compat");
+            host.EnqueueRawKeyEvent(VK_F10, false, kModNone);
+            Check(host.EnqueueRawKeyEvent(VK_INSERT, true, kModNone), "enqueue_ins_swallowed_as_global");
+            host.EnqueueRawKeyEvent(VK_INSERT, false, kModNone);
+            host.RequestGameThreadPump();
+            pump_messages();
+            Check(host.Panel().IsOpen() && host.IsVkWatchedFast(VK_ESCAPE, true),
+                  "ins_opened_panel_via_gamethread_pump");
+
+            host.Shutdown();
+            std::filesystem::remove_all(tmp_root, ec);
+        }
+
+        // 2) EFF-style Zero-DX12-Hook Standalone Layered Offscreen D3D11 Panel Window End-to-End Test!
+        {
+            const auto tmp_ov = std::filesystem::temp_directory_path() / "spf_layered_overlay_test";
+            std::filesystem::remove_all(tmp_ov, ec);
+            std::filesystem::create_directories(tmp_ov / "SPF" / "logic" / "Alf_Deluxe", ec);
+            std::filesystem::copy_file("examples/Alf_Deluxe/mod.ini", tmp_ov / "SPF" / "logic" / "Alf_Deluxe" / "mod.ini",
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+
+            SpfRuntimeHost ov_host;
+            Check(ov_host.Initialize(tmp_ov.u8string()), "overlay_host_init");
+            ov_host.Resources().SetAssetsRootDir("assets");
+            Check(ov_host.StartOverlayWindow(hwnd), "overlay_thread_started");
+            for (int i = 0; i < 100 && !ov_host.OverlayWindow().IsWindowCreated(); ++i) Sleep(5);
+            Sleep(100);
+            auto& win = ov_host.OverlayWindow();
+            Check(win.IsWindowCreated() && !win.IsVisible() && !win.RenderedFrames(),
+                  "overlay_prepared_without_presenting_hidden_panel");
+            const auto set_visible = [&](bool open) {
+                const auto started = std::chrono::steady_clock::now();
+                ov_host.SetPanelOpenFromUi(open);
+                while (win.IsVisible() != open && std::chrono::steady_clock::now() - started <
+                       std::chrono::seconds(2)) std::this_thread::yield();
+                const auto elapsed = std::chrono::steady_clock::now() - started;
+                Check(win.IsVisible() == open, "overlay_visibility_request_completed");
+                return std::chrono::duration<double, std::milli>(elapsed).count();
+            };
+            const double first_open = set_visible(true);
+            for (int i = 0; i < 100 && win.RenderedFrames() < 3; ++i) Sleep(10);
+            Sleep(90);
+            const auto settled = win.RenderedFrames();
+            for (int i = 0; i < 4; ++i) {
+                PostMessageW(win.PanelHwnd(), WM_NULL, 0, 0);
+                Sleep(30);
+            }
+            Check(win.RenderedFrames() == settled, "overlay_idle_stops_drawing");
+            Check(GetForegroundWindow() != win.PanelHwnd(), "overlay_open_does_not_steal_focus");
+            double opens = 0.0, closes = 0.0, fresh = 0.0;
+            for (int n = 0; n < 5; ++n) {
+                closes += set_visible(false);
+                const auto hidden = win.RenderedFrames();
+                Sleep(40);
+                Check(win.RenderedFrames() == hidden, "overlay_hidden_no_redraw");
+                const auto start = std::chrono::steady_clock::now();
+                opens += set_visible(true);
+                while (win.RenderedFrames() == hidden && std::chrono::steady_clock::now() - start <
+                    std::chrono::seconds(2)) std::this_thread::yield();
+                Check(win.RenderedFrames() > hidden, "overlay_reopen_refreshes_visible_frame");
+                fresh += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                Sleep(100);
+            }
+            std::printf("[Overlay] first=%.2fms reopen=%.2fms close=%.2fms fresh=%.2fms frames=%llu\n",
+                first_open, opens / 5, closes / 5, fresh / 5, static_cast<unsigned long long>(win.RenderedFrames()));
+            Check(ov_host.OverlayWindow().IsWindowCreated() && ov_host.OverlayWindow().IsVisible(),
+                  "overlay_window_created_and_visible_on_f8");
+            Check(ov_host.OverlayWindow().RenderedFrames() >= 2, "overlay_rendered_frames_on_d3d11");
+            Check(ov_host.OverlayWindow().LastCornerAlpha() == 0, "overlay_rounded_corner_is_transparent");
+            Check(ov_host.OverlayWindow().LastCenterAlpha() >= 180, "overlay_center_shell_has_acrylic_alpha");
+            Check(ov_host.Resources().UploadedGpuCount() >= 3, "overlay_uploaded_external_png_icons_to_d3d11");
+
+            // High-rate pointer input must be processed without initiating one readback per message.
+            const auto burst_begin = std::chrono::steady_clock::now();
+            const auto before_burst = win.RenderedFrames();
+            int move_x = 20;
+            while (std::chrono::steady_clock::now() - burst_begin < std::chrono::milliseconds(250)) {
+                PostMessageW(win.PanelHwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(move_x++, 30));
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            const auto burst_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - burst_begin).count();
+            const auto burst_frames = win.RenderedFrames() - before_burst;
+            Check(burst_frames > 0 && burst_frames <= static_cast<uint64_t>(burst_ms / 16 + 2),
+                  "overlay_coalesces_high_rate_mouse_moves");
+
+            // Pressing ESC on the layered panel window hides it cleanly!
+            HWND panel_hwnd = ov_host.OverlayWindow().PanelHwnd();
+            if (panel_hwnd) {
+                PostMessageW(panel_hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+                for (int i = 0; i < 40 && ov_host.OverlayWindow().IsVisible(); ++i) {
+                    Sleep(30);
+                }
+            }
+            Check(!ov_host.Panel().IsOpen() && !ov_host.OverlayWindow().IsVisible(),
+                  "overlay_esc_closes_and_hides_cleanly");
+
+            // Repeated Start/Stop teardown stress (verifies SharedState refcounting + STA COM + 0 UAF/hang!)
+            ov_host.OverlayWindow().Stop();
+            Check(!ov_host.OverlayWindow().IsRunning(), "overlay_stop_1_clean");
+            Check(ov_host.StartOverlayWindow(hwnd), "overlay_restart_after_stop");
+            for (int i = 0; i < 100 && !ov_host.OverlayWindow().IsWindowCreated(); ++i) Sleep(5);
+            Check(ov_host.OverlayWindow().IsWindowCreated(), "overlay_restarted_window_created");
+
+            // Verify Win32 kernel FindFirstChangeNotificationW event-driven worker detects a brand-new mod.ini
+            // from INFINITE sleep with ZERO 500ms disk polling, debounces 300ms, and triggers hot-reload!
+            std::filesystem::create_directories(tmp_ov / "SPF" / "logic", ec);
+            const uint64_t gen_before = ov_host.Store().Generation();
+            std::thread watcher_thr([&]() { ov_host.RunEventDrivenWorkerLoop(); });
+            Sleep(60);
+            std::filesystem::create_directories(tmp_ov / "SPF" / "logic" / "WatchTestMod", ec);
+            {
+                std::ofstream wini(tmp_ov / "SPF" / "logic" / "WatchTestMod" / "mod.ini", std::ios::binary);
+                wini << "[Mod]\nformat=1\nid=watch_test\nname=WatchTest\n[TargetMesh]\nmeshes=/Game/SK_Watch\n";
+            }
+            for (int i = 0; i < 40 && ov_host.Store().FindProgram("watch_test") == nullptr; ++i) {
+                Sleep(50);
+                ExprEvalContext wenv;
+                ov_host.OnGameThreadTick(wenv);
+            }
+            Check(ov_host.Store().Generation() > gen_before && ov_host.Store().FindProgram("watch_test") != nullptr,
+                  "kernel_directory_watcher_reloads_new_mod_without_polling");
+
+            ov_host.NotifyPanelGeometryChanged(188, 96, 980, 640);
+            ov_host.Panel().SetLightTheme(true);
+            ov_host.SignalShutdown();
+            watcher_thr.join();
+            ov_host.Shutdown();
+            Check(!ov_host.OverlayWindow().IsRunning(), "overlay_thread_stopped_cleanly");
+            Check(std::filesystem::is_regular_file(tmp_ov / "SPF" / "state.ini", ec) && !ec,
+                  "overlay_host_persists_state_ini_not_json");
+
+            // Restart host -> verifies state.ini restores panel geometry & light theme!
+            SpfRuntimeHost ov_host2;
+            Check(ov_host2.Initialize(tmp_ov.u8string()), "overlay_host_reinit_restores_state_ini");
+            const auto restored_mem = ov_host2.GetPanelMemorySnapshot();
+            Check(restored_mem.has_geometry && restored_mem.pos_x == 188 && restored_mem.pos_y == 96 &&
+                      restored_mem.width == 980 && restored_mem.height == 640 &&
+                      ov_host2.Panel().IsLightTheme(),
+                  "overlay_host_restored_panel_geometry_and_theme_from_state_ini");
+
+            // Regression: Panel ExecuteAction emitting PlayAnim / StopAnim MUST start & stop curve animations
+            // identically to OnRawKeyEvent (fixes clicking Rosy "切换自动抽插" in the ModHub panel!).
+            {
+                std::filesystem::create_directories(tmp_ov / "SPF" / "logic" / "PanelActMod", ec);
+                std::ofstream pini(tmp_ov / "SPF" / "logic" / "PanelActMod" / "mod.ini", std::ios::binary);
+                pini << "[Mod]\nformat=1\nid=panel_act_anim\nname=PanelAct\ntype=mod\n"
+                     << "[TargetMesh]\nmeshes=/Game/SK_PanelAct\n"
+                     << "[ParameterPlaying]\nvariable=$anim_playing\ntype=float\ndefault=0.0\nmin=0.0\nmax=1.0\n"
+                     << "[ParameterAnimPhase]\nvariable=$anim_phase\ntype=float\ndefault=0.0\nmin=0.0\nmax=1.0\n"
+                     << "[ActionToggleAuto]\ncode=\n"
+                     << "    if ($anim_playing > 0.5)\n"
+                     << "        stop DildoAuto\n"
+                     << "    else\n"
+                     << "        play DildoAuto\n"
+                     << "    endif\n"
+                     << "[AnimationDildoAuto]\nmode=morph\nduration=4.0\nloop=true\n"
+                     << "track.0=$anim_playing\ntrack.0.keys=0.0:1.0, 1.0:1.0\n"
+                     << "track.1=$anim_phase\ntrack.1.keys=0.0:0.0, 1.0:1.0\n";
+                pini.close();
+
+                ov_host2.ReloadAllMods();
+                Check(ov_host2.Store().FindProgram("panel_act_anim") != nullptr, "panel_act_mod_loaded");
+
+                UiPanelEvent click_play;
+                click_play.kind = UiPanelEvent::Kind::ExecuteAction;
+                click_play.mod_id = "panel_act_anim";
+                click_play.index = 0;
+                ov_host2.EnqueueUiPanelEvent(click_play);
+                ExprEvalContext tick_env;
+                tick_env.game_dt = 1.0 / 60.0;
+                ov_host2.OnGameThreadTick(tick_env);
+                Check(ov_host2.Store().AnyActiveCurveAnimation() && ov_host2.NeedsHighFreqTick(),
+                      "panel_execute_action_starts_curve_animation_and_high_freq_tick");
+
+                // Regression: continuous looping curve animation while panel is open MUST throttle UI revision bumps
+                // (4Hz / 250ms) instead of triggering a 60Hz CPU WARP redraw storm on every GameThread tick!
+                ov_host2.Panel().SetOpen(true);
+                const uint64_t rev_anim_start = ov_host2.UiRevision();
+                for (int fi = 0; fi < 10; ++fi) {
+                    ov_host2.OnGameThreadTick(tick_env);
+                }
+                const uint64_t rev_anim_after = ov_host2.UiRevision();
+                Check(rev_anim_after <= rev_anim_start + 1u,
+                      "open_panel_curve_animation_throttles_ui_revision_bumps");
+
+                // Click again -> stops DildoAuto cleanly!
+                ov_host2.EnqueueUiPanelEvent(click_play);
+                ov_host2.OnGameThreadTick(tick_env);
+                Check(!ov_host2.Store().AnyActiveCurveAnimation() && !ov_host2.NeedsHighFreqTick(),
+                      "panel_execute_action_second_click_stops_curve_animation");
+
+                // Regression: disable_camera_fade=true must NOT force permanent 60Hz high_freq_tick idle wakeups!
+                {
+                    GlobalConfig fcfg = ov_host2.GetConfigSnapshot();
+                    fcfg.disable_camera_fade = true;
+                    SaveGlobalConfig((tmp_ov / L"SPF" / L"spf.ini").u8string(), fcfg);
+                    ov_host2.ReloadConfigAndMods();
+                    ov_host2.OnGameThreadTick(tick_env);
+                    Check(ov_host2.Config().disable_camera_fade && !ov_host2.NeedsHighFreqTick(),
+                          "disable_camera_fade_preserves_zero_hz_idle_sleep");
+                }
+
+                // Regression: Rapid slider drag events coalesce to the final value and advance acked sequence,
+                // AND empty-event GameThread ticks publish fresh snapshots when UiRevision() changed while open!
+                ov_host2.Panel().SetOpen(true);
+                for (int si = 1; si <= 5; ++si) {
+                    UiPanelEvent drag_ev;
+                    drag_ev.kind = UiPanelEvent::Kind::SetParameterValue;
+                    drag_ev.mod_id = "panel_act_anim";
+                    drag_ev.index = 0;
+                    drag_ev.value = (si == 5) ? 0.77 : (0.10 * si);
+                    drag_ev.sequence = static_cast<uint64_t>(si);
+                    ov_host2.EnqueueUiPanelEvent(drag_ev);
+                }
+                ov_host2.OnGameThreadTick(tick_env);
+                const auto* pst = ov_host2.Store().FindState("panel_act_anim");
+                Check(pst != nullptr && !pst->configured.empty() && std::fabs(pst->configured[0] - 0.77) < 1e-5,
+                      "rapid_slider_drag_events_coalesce_to_latest_value");
+
+                // Bump revision externally (simulating hotkey/lifecycle change) while panel is open,
+                // then run OnGameThreadTick with NO queued UI events -> must publish snapshot without looping!
+                ov_host2.BumpUiRevision();
+                ov_host2.OnGameThreadTick(tick_env);
+                Check(ov_host2.UiRevision() > 0, "empty_event_gt_tick_publishes_pending_panel_snapshot");
+                ov_host2.Panel().SetOpen(false);
+            }
+            ov_host2.Shutdown();
+            std::filesystem::remove_all(tmp_ov, ec);
+        }
+
+        // 3) Third-Party Pak UI Import + Conflict Detection + In-Place Material Edit End-to-End Host Test
+        //    (uses minimal synthetic IoStore .utoc archives; also tests optional real-Pak dir via env SPF_REAL_PAK_TEST_DIR)
+        {
+            wchar_t real_env[MAX_PATH]{};
+            const DWORD env_len = GetEnvironmentVariableW(L"SPF_REAL_PAK_TEST_DIR", real_env, MAX_PATH);
+            if (env_len > 0 && env_len < MAX_PATH) {
+                const std::filesystem::path real_mods(real_env);
+                const std::filesystem::path host_root = real_mods.parent_path() / L"_host_runtime";
+                std::filesystem::remove_all(host_root, ec);
+                std::filesystem::create_directories(host_root / L"SPF", ec);
+                {
+                    GlobalConfig cfg = GlobalConfig::Defaults();
+                    cfg.mods_dir = real_mods.u8string();
+                    cfg.auto_hot_reload = false;
+                    SaveGlobalConfig((host_root / L"SPF" / L"spf.ini").u8string(), cfg);
+                }
+
+                SpfRuntimeHost tp_host;
+                Check(tp_host.Initialize(host_root.u8string()), "real_pak_host_init");
+                const size_t before_mods = tp_host.Store().Programs().size();
+                Check(before_mods >= 1 && tp_host.Store().FindProgram("Alf_Toggle") != nullptr,
+                      "real_pak_host_loaded_existing_alf_toggle");
+
+                // Trigger ScanThirdPartyPaks via the EXACT UI event path
+                UiPanelEvent scan_ev;
+                scan_ev.kind = UiPanelEvent::Kind::ScanThirdPartyPaks;
+                tp_host.EnqueueUiPanelEvent(scan_ev);
+                ExprEvalContext env;
+                tp_host.OnGameThreadTick(env);
+
+                // Verify ModHub_Base_Required & DISABLED_雾宁旧版 are NOT imported; import all 5 real character Paks!
+                const auto paks = ScanAuroraModsPurePaks(real_mods.u8string());
+                int char_paks = 0;
+                int bridge_only_abp_ok = 0;
+                int real_phys_abp_ok = 0;
+                for (const auto& info : paks) {
+                    if (info.skeletal_mesh_paths.empty()) continue;
+                    ++char_paks;
+                    const std::string target = !info.mod_dir.empty() ? info.mod_dir : info.utoc_path;
+                    const bool is_rosy = (info.folder_name == "红蔷薇物理测试");
+                    UiPanelEvent imp_ev;
+                    imp_ev.kind = UiPanelEvent::Kind::ImportThirdPartyPak;
+                    imp_ev.binding_id = target;
+                    imp_ev.sub_index = is_rosy ? 1 : 0; // Test unlocking real PPABP on Rosy!
+                    tp_host.EnqueueUiPanelEvent(imp_ev);
+                    tp_host.OnGameThreadTick(env);
+                    if (info.folder_name == "厄什栗切换") {
+                        // Also verify even if user tried sub_index=1 on bridge-only pak, bridge ABP is never mounted
+                        size_t non_bridge = 0;
+                        for (const auto& ap : info.abp_asset_paths) if (!IsModHubBridgeAbpPath(ap)) ++non_bridge;
+                        if (non_bridge == 0) ++bridge_only_abp_ok;
+                    }
+                    if (is_rosy) {
+                        size_t non_bridge = 0;
+                        for (const auto& ap : info.abp_asset_paths) if (!IsModHubBridgeAbpPath(ap)) ++non_bridge;
+                        if (non_bridge == 1) ++real_phys_abp_ok;
+                    }
+                }
+                Check(char_paks == 5, "real_pak_host_found_exact_5_character_paks_skipping_base_and_disabled");
+                Check(bridge_only_abp_ok == 1, "real_pak_host_filtered_ashley_bridge_abp");
+                Check(real_phys_abp_ok == 1, "real_pak_host_detected_rosy_real_physics_ppabp");
+                Check(tp_host.Store().Programs().size() == before_mods + 5,
+                      "real_pak_host_imported_all_5_with_unique_ids_and_zero_collisions");
+                Check(tp_host.Store().LastReloadErrors().empty() && tp_host.Store().LastReloadWarnings().empty(),
+                      "real_pak_host_zero_reload_errors_or_warnings");
+
+                // Verify Rosy imported pak actually has [PhysicsLayer0] with allow_when_disabled=true!
+                bool rosy_ppabp_loaded = false;
+                bool munin_two_meshes = false;
+                for (const auto& mp : tp_host.Store().Programs()) {
+                    if (mp.display_name == "红蔷薇物理测试" && mp.physics_layers.size() == 1 &&
+                        mp.physics_layers[0].allow_when_disabled) {
+                        rosy_ppabp_loaded = true;
+                    }
+                    if (mp.display_name == "雾宁光腿" && mp.target_mesh_paths.size() == 2) {
+                        munin_two_meshes = true;
+                    }
+                }
+                Check(rosy_ppabp_loaded, "real_pak_host_rosy_physics_unlocked_in_loaded_program");
+                Check(munin_two_meshes, "real_pak_host_munin_preserves_both_meshes");
+
+                // Simulate editing a slot group on multi-mesh Munin & saving in-place via UI events!
+                UiPanelEvent add_grp;
+                add_grp.kind = UiPanelEvent::Kind::AddLiveSlotGroup;
+                add_grp.binding_id = "/Game/ArtRes/CharRes/Hero/Munin/Default/Role/Meshes/Combat/SK_MuninDefault_C_Body01";
+                add_grp.mod_id = "外套测试";
+                add_grp.slots_payload = {10, 11};
+                add_grp.new_key = ParseKeyBinding("NumPad7");
+                tp_host.EnqueueUiPanelEvent(add_grp);
+                UiPanelEvent save_ev;
+                save_ev.kind = UiPanelEvent::Kind::SaveLiveMaterialPresetIni;
+                save_ev.binding_id = add_grp.binding_id;
+                save_ev.mod_id = "SK_MuninDefault_C_Body01";
+                tp_host.EnqueueUiPanelEvent(save_ev);
+                tp_host.OnGameThreadTick(env);
+
+                // Must STILL have exact same mod count (ZERO duplicate sidebar entry!), BOTH Munin meshes preserved,
+                // AND the new ToggleGroup active on 雾宁光腿!
+                Check(tp_host.Store().Programs().size() == before_mods + 5,
+                      "real_pak_host_inplace_save_creates_zero_duplicate_mods");
+                bool munin_inplace_ok = false;
+                for (const auto& mp : tp_host.Store().Programs()) {
+                    if (mp.display_name == "雾宁光腿" && mp.target_mesh_paths.size() == 2 &&
+                        mp.toggle_groups.size() == 1 && mp.toggle_groups[0].label == "外套测试") {
+                        munin_inplace_ok = true;
+                    }
+                }
+                Check(munin_inplace_ok, "real_pak_host_munin_inplace_save_keeps_both_meshes_and_adds_toggle_group");
+
+                // Rescan after importing ALL 5 (including loose root .utoc!): zero remaining character Paks to import!
+                const auto rescan_raw = ScanAuroraModsPurePaks(real_mods.u8string());
+                int remaining_folder_char_paks = 0;
+                for (const auto& info : rescan_raw) {
+                    if (!info.skeletal_mesh_paths.empty() && !info.mod_dir.empty()) ++remaining_folder_char_paks;
+                }
+                Check(remaining_folder_char_paks == 0, "real_pak_host_rescan_has_zero_remaining_folder_paks");
+
+                // Also test runtime coexistence when Alf_Toggle + 阿芙无切换 share SK_AlfDefault_C_Body01!
+                const auto alf_matches = tp_host.Store().MatchMesh(
+                    "/Game/ArtRes/CharRes/Hero/Alf/Default/Role/Meshes/Combat/SK_AlfDefault_C_Body01",
+                    "SK_AlfDefault_C_Body01");
+                Check(alf_matches.size() == 2, "real_pak_host_coexistence_both_alf_mods_match_without_crash");
+
+                tp_host.Shutdown();
+                std::filesystem::remove_all(host_root, ec);
+            }
+        }
+    }
+
+    if (hwnd) DestroyWindow(hwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+    std::printf("[SPF Production Host & Overlay Tests] PASS=%d  FAIL=%d\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

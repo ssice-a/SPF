@@ -1,0 +1,38 @@
+# Build outputs, staging & caches
+bin/
+build/
+dist/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.asi
+*.dll
+*.exe
+*.log
+*.zip
+
+# UE 5.4 author template build artifacts, third-party plugins & local game assets
+tools/ue_author/Binaries/
+tools/ue_author/DerivedDataCache/
+tools/ue_author/Intermediate/
+tools/ue_author/Saved/
+tools/ue_author/Plugins/
+tools/ue_author/Content/ArtRes/
+tools/ue_author/Content/LogicRes/
+tools/ue_author/Content/SPF/Rosy/
+
+# Keep external builtin icons & small tutorial template assets tracked
+!assets/icons/builtin/*.dds
+!assets/icons/builtin/*.png
+!tools/ue_author/Content/SPF/Examples/*.uasset
+
+# IDE & Python
+.vs/
+.vscode/
+*.sln
+*.user
+*.suo
+__pycache__/
+*.pyc

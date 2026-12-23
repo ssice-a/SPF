@@ -1,0 +1,10 @@
+{
+  "FileVersion": 3,
+  "EngineAssociation": "5.4",
+  "Modules": [{"Name": "SpfAuthor", "Type": "Editor", "LoadingPhase": "Default"}],
+  "Plugins": [
+    {"Name": "AndroidFileServer", "Enabled": false},
+    {"Name": "StructUtils", "Enabled": true},
+    {"Name": "KawaiiPhysics", "Enabled": true}
+  ]
+}

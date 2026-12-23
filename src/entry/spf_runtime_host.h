@@ -1,0 +1,310 @@
+#pragma once
+
+#include "assets/spf_resource_manager.h"
+#include "core/spf_config.h"
+#include "core/spf_input_router.h"
+#include "core/spf_state_store.h"
+#include "entry/spf_overlay_window.h"
+#include "entry/spf_win32_input.h"
+#include "ue/spf_ue54_hooks.h"
+#include "ue/spf_ue54_live_bridge.h"
+#include "ue/spf_ue_runtime.h"
+#include "ui/spf_ui_orchestrator.h"
+#include "ui/spf_ui_panel.h"
+
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace spf {
+
+// Central SPF Runtime Coordinator (strictly enforces RenderThread <-> GameThread isolation):
+//   - Scans configured AuroraMods/<ModDir>/mod.ini (auto-probes ..\..\..\Content\Paks\AuroraMods)
+//   - Binds live UE 5.4 reflection bridge (IUeEngineBackend + IUeUmgBackend)
+//   - Orchestrates author UMG Shells/Pages/Overlays with EFF-style offscreen D3D11 layered window (ZERO DX12 hook!)
+//   - Persists _SPF/state.ini, _SPF/spf.ini, and structured _SPF/spf.log cleanly
+class SpfRuntimeHost {
+public:
+    bool Initialize(const std::string& plugin_root_dir);
+    void Shutdown(bool allow_ue_calls = true);
+
+    // Bind live UE 5.4 reflection pointers (from offsets INI or external Aurora/UE4SS host).
+    bool BindUeSymbols(const Ue54SymbolTable& symbols);
+
+    // Deferred post-window Tier 3/4 auto-discovery (AOB + compiler-independent .data/.bss structural scan).
+    bool TryAutoDiscoverLiveUeSymbols();
+
+    // Attach Win32 raw key/focus hook to the game window.
+    bool AttachGameWindow(HWND hwnd) {
+        overlay_window_.SetGameWindow(hwnd);
+        return win32_input_.AttachToWindow(hwnd, this);
+    }
+
+    // Start EFF-style dedicated UI thread (offscreen D3D11 + UpdateLayeredWindow; ZERO DX12 game hook!).
+    bool StartOverlayWindow(HWND game_hwnd) { return overlay_window_.Start(this, game_hwnd); }
+
+    // Coalesced GameThread tick request via UnrealWindow's Win32 message queue.
+    void RequestGameThreadPump() { win32_input_.RequestGameThreadPump(); }
+
+    // Scan AuroraMods & global logic mods, compile mod.ini v1 programs, publish F10 generation.
+    ReloadReport ReloadAllMods();
+
+    // Reload spf.ini + all mods (used by automatic directory watcher & deferred F10 sync with Aurora).
+    ReloadReport ReloadConfigAndMods();
+
+    // Thread-safe panel geometry/UI state memory helpers (persisted atomically in state.ini).
+    PanelPersistedMemory GetPanelMemorySnapshot() const;
+    void NotifyPanelGeometryChanged(int pos_x, int pos_y, int width, int height);
+
+    // Thread-safe deferred reload scheduling & async debounced state.ini persistence (0 GameThread disk I/O!)
+    void ScheduleDeferredReload(uint32_t delay_ms);
+    void SchedulePostBindVerify(uint32_t delay_ms = 150u, int shots = 2);
+    void MarkStateDirty(uint32_t debounce_ms = 1000u);
+    void FlushStateSaveIfDue(uint64_t now_ms, bool force_sync = false);
+    void WakeWorker();
+    void SignalShutdown();
+
+    // Pure event-driven worker loop: WaitForMultipleObjects on kernel directory notifications,
+    // debounced async state saves, F10 reload timers, and on-demand high-freq animation pumps (INFINITE idle sleep!).
+    void RunEventDrivenWorkerLoop();
+
+    // True only when a native UE UMG Shell is mounted AND ui_frontend allows it ("umg_shell" or "auto").
+    bool IsUsingUmgAsMainPanel() const;
+
+    // Called from SpfOverlayWindow UI thread (single-threaded ImGui context; zero DX12 lock!).
+    void RenderStandalonePanelFrame();
+
+    // Called from SpfOverlayWindow UI thread on [X] / F8 / ESC close.
+    void SetPanelOpenFromUi(bool open);
+
+    uint64_t UiRevision() const { return ui_revision_.load(std::memory_order_acquire); }
+    void BumpUiRevision() { ui_revision_.fetch_add(1, std::memory_order_acq_rel); }
+    bool NeedsHighFreqTick() const { return high_freq_tick_.load(std::memory_order_acquire); }
+    bool NeedsFallbackDiscovery() const {
+        return discovery_interval_ms_.load(std::memory_order_acquire) != 0;
+    }
+    SpfPerfSnapshot BuildPerfSnapshot() const;
+
+    // Called from GameThread tick: drains queued UI/input commands and applies UE appearance safely.
+    void OnGameThreadTick(const ExprEvalContext& env_ctx);
+
+    // Thread-safe enqueue from UI panel / tests into GameThread tick.
+    void EnqueueUiPanelEvent(UiPanelEvent ev) {
+        {
+            std::lock_guard<std::mutex> ev_lk(event_mutex_);
+            pending_ui_events_.push_back(std::move(ev));
+        }
+        BumpUiRevision();
+        win32_input_.RequestGameThreadPump();
+    }
+
+    // Thread-safe lock-free WndProc pre-filter: skips 99% of unbound gameplay keys (WASD/Shift/Space/1-4)
+    // in ~1ns with ZERO GetAsyncKeyState syscalls and ZERO runtime_mutex_ contention!
+    bool IsVkWatchedFast(uint32_t vk, bool pressed) const {
+        if (vk == 0 || vk >= 256) return false;
+        if (watched_vks_[vk].load(std::memory_order_relaxed) != 0) return true;
+        if (!pressed && queued_key_down_fast_[vk].load(std::memory_order_relaxed) != 0) return true;
+        return vk == VK_ESCAPE && panel_.IsOpen();
+    }
+    void RecordWndProcKeyFastSkip() { wndproc_key_fast_skips_.fetch_add(1, std::memory_order_relaxed); }
+    uint64_t WndProcKeyFastSkips() const { return wndproc_key_fast_skips_.load(std::memory_order_relaxed); }
+    void RebuildWatchedVkTable();
+
+    // Thread-safe enqueue from Win32 WndProc (ZERO UObject mutations on WndProc thread!).
+    // Returns true if this key matches a reserved global SPF hotkey and should be swallowed immediately.
+    bool EnqueueRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers, bool* queued = nullptr);
+
+    // Direct GameThread key processor (consumed inside OnGameThreadTick & offline tests).
+    bool OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers, const ExprEvalContext& env_ctx);
+
+    // ProcessEvent hook entrypoints forwarded to live UE 5.4 reflection bridge.
+    bool OnPreProcessEvent(void* uobj, void* ufunc, void* params) {
+        LiveBridgeContext ctx{store_, ue_runtime_, ui_orchestrator_, config_, &runtime_mutex_};
+        return ue_bridge_.OnPreProcessEvent(uobj, ufunc, params, ctx);
+    }
+    void OnPostProcessEvent(void* uobj, void* ufunc, void* params) {
+        LiveBridgeContext ctx{store_, ue_runtime_, ui_orchestrator_, config_, &runtime_mutex_};
+        ue_bridge_.OnPostProcessEvent(uobj, ufunc, params, ctx);
+    }
+
+    std::mutex& ImguiMutex() { return imgui_mutex_; }
+    std::recursive_mutex& RuntimeMutex() { return runtime_mutex_; }
+
+    SpfStateStore& Store() { return store_; }
+    SpfResourceManager& Resources() { return resources_; }
+    SpfModHubPanel& Panel() { return panel_; }
+    SpfUiOrchestrator& UiOrchestrator() { return ui_orchestrator_; }
+    SpfUeRuntime& UeRuntime() { return ue_runtime_; }
+    SpfUe54LiveBridge& UeBridge() { return ue_bridge_; }
+    SpfInputRouter& InputRouter() { return input_router_; }
+    SpfOverlayWindow& OverlayWindow() { return overlay_window_; }
+    SpfUe54ClassVTableHooker& UeVTableHooker() { return ue_vtable_hooker_; }
+    SpfWin32InputHook& Win32Input() { return win32_input_; }
+    const GlobalConfig& Config() const { return config_; }
+    GlobalConfig GetConfigSnapshot() const {
+        std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
+        return config_;
+    }
+
+private:
+    std::string ResolveDataPath(const std::string& maybe_rel) const;
+    std::string ResolvePluginPath(const std::string& maybe_rel) const;
+    std::string AutoDetectAuroraModsDir() const;
+    void SyncLiveBridgeBindings();
+    void ActivateVerifiedBridge(const Ue54SymbolVerificationReport& report);
+    void PublishPanelSnapshotLocked(bool refresh_physics = true);
+    uint64_t binding_revision_ = 0;
+    bool publish_on_bind_ = false;
+    bool pending_deferred_bridge_activation_ = false;
+    Ue54SymbolVerificationReport pending_bridge_report_{};
+
+    void ReloadGameProfile();
+    struct StagedReloadBatch {
+        bool has_config = false;
+        GlobalConfig config = GlobalConfig::Defaults();
+        bool has_game_profile = false;
+        GameProfileConfig game_profile{};
+        std::vector<ModProgram> candidates;
+        std::unordered_map<std::string, std::string> dir_to_mod_id;
+    };
+    std::vector<ModProgram> ScanAndCompileModCandidates(
+        const std::string& mods_dir,
+        const std::string& custom_dir,
+        const std::string& logic_dir,
+        std::unordered_map<std::string, std::string>& io_dir_to_mod_id) const;
+    ReloadReport CommitCompiledCandidatesLocked(
+        std::vector<ModProgram> candidates,
+        const std::unordered_map<std::string, std::string>* updated_dir_map = nullptr);
+    void PrepareBackgroundReload();
+    ReloadReport CommitStagedReloadOnGameThreadLocked();
+    void RefreshMaterialInspectorSnapshotOnGameThread(
+        UeComponentHandle preferred_comp = 0,
+        const std::string& preferred_mod_id = {});
+    std::vector<UeComponentHandle> ResolveMaterialEditTargets(
+        UeComponentHandle primary_comp,
+        std::string_view asset_path,
+        bool sync_same_asset) const;
+    std::string ResolveCustomProfileIniPath(std::string_view short_name, std::string& out_mod_id) const;
+    CustomMeshProfileDraft& GetOrLoadMeshProfileDraft(
+        const std::string& asset_path,
+        const std::string& short_name);
+    void SyncDraftIntoInspectorSnapshot(const std::string& asset_path, const std::string& short_name);
+    bool SaveLiveMaterialEditsToCustomIni(
+        UeComponentHandle comp_handle,
+        const std::string& asset_path,
+        const std::string& short_name);
+    bool DeleteLiveMeshCustomIni(const std::string& asset_path, const std::string& short_name);
+    const ModProgram* FindImportedPakProgramForAsset(std::string_view asset_path, std::string_view short_name) const;
+    void ScanThirdPartyPaksLocked();
+    bool ImportThirdPartyPakLocked(const std::string& target_path, bool enable_ppabp);
+    bool ExportDiagnosticsSnapshotLocked();
+
+    std::string plugin_root_dir_;
+    std::string data_root_dir_; // Aurora-safe persistent dir: <AuroraMods>\_SPF or portable <PluginDir>\SPF
+    std::string config_ini_path_;
+    std::string state_file_path_;
+    std::string offsets_ini_path_;
+    std::string game_profile_ini_path_;
+    std::string log_file_path_;
+    GlobalConfig config_ = GlobalConfig::Defaults();
+    GameProfileConfig game_profile_{};
+
+    SpfStateStore store_;
+    SpfResourceManager resources_;
+    SpfInputRouter input_router_;
+    SpfModHubPanel panel_;
+    SpfUiOrchestrator ui_orchestrator_;
+    SpfUeRuntime ue_runtime_;
+    SpfUe54LiveBridge ue_bridge_;
+    SpfUe54ClassVTableHooker ue_vtable_hooker_;
+    Ue54DiscoveredCdos discovered_cdos_{};
+    LiveBridgeContext live_bridge_ctx_{store_, ue_runtime_, ui_orchestrator_, config_, &runtime_mutex_};
+    SpfOverlayWindow overlay_window_;
+    SpfWin32InputHook win32_input_;
+    HANDLE shutdown_event_ = nullptr;
+    HANDLE worker_wake_event_ = nullptr;
+    std::atomic<uint64_t> ui_revision_{1};
+    std::atomic<uint64_t> scheduled_reload_due_ms_{0};
+    std::atomic<bool> deferred_reload_ready_{false};
+    std::atomic<uint64_t> post_bind_verify_due_ms_{0};
+    std::atomic<int> post_bind_verify_remaining_{0};
+    std::atomic<bool> post_bind_verify_ready_{false};
+    std::atomic<bool> state_dirty_{false};
+    std::atomic<uint64_t> state_save_due_ms_{0};
+    std::atomic<bool> initial_bind_pending_{false};
+    // Published by the game thread. The worker need not read mutable UE objects or hook state.
+    std::atomic<uint32_t> discovery_interval_ms_{0};
+    uint64_t next_discovery_ms_ = 0;
+    std::atomic<bool> high_freq_tick_{false};
+    std::atomic<bool> auto_hot_reload_cached_{true};
+    std::array<std::atomic<uint8_t>, 256> watched_vks_{};
+    std::array<std::atomic<uint8_t>, 256> queued_key_down_fast_{};
+    std::atomic<uint64_t> wndproc_key_fast_skips_{0};
+
+    struct QueuedRawKeyEvent {
+        uint32_t vk = 0;
+        bool pressed = false;
+        uint8_t modifiers = 0;
+    };
+
+    struct PerfTelemetryStats {
+        uint64_t last_spike_log_ms = 0;
+        std::atomic<uint64_t> event_ticks{0};
+        std::atomic<uint64_t> last_tick_us{0};
+        std::atomic<uint64_t> total_tick_us{0};
+        std::atomic<uint64_t> max_tick_us{0};
+    };
+
+    std::mutex imgui_mutex_;                       // Lock order 1: serializes ImGui context across WndProc & RenderThread
+    mutable std::recursive_mutex runtime_mutex_;   // Lock order 2: serializes store_/ue_runtime_ across GameThread & RenderThread
+    std::mutex event_mutex_;
+    std::array<bool, 256> queued_key_down_{};
+    std::vector<QueuedRawKeyEvent> pending_raw_keys_;
+    std::vector<UiPanelEvent> pending_ui_events_;
+    LiveMaterialInspectorSnapshot mat_inspector_snap_;
+    ThirdPartyPakScanSnapshot third_party_pak_snap_;
+
+    // Immutable UI snapshot published on GameThread (triple-buffered so ModPrograms & 31-slot materials
+    // are NEVER deep-copied during slider drags; UI thread reads shared_ptr in ~10ns with ZERO runtime_mutex_ hold!)
+    struct PanelSnapshot {
+        uint64_t revision = 0;
+        uint64_t acked_ui_event_seq = 0;
+        SpfStateStore state;
+        SpfInputRouter input_router;
+        GlobalConfig config;
+        std::shared_ptr<const GameProfileConfig> game_profile;
+        std::shared_ptr<const std::unordered_map<std::string, EntityCountSummary>> counts;
+        std::shared_ptr<const std::vector<PhysicsComponentDiagnostic>> physics;
+        std::shared_ptr<const LiveMaterialInspectorSnapshot> materials;
+        std::shared_ptr<const ThirdPartyPakScanSnapshot> third_party_paks;
+        SpfPerfSnapshot perf;
+    };
+    struct UiFocusSnapshot {
+        SpfNavTab active_nav_tab{};
+        SpfModInnerTab active_inner_tab{};
+        std::string selected_mod_id;
+    };
+    mutable std::mutex panel_snapshot_mu_;
+    std::array<std::shared_ptr<PanelSnapshot>, 3> panel_snap_pool_;
+    std::shared_ptr<const GameProfileConfig> cached_game_profile_snap_;
+    std::shared_ptr<const std::unordered_map<std::string, EntityCountSummary>> cached_counts_snap_;
+    uint64_t cached_counts_rev_ = 0;
+    std::shared_ptr<const std::vector<PhysicsComponentDiagnostic>> cached_physics_snap_;
+    std::shared_ptr<const LiveMaterialInspectorSnapshot> cached_materials_snap_;
+    std::shared_ptr<const ThirdPartyPakScanSnapshot> cached_third_party_snap_;
+    std::shared_ptr<const PanelSnapshot> published_panel_snapshot_;
+    uint64_t published_panel_revision_ = 0;
+    uint64_t acked_ui_event_seq_ = 0;
+    uint64_t last_anim_ui_refresh_ms_ = 0;
+    UiFocusSnapshot ui_focus_snapshot_{};
+    PanelSnapshot ui_thread_scratch_snapshot_;
+    std::unordered_map<std::string, CustomMeshProfileDraft> live_mesh_drafts_; // low asset_path -> editable draft
+    std::unordered_map<std::string, std::string> dir_to_mod_id_;               // low mod_dir -> last valid mod_id (dir-keyed rollback!)
+    std::mutex staged_reload_mu_;
+    std::unique_ptr<StagedReloadBatch> staged_reload_;
+    PerfTelemetryStats perf_stats_{};
+    bool prev_in_cutscene_ = false;
+    bool initialized_ = false;
+};
+
+} // namespace spf
