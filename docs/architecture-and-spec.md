@@ -154,8 +154,6 @@ SilverPalace/Content/Paks/AuroraMods/
 │   ├── Alf_Toggle_P.pak/.utoc/.ucas # 100% 纯 UE 资产（可选自带自定义 WBP_* UMG 页）
 │   ├── mod.ini                      # 单一权威声明与控制程序（1~3 KB，可选 [UIWidget*]）
 │   └── icons/                       # 可选：自定义 PNG 子图标（或走 UE Pak /Game/... 纹理路径）
-├── SPF_Global_Dissolve/             # 全局换装消融逻辑 Mod（无 Pak，纯 INI！）
-│   └── mod.ini                      # type=logic + scope=global
 └── SPF_Global_MaterialOverride/     # 全局材质规则
     └── mod.ini                      # type=logic + [MaterialOverride*]
 ```

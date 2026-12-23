@@ -326,7 +326,7 @@ struct PreviewApp {
         const std::vector<std::string> example_dirs = {
             "examples\\Alf_Deluxe",
             "examples\\Alf_Interactive",
-            "examples\\SPF_Global_Dissolve",
+            "examples\\SPF_Global_MaterialOverride",
         };
         for (const auto& rel : example_dirs) {
             const auto dir = root_dir / rel;

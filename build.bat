@@ -199,8 +199,6 @@ bin\spf_validate.exe examples\Hand_Interaction\mod.ini
 if %errorlevel% neq 0 goto :failed
 bin\spf_validate.exe examples\Alf_Interactive\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_validate.exe examples\SPF_Global_Dissolve\mod.ini
-if %errorlevel% neq 0 goto :failed
 bin\spf_validate.exe examples\SPF_Global_MaterialOverride\mod.ini
 if %errorlevel% neq 0 goto :failed
 bin\spf_validate.exe examples\SPF_Global_MaterialWetGloss\mod.ini

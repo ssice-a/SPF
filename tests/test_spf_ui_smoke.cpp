@@ -50,14 +50,12 @@ int main() {
     io.ConfigDebugHighlightIdConflicts = true;
     ImGui_ImplNull_Init();
 
-    IniDocument alf_doc, interact_doc, dissolve_doc, mat_doc;
-    ModProgram alf_prog, interact_prog, dissolve_prog, mat_prog;
+    IniDocument alf_doc, interact_doc, mat_doc;
+    ModProgram alf_prog, interact_prog, mat_prog;
     if (!ParseIniFile("examples\\Alf_Deluxe\\mod.ini", alf_doc) ||
         !CompileModProgramFromIni(alf_doc, "examples\\Alf_Deluxe", alf_prog) ||
         !ParseIniFile("examples\\Alf_Interactive\\mod.ini", interact_doc) ||
         !CompileModProgramFromIni(interact_doc, "examples\\Alf_Interactive", interact_prog) ||
-        !ParseIniFile("examples\\SPF_Global_Dissolve\\mod.ini", dissolve_doc) ||
-        !CompileModProgramFromIni(dissolve_doc, "examples\\SPF_Global_Dissolve", dissolve_prog) ||
         !ParseIniFile("examples\\SPF_Global_MaterialOverride\\mod.ini", mat_doc) ||
         !CompileModProgramFromIni(mat_doc, "examples\\SPF_Global_MaterialOverride", mat_prog)) {
         std::printf("[FAIL] Failed to compile example mod.ini files\n");
@@ -65,7 +63,7 @@ int main() {
     }
 
     SpfStateStore store;
-    store.PublishGeneration({alf_prog, interact_prog, dissolve_prog, mat_prog});
+    store.PublishGeneration({alf_prog, interact_prog, mat_prog});
 
     SmokeGpuUploader uploader;
     SpfResourceManager resources;

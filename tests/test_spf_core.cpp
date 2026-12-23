@@ -222,13 +222,42 @@ void TestExpressionVm() {
 }
 
 void TestExamplesAndStateStore() {
+    static constexpr const char* kTransitionLogicIni = R"(
+[Mod]
+format=1
+id=Test_Local_Transition
+name=Test Transition
+type=logic
+[ParameterDissolveEnabled]
+variable=$dissolve_enabled
+type=bool
+default=true
+[ParameterDissolveSeconds]
+variable=$dissolve_seconds
+type=float
+default=0.55
+min=0.05
+max=2.0
+[TransitionOutfitDissolve]
+progress=WeaponDissolve
+seconds=$dissolve_seconds
+show=begin
+hide=end
+from=0.0
+to=1.0
+[RuleGlobalOutfitDissolve]
+scope=global
+on=section.visibility.changed
+when=$dissolve_enabled && event.source == "keyboard" && target.source != "ui"
+do=transition OutfitDissolve
+)";
     IniDocument alf_doc, dissolve_doc;
     Check(ParseIniFile("examples\\Alf_Deluxe\\mod.ini", alf_doc), "parse_alf_deluxe_ini");
-    Check(ParseIniFile("examples\\SPF_Global_Dissolve\\mod.ini", dissolve_doc), "parse_global_dissolve_ini");
+    Check(ParseIniText(kTransitionLogicIni, "transition_logic.ini", dissolve_doc), "parse_global_dissolve_ini");
 
     ModProgram alf_prog, dissolve_prog;
     Check(CompileModProgramFromIni(alf_doc, "examples\\Alf_Deluxe", alf_prog), "compile_alf_deluxe");
-    Check(CompileModProgramFromIni(dissolve_doc, "examples\\SPF_Global_Dissolve", dissolve_prog), "compile_global_dissolve");
+    Check(CompileModProgramFromIni(dissolve_doc, "", dissolve_prog), "compile_global_dissolve");
 
     Check(alf_prog.toggle_groups.size() == 3, "alf_has_3_toggle_groups");
     Check(alf_prog.toggle_groups[0].ui_style == ToggleUiStyle::Card, "alf_group0_card");
@@ -564,12 +593,41 @@ void TestExternalResourceManager() {
 }
 
 void TestTransitionCompositorAndRapidReversal() {
+    static constexpr const char* kSameMatTransitionIni = R"(
+[Mod]
+format=1
+id=Test_SameMat_Transition
+name=Same Material Transition
+type=logic
+[ParameterDissolveEnabled]
+variable=$dissolve_enabled
+type=bool
+default=true
+[ParameterDissolveSeconds]
+variable=$dissolve_seconds
+type=float
+default=0.55
+min=0.05
+max=2.0
+[TransitionOutfitDissolve]
+progress=WeaponDissolve
+seconds=$dissolve_seconds
+show=begin
+hide=end
+from=0.0
+to=1.0
+[RuleGlobalOutfitDissolve]
+scope=global
+on=section.visibility.changed
+when=$dissolve_enabled && event.source == "keyboard" && target.source != "ui"
+do=transition OutfitDissolve
+)";
     IniDocument alf_doc, dissolve_doc;
     ModProgram alf_prog, dissolve_prog;
     Check(ParseIniFile("examples\\Alf_Deluxe\\mod.ini", alf_doc), "tr_parse_alf");
-    Check(ParseIniFile("examples\\SPF_Global_Dissolve\\mod.ini", dissolve_doc), "tr_parse_dissolve");
+    Check(ParseIniText(kSameMatTransitionIni, "same_mat_transition.ini", dissolve_doc), "tr_parse_dissolve");
     Check(CompileModProgramFromIni(alf_doc, "examples\\Alf_Deluxe", alf_prog), "tr_compile_alf");
-    Check(CompileModProgramFromIni(dissolve_doc, "examples\\SPF_Global_Dissolve", dissolve_prog), "tr_compile_dissolve");
+    Check(CompileModProgramFromIni(dissolve_doc, "", dissolve_prog), "tr_compile_dissolve");
 
     SpfStateStore store;
     store.PublishGeneration({alf_prog, dissolve_prog});
