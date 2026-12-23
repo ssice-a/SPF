@@ -1,84 +1,73 @@
 # SPF (Silver Palace Framework)
 
-**银宫框架（Silver Palace Framework）** 是一款面向 **Unreal Engine 5.4（《白银之城》）** 的原生 C++17 ASI 运行时框架，致力于将 **UE 原生资源打包** 与 **声明式逻辑/控制/UI** 彻底解耦。
+面向《白银之城》的 Mod 运行时控制插件，用来在游戏内管理外观切换、实时调参、材质编辑、物理与 3D 交互。
 
-> 设计理念借鉴 [EFF](https://github.com/ssice-a/EFF)，但完全基于 UE 5.4 原生反射、原生物理与 Pak/IoStore 管线实现，无任何内嵌美术资源与 DX12 游戏渲染钩子。
+## 为什么需要这个插件
 
----
+在 UE5 游戏里，常规的 Pak Mod 只能做静态的模型或贴图替换，装进去是什么样，游戏里就一直是什么样。想按快捷键拆一件外套、拖滑块调体型或发色、用鼠标拖拽触发部位交互，或者微调一下材质效果，单靠替换 Pak 包本身是做不到的；就算靠改蓝图硬塞逻辑，不同 Mod 之间也容易互相覆盖、切场景失效，改一点东西就得重启游戏。
 
-## 核心特性
+SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
 
-- **资产与逻辑彻底分离**：网格、贴图、材质、Niagara 粒子、动画（`AnimSequence` / `AnimMontage`）和后处理物理蓝图（`PPABP`）全部走 UE 原生 Pak/IoStore；显隐切换、热键、滑块参数、动作触发、消融过渡、3D 骨骼交互、弹簧滤波与材质/MPC 覆写统一由编译型声明文件 `mod.ini` 与 `SPF.asi` 驱动。
-- **零 DX12 钩子独立分层控制台**：内置离屏 D3D11 分层窗口（`SpfModHubPanel`，支持中/英双语与磨砂玻璃主题），不挂钩游戏 DX12 SwapChain；采用不可变快照、滑块乐观更新 + 事件序号防回弹机制，渲染线程与游戏主线程零锁竞争。
-- **实时材质编辑器与消融/半透**：支持在线枚举角色材质槽、实时开关槽位显隐、克隆官方半透母材质平滑调透明度（`100%` 自动无损还原原材质）、动态调节标量/向量参数、捕获组合预设并一键保存为自定义 `mod.ini`，支持第三方纯 Pak 角色包无冲突导入。
-- **零场景扫描与低开销设计**：通过 `USkinnedMeshComponent` 生命周期 VTable 钩子与原生 C++ Detour 精确追踪目标网格，提供 3 模式无锁白名单、零扫描 `FName` 缓存、后台线程编译热重载与静默期 `0 Hz` 休眠，避免游玩与拖动滑块时的主线程卡顿。
-- **零资源内嵌 DLL**：`SPF.asi` 仅含纯代码（`/MT /W4 /WX` 静态链接），29 套 ModHub 线条图标采用外部预烘焙 `.dds`（`assets/icons/builtin/`）按需懒加载与 LRU 回收。
-- **完整作者扩展能力**：支持原生 `KawaiiPhysics` / `AnimDynamics` / `UnifiedPPABP` 后处理蓝图链、3D 骨骼点击拖拽交互（`[Interact*]` + `[Spring*]`）、全局 `[MPC*]` 光影覆写，以及可选的作者自定义 UE UMG 浮窗桥接（`BFL_SpfApi`）。
+- 模型、贴图、材质、物理和动画依然走游戏原本的 Pak 加载，不改游戏自带的加载方式；
+- 按键切换、滑块参数、形态键、材质覆写、3D 交互、控制面板和配置热重载统一交给 SPF 在游戏运行时处理。
 
----
+对玩家来说，装上插件就能直接用上带换装和交互功能的 Mod，也能顺手管理普通 Pak Mod；对作者来说，不用给每个角色重复写一套按键、UI 和防冲突逻辑，配一份 `mod.ini` 就能直接接入。如果你之前用过 [EFF](https://github.com/ssice-a/EFF)，整体用法会比较眼熟。
 
-## 默认快捷键
+## 能做什么
 
-| 快捷键 | 功能 |
+- **快捷键换装与部位显隐**  
+  支持按作者设定的按键或在面板里直接开关服装部件、切换组合预设。当前选中的状态会自动保存，下次进游戏不用重新调，角色在大世界和界面展示里也会同步生效。
+
+- **实时滑块、形态键与调色**  
+  如果 Mod 提供了形态键、颜色、透明度或其它可调参数，可以直接在面板里拖动滑块实时看到变化。设置里也提供「镜头拉近防虚化」开关，近距离看角色时不会被半透明抖动遮挡。
+
+- **物理、配件、动作与 3D 交互**  
+  支持 Mod 附带的物理蓝图、配件/特效挂载、溶解过渡与自定义动作；支持在游戏里直接用鼠标点击或拖拽指定部位进行实时互动。进入过场剧情时会自动避让，不干扰正常演出。
+
+- **普通纯 Pak Mod 也能用（在线材质编辑）**  
+  就算你装的是没有写 `mod.ini` 的普通 Pak 角色 Mod，也可以在面板里直接展开它的材质槽，实时开关某个部位的显隐、调半透明或修改材质参数，调满意后还能存成自己的配置，不需要改原包。
+
+- **独立控制面板与热重载**  
+  自带中/英文控制面板，独立悬浮显示，不改游戏本身的画面设置。调整 `spf.ini` 或 `mod.ini` 后不需要重启游戏，按快捷键就能热重载；需要对比原版外观或正常游玩时，也可以一键暂停全部效果。
+
+## 怎么用
+
+1. 通过你使用的 ASI 插件加载方式载入 `SPF.asi`，并把配套的 `config/` 配置与 `assets/` 图标放到对应的插件数据目录（`spf.ini`、`game_profile.ini`、`ue54_offsets.ini` 放在 `SPF/` 下即可）。
+2. 把支持 SPF 的 Mod（包含 Pak 文件与 `mod.ini` 的文件夹）放进你的 Mod 目录，正常启动游戏即可。
+3. 进游戏后按 `Insert` 打开控制面板，即可查看当前已识别的 Mod 并进行切换或调参。
+
+### 常用快捷键
+
+快捷键可以在面板设置页或 `spf.ini` 里按自己的习惯修改：
+
+| 默认按键 | 作用 |
 | :--- | :--- |
-| `Insert` | 打开 / 关闭 SPF 独立控制台（可在 `spf.ini` 或设置页修改） |
-| `Ctrl + Insert` | 强制呼出 ASI 独立分层控制台 |
-| `F10` | 热重载 `spf.ini` 与全部 `mod.ini`（默认不吞键，可与极光热重载联动） |
-| `F11` | 全局暂停 / 恢复全部 Mod 覆写与外观效果 |
+| `Insert` | 打开 / 关闭控制面板 |
+| `Ctrl + Insert` | 强制呼出默认独立面板（使用第三方自定义界面皮肤遇到问题时可用于切回） |
+| `F10` | 热重载 `spf.ini` 与所有 `mod.ini` 配置 |
+| `F11` | 临时暂停 / 恢复全部 Mod 覆写效果 |
 
----
+## 给 Mod 作者
 
-## 目录结构
+制作支持 SPF 的 Mod 时，网格、贴图、材质、物理蓝图和动画仍按标准 UE 5.4 方式打包，只需要在 Mod 目录放一份文本格式的 `mod.ini` 来声明按键组、形态键滑块、材质参数、交互区域或自定义界面即可。
 
-```text
-SPF/
-├── assets/icons/builtin/   # 29 套外部预烘焙 DDS 图标（绝不编进 DLL）
-├── config/                 # 默认全局配置（spf.ini / ue54_offsets.ini / game_profile.ini）
-├── deps/imgui/             # Dear ImGui（Win32 + D3D11/DX12 + Null）
-├── docs/                   # 架构规范、mod.ini v1 语法、资源调度与自定义 UMG 指南
-├── examples/               # 角色换装、3D 交互、全局消融、全局材质/MPC 与自定义 UI 示例
-├── src/
-│   ├── core/               # 纯 C++17 核心：INI 解析、表达式字节码 VM、状态存储、输入路由
-│   ├── assets/             # 外部资源懒加载（DDS/WIC LRU）与 IoStore (.utoc) 扫描器
-│   ├── ui/                 # 磨砂玻璃控制台面板与 UMG 浮窗编排器
-│   ├── ue/                 # UE 5.4 反射桥接、材质/物理/动画适配、VTable 钩子与 x64 Detour
-│   └── entry/              # ASI 入口、独立离屏 D3D11 分层窗与 Win32 输入挂钩
-├── tests/                  # 核心单测、20k-INI 性能与泄漏压测、UI 冒烟测试与宿主集成测试
-└── tools/                  # CLI 校验/转换工具、DX12 预览器、部署脚本与 UE 5.4 作者蓝图模板
-```
+仓库里提供了完整说明和可直接参考的配置示例：
 
----
+- 配置示例目录：[examples/](examples/)
+- 架构与 `mod.ini` 语法说明：[docs/architecture-and-spec.md](docs/architecture-and-spec.md)
+- 资源与调度实用指南：[docs/resource-scheduling-guide.md](docs/resource-scheduling-guide.md)
+- 自定义 UMG 界面接入指南：[docs/umg-author-guide.md](docs/umg-author-guide.md) · [docs/Author_Custom_UI_SDK.md](docs/Author_Custom_UI_SDK.md)
 
-## 构建、验证与部署
+## 从源码编译
 
-### 环境要求
-- Windows 10/11 x64
-- Visual Studio 2022（MSVC x64 工具链，C++17）
-
-### 一键编译与全套测试
+需要 Windows 10/11 (x64) 和 Visual Studio 2022（带 C++ 桌面开发工具链），在仓库根目录直接运行：
 
 ```bat
 build.bat
 ```
 
-脚本将依次完成：
-1. 编译 `bin/SPF.asi`（`/MT /W4 /WX /std:c++17`，零警告、零 DX12 导入）；
-2. 构建工具链：`bin/spf_validate.exe`（`mod.ini` 校验器）、`bin/spf_convert.exe`、`bin/spf_ui_preview.exe`；
-3. 自动运行全部 4 套验证套件（`test_spf_core`、`test_spf_perf`、`test_spf_ui_smoke`、`test_spf_dx12_hook`）及全部示例配置校验。
+编译完成后会在 `bin/` 下生成 `SPF.asi` 以及 `mod.ini` 校验工具 `spf_validate.exe`。
 
-### 本地部署至极光（Aurora）
+## 许可
 
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\deploy_aurora.ps1
-```
-
----
-
-## 相关文档
-
-- [架构设计与 `mod.ini` v1 规范](docs/architecture-and-spec.md)
-- [资源与调度实用指南](docs/resource-scheduling-guide.md)
-- [面板性能与零锁渲染说明](docs/panel-performance.md)
-- [作者自定义 UMG 与壳层接入指南](docs/umg-author-guide.md)
-- [作者自定义 UI SDK](docs/Author_Custom_UI_SDK.md)
-- [UE 5.4 角色蓝图模板工程说明](tools/ue_author/README.md)
+本项目基于 [MIT License](LICENSE) 开源。仓库不包含任何游戏本体资源，相关游戏资产版权归原版权方所有。
