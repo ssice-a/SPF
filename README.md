@@ -30,11 +30,42 @@ SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
 - **独立控制面板与热重载**  
   自带中/英文控制面板，独立悬浮显示，不改游戏本身的画面设置。调整 `spf.ini` 或 `mod.ini` 后不需要重启游戏，按快捷键就能热重载；需要对比原版外观或正常游玩时，也可以一键暂停全部效果。
 
-## 怎么用
+## 怎么安装与使用
 
-1. 通过你使用的 ASI 插件加载方式载入 `SPF.asi`，并把配套的 `config/` 配置与 `assets/` 图标放到对应的插件数据目录（`spf.ini`、`game_profile.ini`、`ue54_offsets.ini` 放在 `SPF/` 下即可）。
-2. 把支持 SPF 的 Mod（包含 Pak 文件与 `mod.ini` 的文件夹）放进你的 Mod 目录，正常启动游戏即可。
-3. 进游戏后按 `Insert` 打开控制面板，即可查看当前已识别的 Mod 并进行切换或调参。
+推荐使用 **极光加载器（[Aurora](https://github.com/Daturaxoxo/Aurora) · [官网](https://getaurora.moe)）** 来加载 SPF 与《白银之城》Mod。极光原生支持 `.pak` 模组与 `.asi` 插件注入，也与 SPF 的目录自动探测、`F10` 热重载联动以及持久化目录设计直接匹配。
+
+### 方式一：通过极光加载器安装（推荐）
+
+1. **安装极光加载器**  
+   前往 [Aurora GitHub 仓库](https://github.com/Daturaxoxo/Aurora)（或 [getaurora.moe](https://getaurora.moe)）下载安装极光加载器，首次打开按提示配置好《白银之城》游戏目录。
+
+2. **导入 `SPF.asi` 插件**  
+   获取编译好的 `SPF.asi`（从本仓库 Releases 下载，或本地运行 `build.bat` 在 `bin/SPF.asi` 生成），在极光加载器中作为注入插件（`.asi` / `SPF_Aurora_Plugin.zip`）导入并启用。  
+   > 如果你是从源码自行编译，可以直接运行仓库自带的部署脚本，自动把 `SPF.asi`、配置和 29 个内置图标同步到极光与游戏目录：
+   > ```powershell
+   > powershell -ExecutionPolicy Bypass -File tools\deploy_aurora.ps1 -AuroraModsDir "<游戏根目录>\SilverPalace\Content\Paks\AuroraMods"
+   > ```
+
+3. **配置与图标目录（`_SPF` 持久化）**  
+   极光在退出游戏时会清理 `Binaries\Win64\Everlight\`，因此 SPF 会自动把配置、状态、图标和日志存放在游戏 Mod 目录下的 `_SPF/` 文件夹中，避免配置丢失：
+   ```text
+   <游戏根目录>/SilverPalace/Content/Paks/AuroraMods/
+   ├── _SPF/
+   │   ├── spf.ini                    # 来自 config/spf.ini（全局设置与快捷键）
+   │   ├── game_profile.ini           # 来自 config/game_profile.ini（角色名与默认材质路径）
+   │   ├── ue54_offsets.ini           # 来自 config/ue54_offsets.ini（可选偏移配置）
+   │   ├── assets/icons/builtin/      # 来自 assets/icons/builtin/*.dds（29 个面板分类图标）
+   │   └── logic/                     # 可选：放入全局逻辑包（如 examples/SPF_Global_MaterialOverride）
+   └── <你的角色 Mod 文件夹>/          # 由极光管理的 .pak/.utoc 与对应 mod.ini
+   ```
+   > 即使不手动复制配置文件，只导入 `SPF.asi` 也能正常启动并自动创建 `_SPF/`；补齐 `config/` 与 `assets/icons/builtin/` 可获得完整中文角色名映射与面板图标。
+
+4. **导入 Mod 并启动游戏**  
+   像平常一样在极光里导入并启用角色 Mod（支持带 `mod.ini` 的 SPF Mod，也支持普通纯 Pak Mod），通过极光启动游戏。进游戏后按 `Insert` 打开 SPF 控制面板即可开始切换和调参。
+
+### 方式二：其他 ASI 加载器（便携模式）
+
+如果你使用的是其他 ASI 加载方式，将 `SPF.asi` 放入加载器的插件目录，并在同级新建 `SPF/` 文件夹，放入 `config/` 下的配置文件（`spf.ini`、`game_profile.ini`、`ue54_offsets.ini`）与 `assets/` 图标目录即可。
 
 ### 常用快捷键
 
