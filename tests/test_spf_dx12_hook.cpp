@@ -275,15 +275,25 @@ int main() {
                 Check(!ov_host2.Store().AnyActiveCurveAnimation() && !ov_host2.NeedsHighFreqTick(),
                       "panel_execute_action_second_click_stops_curve_animation");
 
-                // Regression: disable_camera_fade=true must NOT force permanent 60Hz high_freq_tick idle wakeups!
+                // Regression: disable_camera_fade=true must NOT force permanent 60Hz high_freq_tick idle wakeups,
+                // and saving via UI SaveGlobalConfig persists spf.ini cleanly without breaking zero-Hz idle sleep!
                 {
                     GlobalConfig fcfg = ov_host2.GetConfigSnapshot();
+                    Check(fcfg.disable_camera_fade == true, "runtime_host_default_disable_camera_fade_true");
                     fcfg.disable_camera_fade = true;
                     SaveGlobalConfig((tmp_ov / L"SPF" / L"spf.ini").u8string(), fcfg);
                     ov_host2.ReloadConfigAndMods();
                     ov_host2.OnGameThreadTick(tick_env);
                     Check(ov_host2.Config().disable_camera_fade && !ov_host2.NeedsHighFreqTick(),
                           "disable_camera_fade_preserves_zero_hz_idle_sleep");
+
+                    const uint64_t gen_before_save = ov_host2.Store().Generation();
+                    UiPanelEvent save_ev;
+                    save_ev.kind = UiPanelEvent::Kind::SaveGlobalConfig;
+                    ov_host2.EnqueueUiPanelEvent(save_ev);
+                    ov_host2.OnGameThreadTick(tick_env);
+                    Check(ov_host2.Store().Generation() == gen_before_save && !ov_host2.NeedsHighFreqTick(),
+                          "ui_save_global_config_does_not_force_immediate_reload_or_hf_tick");
                 }
 
                 // Regression: Rapid slider drag events coalesce to the final value and advance acked sequence,

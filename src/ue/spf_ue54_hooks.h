@@ -32,6 +32,8 @@ struct Ue54DiscoveredCdos {
     void* slider_cdo = nullptr;
     void* checkbox_cdo = nullptr;
     void* widget_bp_lib_cdo = nullptr;
+    void* kismet_sys_lib_cdo = nullptr;
+    void* kismet_mat_lib_cdo = nullptr;
     void* user_widget_cdo = nullptr;
     void* widget_tree_cdo = nullptr;
     void* game_engine_cdo = nullptr;

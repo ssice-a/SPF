@@ -517,8 +517,12 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
                 out_cdos.widget_bp_lib_cdo = obj;
                 bridge.CacheWidgetLibrary(obj);
                 ++rep.discovered_target_cdos;
-            } else if (EqualsIgnoreCase(name, "Default__KismetSystemLibrary")) {
+            } else if (!out_cdos.kismet_sys_lib_cdo && EqualsIgnoreCase(name, "Default__KismetSystemLibrary")) {
+                out_cdos.kismet_sys_lib_cdo = obj;
                 bridge.CacheKismetLibrary(obj);
+            } else if (!out_cdos.kismet_mat_lib_cdo && EqualsIgnoreCase(name, "Default__KismetMaterialLibrary")) {
+                out_cdos.kismet_mat_lib_cdo = obj;
+                bridge.CacheMaterialLibrary(obj);
             } else if (!out_cdos.user_widget_cdo && EqualsIgnoreCase(name, "Default__UserWidget")) {
                 out_cdos.user_widget_cdo = obj;
             } else if (!out_cdos.widget_tree_cdo && EqualsIgnoreCase(name, "Default__WidgetTree")) {

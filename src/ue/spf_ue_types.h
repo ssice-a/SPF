@@ -301,6 +301,12 @@ public:
         return false;
     }
 
+    // Native engine-level anti-fade (disables close-camera dither, NPC/crowd camera fade, and proximity fade).
+    // Returns true if native engine controls were applied/restored.
+    virtual bool ApplyNativeCameraAntiFade(bool /*disable_fade*/) {
+        return false;
+    }
+
     // Native UE AnimInstance / PostProcessAnimInstance FProperty data bus ([AnimVar*])
     virtual void SetAnimInstanceScalarProperty(
         UeComponentHandle /*comp*/, const std::string& /*prop_name*/, double /*value*/) {}

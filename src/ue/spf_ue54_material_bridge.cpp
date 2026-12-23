@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 
@@ -2666,6 +2667,49 @@ void* SpfUe54LiveBridge::FindKismetMaterialLibraryCdo() {
     return nullptr;
 }
 
+void SpfUe54LiveBridge::RememberMpcParameterFNames(void* mpc_obj) {
+    if (!IsFastUserPtr(mpc_obj) || !refl_.IsObjectAlive(mpc_obj)) return;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        if (auto it = mpc_fnames_warmed_.find(mpc_obj); it != mpc_fnames_warmed_.end()) {
+            if (refl_.ResolveWeak(it->second) == mpc_obj) return;
+            mpc_fnames_warmed_.erase(it);
+        }
+    }
+    const auto& prof = refl_.Profile();
+    auto warm_param_array = [&](const char* prop_name) {
+        uint32_t arr_off = 0;
+        const void* arr_field = refl_.FindPropertyField(mpc_obj, prop_name, arr_off, nullptr, false);
+        if (!arr_field) return;
+        const void* inner = refl_.GetArrayPropertyInner(arr_field);
+        const void* est = inner ? refl_.GetStructPropertyStruct(inner) : nullptr;
+        const int32_t esz = inner ? ReadAt<int32_t>(inner, prof.fprop_element_size) : 0;
+        uint32_t name_off = 0;
+        if (!est || esz <= 0 || esz > 256 ||
+            !refl_.FindPropertyOffset(est, "ParameterName", name_off, nullptr, true)) {
+            return;
+        }
+        const auto* data = ReadAt<const uint8_t*>(mpc_obj, arr_off);
+        const int32_t num = ReadAt<int32_t>(mpc_obj, arr_off + 8);
+        const int32_t max_n = ReadAt<int32_t>(mpc_obj, arr_off + 12);
+        if (!IsFastUserPtr(data) || num <= 0 || num > 1024 || num > max_n) return;
+        for (int32_t i = 0; i < num; ++i) {
+            const uint8_t* ep = data + static_cast<size_t>(i) * static_cast<size_t>(esz);
+            const UeFName fn = ReadAt<UeFName>(ep, name_off);
+            if (fn.IsNone()) continue;
+            const std::string resolved = refl_.ResolveFName(fn);
+            if (!resolved.empty()) refl_.RememberFName(resolved, fn);
+        }
+    };
+    InvokeWithSeh([&]() {
+        warm_param_array("ScalarParameters");
+        warm_param_array("VectorParameters");
+    });
+    std::lock_guard<std::mutex> lk(cache_mu_);
+    if (mpc_fnames_warmed_.size() >= 128u) mpc_fnames_warmed_.clear();
+    mpc_fnames_warmed_[mpc_obj] = refl_.MakeWeak(mpc_obj);
+}
+
 bool SpfUe54LiveBridge::SetMpcScalarParam(
     const std::string& mpc_ue_path,
     const std::string& param_name,
@@ -2686,6 +2730,8 @@ bool SpfUe54LiveBridge::SetMpcScalarParam(
     if (!world) return false;
     void* mpc = ResolveObjectByPath(mpc_ue_path, false);
     if (!mpc) return false;
+    // Reflect the MPC's own ScalarParameters/VectorParameters once so MakeFName never triggers a full FNamePool scan!
+    RememberMpcParameterFNames(mpc);
     const UeFName pn = refl_.MakeFName(param_name);
     if (pn.IsNone()) return false;
     const bool ok = InvokeReflectedFunction(kml, "SetScalarParameterValue", [&](void* buf, const std::vector<ReflectedParamInfo>& ps) {
@@ -2732,6 +2778,7 @@ bool SpfUe54LiveBridge::SetMpcVectorParam(
     if (!world) return false;
     void* mpc = ResolveObjectByPath(mpc_ue_path, false);
     if (!mpc) return false;
+    RememberMpcParameterFNames(mpc);
     const UeFName pn = refl_.MakeFName(param_name);
     if (pn.IsNone()) return false;
     const float rgba[4] = {r, g, b, a};
@@ -2754,6 +2801,401 @@ bool SpfUe54LiveBridge::SetMpcVectorParam(
         mpc_vector_cache_[cache_key] = {r, g, b, a};
     }
     return ok;
+}
+
+bool SpfUe54LiveBridge::ExecuteConsoleCommand(const std::string& cmd) {
+    if (cmd.empty() || !refl_.Symbols().process_event) return false;
+    void* ksl = FindKismetSystemLibraryCdo();
+    if (!ksl) return false;
+    void* world = ResolveLiveWorldFast();
+    void* pc = world ? ResolvePlayerControllerFromWorldFast(world) : FindPrimaryPlayerController();
+    if (!world) world = pc;
+    if (!world) return false;
+    OwnedUeFString cmd_fstr(cmd);
+    return InvokeReflectedFunction(
+        ksl, "ExecuteConsoleCommand",
+        [&](void* buf, const std::vector<ReflectedParamInfo>& ps) {
+            for (const auto& p : ps) {
+                if (ParamNameMatches(p.name, {"WorldContextObject"})) {
+                    Ue54ReflectionReader::WritePtrParam(buf, p, world);
+                } else if (ParamNameMatches(p.name, {"Command"})) {
+                    UeFString v = cmd_fstr.View();
+                    std::memcpy(static_cast<uint8_t*>(buf) + p.offset, &v, sizeof(UeFString));
+                } else if (ParamNameMatches(p.name, {"SpecificPlayer"})) {
+                    Ue54ReflectionReader::WritePtrParam(buf, p, pc);
+                }
+            }
+        });
+}
+
+void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(
+    void*& out_camera_sys,
+    void*& out_role_mgr,
+    void*& out_npc_flow_mgr,
+    void*& out_npc_crowd_mgr,
+    void*& out_scenario_mgr) {
+    out_camera_sys = refl_.ResolveWeak(cached_sp_camera_sys_weak_);
+    out_role_mgr = refl_.ResolveWeak(cached_sp_role_mgr_weak_);
+    out_npc_flow_mgr = refl_.ResolveWeak(cached_sp_npc_flow_mgr_weak_);
+    out_npc_crowd_mgr = refl_.ResolveWeak(cached_sp_npc_crowd_mgr_weak_);
+    out_scenario_mgr = refl_.ResolveWeak(cached_sp_scenario_mgr_weak_);
+    if (out_camera_sys && out_role_mgr && out_npc_flow_mgr && out_npc_crowd_mgr && out_scenario_mgr) {
+        return; // O(1) fast path: all 5 live Silver Palace game systems already cached!
+    }
+
+    void* world = ResolveLiveWorldFast();
+    if (!IsFastUserPtr(world) || !refl_.IsObjectAlive(world)) return;
+
+    const auto& prof = refl_.Profile();
+    InvokeWithSeh([&]() {
+        if (off_world_game_instance_ == UINT32_MAX) {
+            uint32_t off = 0;
+            if (refl_.FindPropertyOffset(world, "OwningGameInstance", off, nullptr, false)) {
+                off_world_game_instance_ = off;
+            }
+        }
+        if (off_world_game_instance_ == UINT32_MAX) return;
+        void* gi = ReadAt<void*>(world, off_world_game_instance_);
+        if (!IsFastUserPtr(gi) || !refl_.IsObjectAlive(gi)) return;
+
+        if (off_gi_gsm_ == UINT32_MAX) {
+            uint32_t off = 0;
+            if (refl_.FindPropertyOffset(gi, "GameSystemManager", off, nullptr, false)) {
+                off_gi_gsm_ = off;
+            }
+        }
+        if (off_gi_gsm_ == UINT32_MAX) return;
+        void* gsm = ReadAt<void*>(gi, off_gi_gsm_);
+        if (!IsFastUserPtr(gsm) || !refl_.IsObjectAlive(gsm)) return;
+
+        if (off_gsm_map_ == UINT32_MAX) {
+            uint32_t off = 0;
+            if (refl_.FindPropertyOffset(gsm, "m_mapGameSystem", off, nullptr, false)) {
+                off_gsm_map_ = off;
+            }
+        }
+        if (off_gsm_collected_map_ == UINT32_MAX) {
+            uint32_t off = 0;
+            if (refl_.FindPropertyOffset(gsm, "CollectedGameSystem", off, nullptr, false)) {
+                off_gsm_collected_map_ = off;
+            }
+        }
+
+        auto class_matches_hierarchy = [&](const void* cls_ptr, const char* target_name) -> bool {
+            const void* cur = cls_ptr;
+            for (int depth = 0; cur && depth < 8 && IsFastUserPtr(cur); ++depth) {
+                if (!refl_.IsObjectAlive(cur)) break;
+                if (EqualsIgnoreCase(refl_.GetObjectName(cur), target_name)) return true;
+                cur = ReadAt<const void*>(cur, prof.ustruct_super);
+            }
+            return false;
+        };
+
+        auto scan_system_tmap = [&](uint32_t map_off) {
+            if (map_off == UINT32_MAX) return;
+            const uint8_t* map_base = static_cast<const uint8_t*>(gsm) + map_off;
+            const uint8_t* elem_data = ReadAt<const uint8_t*>(map_base, 0x00);
+            const int32_t array_num = ReadAt<int32_t>(map_base, 0x08);
+            const int32_t array_max = ReadAt<int32_t>(map_base, 0x0C);
+            if (!IsFastUserPtr(elem_data) || array_num <= 0 || array_num > 512 || array_num > array_max) return;
+
+            // Self-verify UE 5.4 TBitArray<TInlineAllocator<4>> AllocationFlags at +0x10
+            const uint32_t* bit_words = nullptr;
+            const int32_t num_bits = ReadAt<int32_t>(map_base, 0x28);
+            const int32_t max_bits = ReadAt<int32_t>(map_base, 0x2C);
+            if (num_bits == array_num && max_bits >= array_num && max_bits <= 4096) {
+                if (max_bits <= 128) {
+                    bit_words = reinterpret_cast<const uint32_t*>(map_base + 0x10);
+                } else {
+                    const auto* sec = ReadAt<const uint32_t*>(map_base, 0x20);
+                    if (IsFastUserPtr(sec)) bit_words = sec;
+                }
+            }
+
+            // Each TSetElement<TPair<UClass*, USPGameSystem*>> on x64 is 24 bytes:
+            //   +0x00 Key (UClass*), +0x08 Value (USPGameSystem*), +0x10 HashNextId (4B), +0x14 HashIndex (4B).
+            constexpr size_t kElemStride = 24u;
+            for (int32_t i = 0; i < array_num; ++i) {
+                if (bit_words) {
+                    if ((bit_words[static_cast<size_t>(i) >> 5] & (1u << (static_cast<unsigned>(i) & 31u))) == 0u) {
+                        continue;
+                    }
+                }
+                const uint8_t* ep = elem_data + static_cast<size_t>(i) * kElemStride;
+                void* key_cls = ReadAt<void*>(ep, 0x00);
+                void* sys_obj = ReadAt<void*>(ep, 0x08);
+                if (!IsFastUserPtr(key_cls) || !IsFastUserPtr(sys_obj)) continue;
+                if (!refl_.IsObjectAlive(key_cls) || !refl_.IsObjectAlive(sys_obj)) continue;
+                void* val_cls = refl_.GetObjectClass(sys_obj);
+                if (!IsFastUserPtr(val_cls) || !refl_.IsObjectAlive(val_cls)) continue;
+
+                auto matches = [&](const char* target) -> bool {
+                    return class_matches_hierarchy(key_cls, target) || class_matches_hierarchy(val_cls, target);
+                };
+                if (!out_camera_sys && matches("SPCameraGameSystem")) {
+                    out_camera_sys = sys_obj;
+                    cached_sp_camera_sys_weak_ = refl_.MakeWeak(sys_obj);
+                } else if (!out_role_mgr && matches("SPRoleManagerSystem")) {
+                    out_role_mgr = sys_obj;
+                    cached_sp_role_mgr_weak_ = refl_.MakeWeak(sys_obj);
+                } else if (!out_npc_flow_mgr && matches("NPCFlowManager")) {
+                    out_npc_flow_mgr = sys_obj;
+                    cached_sp_npc_flow_mgr_weak_ = refl_.MakeWeak(sys_obj);
+                } else if (!out_npc_crowd_mgr && matches("NPCCrowdManager")) {
+                    out_npc_crowd_mgr = sys_obj;
+                    cached_sp_npc_crowd_mgr_weak_ = refl_.MakeWeak(sys_obj);
+                } else if (!out_scenario_mgr && matches("ScenarioPlayerManager")) {
+                    out_scenario_mgr = sys_obj;
+                    cached_sp_scenario_mgr_weak_ = refl_.MakeWeak(sys_obj);
+                }
+            }
+        };
+
+        scan_system_tmap(off_gsm_map_);
+        if (!out_camera_sys || !out_role_mgr || !out_npc_flow_mgr || !out_npc_crowd_mgr || !out_scenario_mgr) {
+            scan_system_tmap(off_gsm_collected_map_);
+        }
+    });
+}
+
+bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
+    if (!IsReady()) return false;
+
+    void* cam_sys = nullptr;
+    void* role_mgr = nullptr;
+    void* npc_flow_mgr = nullptr;
+    void* npc_crowd_mgr = nullptr;
+    void* scenario_mgr = nullptr;
+    DiscoverSpGameSystemsFast(cam_sys, role_mgr, npc_flow_mgr, npc_crowd_mgr, scenario_mgr);
+
+    auto invoke_set_ignore_dither = [&](bool ignore) -> bool {
+        if (!cam_sys || !refl_.IsObjectAlive(cam_sys) || !refl_.Symbols().process_event) return false;
+        // ECameraIgnoreDitherReason::CameraDebugger = 3 (dedicated non-gameplay bitmask slot)
+        constexpr int64_t kReasonCameraDebugger = 3;
+        return InvokeReflectedFunction(
+            cam_sys, "SetIgnoreDither",
+            [&](void* buf, const std::vector<ReflectedParamInfo>& ps) {
+                for (const auto& p : ps) {
+                    if (ParamNameMatches(p.name, {"In_IgnoreDither", "bIgnoreDither", "IgnoreDither"})) {
+                        Ue54ReflectionReader::WriteBoolParam(buf, p, ignore);
+                    } else if (ParamNameMatches(p.name, {"Reason"})) {
+                        Ue54ReflectionReader::WriteIntParam(buf, p, kReasonCameraDebugger);
+                    }
+                }
+            });
+    };
+
+    if (!disable_fade) {
+        bool restored_any = false;
+        if (sp_camera_ignore_dither_applied_) {
+            invoke_set_ignore_dither(false);
+            sp_camera_ignore_dither_applied_ = false;
+            restored_any = true;
+        }
+        size_t restored_fields = 0;
+        InvokeWithSeh([&]() {
+            for (const auto& rec : anti_fade_float_backups_) {
+                void* obj = refl_.ResolveWeak(rec.obj_weak);
+                if (!obj) continue;
+                WriteAt<float>(obj, rec.offset, rec.orig_value);
+                ++restored_fields;
+            }
+        });
+        if (!anti_fade_float_backups_.empty()) {
+            anti_fade_float_backups_.clear();
+            restored_any = true;
+        }
+        if (anti_fade_cvar_state_ == 1) {
+            ExecuteConsoleCommand("r.DitherByCamera 1");
+            ExecuteConsoleCommand("r.DitherByCamera.TriggerDistance 400");
+            anti_fade_cvar_state_ = 0;
+            restored_any = true;
+        }
+        anti_fade_diag_mask_ = 0;
+        if (restored_any) {
+            SpfLogger::Instance().Log(
+                LogLevel::Info, "UE54",
+                "Native anti-fade disabled & restored (fields=%zu cam_dither=restored r.DitherByCamera=1)",
+                restored_fields);
+        }
+        return restored_any;
+    }
+
+    // ---- Enable built-in multi-layer Silver Palace anti-fade ----
+    bool applied_any = false;
+    uint32_t new_diag_bits = 0;
+    std::string diag_detail;
+
+    auto append_diag = [&](const char* fmt, ...) {
+        char tmp[192];
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        va_end(ap);
+        if (!diag_detail.empty()) diag_detail += ' ';
+        diag_detail += tmp;
+    };
+
+    auto patch_float_field = [&](void* obj, uint32_t byte_off, float target_val, const char* tag) -> bool {
+        if (!IsFastUserPtr(obj) || !refl_.IsObjectAlive(obj)) return false;
+        const float cur = ReadAt<float>(obj, byte_off);
+        bool have_backup = false;
+        for (const auto& b : anti_fade_float_backups_) {
+            if (b.obj_weak.expected_ptr == obj && b.offset == byte_off && refl_.ResolveWeak(b.obj_weak) == obj) {
+                have_backup = true;
+                break;
+            }
+        }
+        if (!have_backup) {
+            AntiFadeFloatBackup b;
+            b.obj_weak = refl_.MakeWeak(obj);
+            b.offset = byte_off;
+            b.orig_value = cur;
+            anti_fade_float_backups_.push_back(b);
+            if (tag) append_diag("%s=%.3g->%.3g", tag, static_cast<double>(cur), static_cast<double>(target_val));
+        }
+        if (std::fabs(cur - target_val) > 1e-4f) {
+            WriteAt<float>(obj, byte_off, target_val);
+        }
+        return true;
+    };
+
+    auto patch_obj_float = [&](void* obj, const char* prop_name, float target_val, const char* tag) -> bool {
+        uint32_t off = 0;
+        int32_t esz = 0;
+        if (!refl_.FindPropertyOffset(obj, prop_name, off, &esz, false) || esz != 4) return false;
+        return patch_float_field(obj, off, target_val, tag);
+    };
+
+    auto patch_struct_float = [&](void* obj, const char* struct_prop, const char* sub_prop, float target_val, const char* tag) -> bool {
+        uint32_t s_off = 0;
+        const void* s_field = refl_.FindPropertyField(obj, struct_prop, s_off, nullptr, false);
+        if (!s_field) return false;
+        const void* st = refl_.GetStructPropertyStruct(s_field);
+        if (!st) return false;
+        uint32_t sub_off = 0;
+        int32_t sub_esz = 0;
+        if (!refl_.FindPropertyOffset(st, sub_prop, sub_off, &sub_esz, true) || sub_esz != 4) return false;
+        return patch_float_field(obj, s_off + sub_off, target_val, tag);
+    };
+
+    auto read_obj_ptr_prop = [&](void* obj, const char* prop_name) -> void* {
+        if (!IsFastUserPtr(obj) || !refl_.IsObjectAlive(obj)) return nullptr;
+        uint32_t off = 0;
+        if (!refl_.FindPropertyOffset(obj, prop_name, off, nullptr, false)) return nullptr;
+        void* p = ReadAt<void*>(obj, off);
+        return (IsFastUserPtr(p) && refl_.IsObjectAlive(p)) ? p : nullptr;
+    };
+
+    // Layer 1: SPCameraGameSystem::SetIgnoreDither(true, CameraDebugger)
+    // Stops FSPCameraCollisionModule from triggering MIE_DynamicDither / MIE_DitherShader on player & NPCs!
+    if (invoke_set_ignore_dither(true)) {
+        sp_camera_ignore_dither_applied_ = true;
+        applied_any = true;
+        if ((anti_fade_diag_mask_ & 1u) == 0u) {
+            new_diag_bits |= 1u;
+            append_diag("CamSys.SetIgnoreDither(1,3)=ok");
+        }
+    }
+
+    // Layer 2–5: Silver Palace live DataAssets (direct from live SPGameSystems, zero forced disk loads!)
+    InvokeWithSeh([&]() {
+        // Layer 2: RoleManagerConfig (drives dynamic CameraDitherRadiusWS & r.DitherByCamera.TriggerDistance)
+        if (void* role_cfg = read_obj_ptr_prop(role_mgr, "RoleManagerConfig")) {
+            const bool log_new = (anti_fade_diag_mask_ & 2u) == 0u;
+            bool ok = false;
+            ok |= patch_obj_float(role_cfg, "DitherTriggerDistanceMin", 0.0f, log_new ? "Role.Min" : nullptr);
+            ok |= patch_obj_float(role_cfg, "DitherTriggerDistanceMax", 0.0f, log_new ? "Role.Max" : nullptr);
+            ok |= patch_obj_float(role_cfg, "DitherTriggerDistanceDynamicRatio", 0.0f, log_new ? "Role.DynRatio" : nullptr);
+            ok |= patch_struct_float(
+                role_cfg, "CameraDitherRadiusWSConfig", "DitherRadiusWSDefaultCoefficient", 0.0f,
+                log_new ? "Role.RadiusCoeff" : nullptr);
+            if (ok) {
+                applied_any = true;
+                if (log_new) new_diag_bits |= 2u;
+            }
+        }
+
+        // Layer 3: NPCFlowConfig (walking/cycling passersby: camera close fade + player/horse collision & stopped proximity fade!)
+        if (void* flow_cfg = read_obj_ptr_prop(npc_flow_mgr, "NPCFlowConfig")) {
+            const bool log_new = (anti_fade_diag_mask_ & 4u) == 0u;
+            bool ok = false;
+            ok |= patch_obj_float(flow_cfg, "CameraAroundCheckRadius", 0.0f, log_new ? "Flow.CamAroundR" : nullptr);
+            ok |= patch_obj_float(flow_cfg, "CameraHideCheckRadius", 0.0f, log_new ? "Flow.CamHideR" : nullptr);
+            ok |= patch_obj_float(flow_cfg, "CameraHideFadeRatio", 1.0f, log_new ? "Flow.CamHideRatio" : nullptr);
+            ok |= patch_obj_float(flow_cfg, "CollisionFadeRadius", 0.0f, log_new ? "Flow.ColR" : nullptr);
+            ok |= patch_obj_float(flow_cfg, "HorseCollisionFadeRadius", 0.0f, log_new ? "Flow.HorseColR" : nullptr);
+            ok |= patch_obj_float(flow_cfg, "CollisionFadeRatio", 1.0f, log_new ? "Flow.ColRatio" : nullptr);
+            ok |= patch_obj_float(flow_cfg, "StopedNPCFadeDelay", 1000000.0f, log_new ? "Flow.StopDelay" : nullptr);
+            if (ok) {
+                applied_any = true;
+                if (log_new) new_diag_bits |= 4u;
+            }
+        }
+
+        // Layer 4: NPCCrowdConfig (ambient crowd VAT passersby camera fade)
+        if (void* crowd_cfg = read_obj_ptr_prop(npc_crowd_mgr, "CrowdConfig")) {
+            const bool log_new = (anti_fade_diag_mask_ & 8u) == 0u;
+            bool ok = false;
+            ok |= patch_obj_float(crowd_cfg, "CameraHideFadeRatio", 1.0f, log_new ? "Crowd.CamHideRatio" : nullptr);
+            ok |= patch_obj_float(crowd_cfg, "CameraHideFadeTimeDelay", 1000000.0f, log_new ? "Crowd.CamDelay" : nullptr);
+            if (ok) {
+                applied_any = true;
+                if (log_new) new_diag_bits |= 8u;
+            }
+        }
+
+        // Layer 5: ScenarioConfig.DPlayerCollisionData (story / interactive character proximity collision fade)
+        if (void* scen_cfg = read_obj_ptr_prop(scenario_mgr, "ScenarioConfig")) {
+            const bool log_new = (anti_fade_diag_mask_ & 16u) == 0u;
+            bool ok = false;
+            ok |= patch_struct_float(scen_cfg, "DPlayerCollisionData", "CollisionFadeRadius", 0.0f, log_new ? "Scen.ColR" : nullptr);
+            ok |= patch_struct_float(scen_cfg, "DPlayerCollisionData", "HorseCollisionFadeRadius", 0.0f, log_new ? "Scen.HorseColR" : nullptr);
+            ok |= patch_struct_float(scen_cfg, "DPlayerCollisionData", "Opacity", 1.0f, log_new ? "Scen.Opacity" : nullptr);
+            if (ok) {
+                applied_any = true;
+                if (log_new) new_diag_bits |= 16u;
+            }
+        }
+    });
+
+    // Layer 6: Global UE renderer camera-dither CVars (once per enable / map load)
+    if (anti_fade_cvar_state_ != 1) {
+        const bool c1 = ExecuteConsoleCommand("r.DitherByCamera 0");
+        const bool c2 = ExecuteConsoleCommand("r.DitherByCamera.TriggerDistance 0");
+        if (c1 || c2) {
+            anti_fade_cvar_state_ = 1;
+            applied_any = true;
+            if ((anti_fade_diag_mask_ & 32u) == 0u) {
+                new_diag_bits |= 32u;
+                append_diag("CVar(r.DitherByCamera=0)=%d/%d", c1 ? 1 : 0, c2 ? 1 : 0);
+            }
+        }
+    }
+
+    if (new_diag_bits != 0u) {
+        anti_fade_diag_mask_ |= new_diag_bits;
+        SpfLogger::Instance().Log(
+            LogLevel::Info, "UE54",
+            "Native anti-fade active (mask=0x%X): %s",
+            anti_fade_diag_mask_, diag_detail.c_str());
+    }
+    return applied_any;
+}
+
+void SpfUe54LiveBridge::RestoreAntiFadeMemoryOnly() {
+    if (anti_fade_float_backups_.empty()) return;
+    InvokeWithSeh([&]() {
+        for (const auto& rec : anti_fade_float_backups_) {
+            void* obj = refl_.ResolveWeak(rec.obj_weak);
+            if (!obj) continue;
+            WriteAt<float>(obj, rec.offset, rec.orig_value);
+        }
+    });
+    anti_fade_float_backups_.clear();
+    sp_camera_ignore_dither_applied_ = false;
+    anti_fade_cvar_state_ = -1;
+    anti_fade_diag_mask_ = 0;
 }
 
 } // namespace spf

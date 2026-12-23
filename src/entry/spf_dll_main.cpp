@@ -180,6 +180,32 @@ std::string SpfRuntimeHost::AutoDetectAuroraModsDir() const {
     return {};
 }
 
+void SpfRuntimeHost::ReassertCameraAntiFadeIfEnabled(bool force) {
+    if (!ue_bridge_.IsReady()) return;
+    if (!config_.disable_camera_fade || store_.IsGlobalPaused()) return;
+    const uint64_t now_ms = GetTickCount64();
+    if (!force && last_antifade_reassert_ms_ != 0 && (now_ms - last_antifade_reassert_ms_) < 1500u) {
+        return;
+    }
+    last_antifade_reassert_ms_ = now_ms;
+    ue_runtime_.ApplyCameraAntiFade(true);
+}
+
+bool SpfRuntimeHost::SaveGlobalConfigAndSuppressWatchLocked() {
+    if (!SaveGlobalConfig(config_ini_path_, config_)) return false;
+    std::error_code ec;
+    const std::filesystem::path p(Utf8ToWideLocal(config_ini_path_));
+    if (std::filesystem::is_regular_file(p, ec) && !ec) {
+        const auto sz = std::filesystem::file_size(p, ec);
+        const auto ft = ec ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(p, ec);
+        if (!ec) {
+            std::lock_guard<std::mutex> slk(self_cfg_stamp_mu_);
+            self_cfg_stamp_ = {static_cast<uint64_t>(sz), static_cast<int64_t>(ft.time_since_epoch().count())};
+        }
+    }
+    return true;
+}
+
 void SpfRuntimeHost::SyncLiveBridgeBindings() {
     discovery_interval_ms_.store(0, std::memory_order_release);
     ue_vtable_hooker_.UninstallAll();
@@ -233,6 +259,7 @@ void SpfRuntimeHost::ActivateVerifiedBridge(const Ue54SymbolVerificationReport& 
             if (need_verify) {
                 SchedulePostBindVerify(need_phys_retry ? 50u : 250u, need_phys_retry ? 3 : 1);
             }
+            ReassertCameraAntiFadeIfEnabled(false);
             BumpUiRevision();
             if (panel_.IsOpen()) {
                 overlay_window_.Wake();
@@ -243,12 +270,16 @@ void SpfRuntimeHost::ActivateVerifiedBridge(const Ue54SymbolVerificationReport& 
             cut_env.game_in_cutscene = in_cutscene;
             if (ue_bridge_.ConsumeMapContextChanged()) {
                 ue_bridge_.PurgeStaleCaches();
+                last_antifade_reassert_ms_ = 0;
                 ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
                 ui_orchestrator_.OnMapTransition(store_, config_, ue_runtime_.CollectEntityCounts(), cut_env);
             }
             if (in_cutscene != prev_in_cutscene_) {
                 prev_in_cutscene_ = in_cutscene;
                 ue_runtime_.ResyncAllComponents(store_, cut_env);
+                if (!in_cutscene) {
+                    ReassertCameraAntiFadeIfEnabled(true);
+                }
                 if (ui_orchestrator_.HasAnyActiveOverlay()) {
                     ui_orchestrator_.TickDynamicVisibility(store_, cut_env);
                 }
@@ -408,6 +439,9 @@ bool SpfRuntimeHost::TryAutoDiscoverLiveUeSymbols() {
     if (cdos.player_controller_cdo) ue_bridge_.SetPlayerControllerClass(refl.GetObjectClass(cdos.player_controller_cdo));
     if (cdos.world_cdo) ue_bridge_.SetWorldClass(refl.GetObjectClass(cdos.world_cdo));
     if (cdos.live_game_engine) ue_bridge_.CacheLiveGameEngine(cdos.live_game_engine);
+    if (cdos.widget_bp_lib_cdo) ue_bridge_.CacheWidgetLibrary(cdos.widget_bp_lib_cdo);
+    if (cdos.kismet_sys_lib_cdo) ue_bridge_.CacheKismetLibrary(cdos.kismet_sys_lib_cdo);
+    if (cdos.kismet_mat_lib_cdo) ue_bridge_.CacheMaterialLibrary(cdos.kismet_mat_lib_cdo);
     discovered_cdos_ = std::move(cdos);
     publish_on_bind_ = true;
     if (win32_input_.IsAttached()) {
@@ -457,6 +491,11 @@ void SpfRuntimeHost::Shutdown(bool allow_ue_calls) {
     SpfLogger::Instance().Log(LogLevel::Info, "HOST", "SPF shutting down (allow_ue_calls=%d)...", allow_ue_calls ? 1 : 0);
     overlay_window_.Stop();
     ue_vtable_hooker_.UninstallAll();
+    if (allow_ue_calls && ue_bridge_.IsReady()) {
+        ue_runtime_.ApplyCameraAntiFade(false);
+    } else {
+        ue_bridge_.RestoreAntiFadeMemoryOnly();
+    }
     ue_bridge_.RestoreUnlockedExcludedPhysicsBonesMemoryOnly();
     ue_bridge_.RestoreMorphTargetCompatMemoryOnly();
     ue_bridge_.RestoreSavedNeedInitPpabpMemoryOnly();
@@ -1148,10 +1187,22 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
                 if (w.kind == WatchKind::ConfigDir) {
                     const auto cur_stamp = read_file_stamp(config_ini_path_);
                     const auto cur_prof_stamp = read_file_stamp(game_profile_ini_path_);
-                    if (cur_stamp != last_cfg_stamp || cur_prof_stamp != last_prof_stamp) {
+                    std::pair<uint64_t, int64_t> self_stamp{0, 0};
+                    {
+                        std::lock_guard<std::mutex> slk(self_cfg_stamp_mu_);
+                        self_stamp = self_cfg_stamp_;
+                    }
+                    const bool cfg_changed = (cur_stamp != last_cfg_stamp);
+                    const bool prof_changed = (cur_prof_stamp != last_prof_stamp);
+                    if (cfg_changed || prof_changed) {
                         last_cfg_stamp = cur_stamp;
                         last_prof_stamp = cur_prof_stamp;
-                        watch_reload_due_ms = GetTickCount64() + 300u;
+                        const bool only_self_cfg_write =
+                            cfg_changed && !prof_changed &&
+                            self_stamp.first != 0 && cur_stamp == self_stamp;
+                        if (!only_self_cfg_write) {
+                            watch_reload_due_ms = GetTickCount64() + 300u;
+                        }
                     }
                 } else {
                     watch_reload_due_ms = GetTickCount64() + 300u;
@@ -2092,12 +2143,16 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
             live_env.game_in_cutscene = live_env.game_in_cutscene || in_cutscene;
             if (map_changed) {
                 ue_bridge_.PurgeStaleCaches();
+                last_antifade_reassert_ms_ = 0;
                 ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
                 ui_orchestrator_.OnMapTransition(store_, config_, ue_runtime_.CollectEntityCounts(), live_env);
             }
             if (live_env.game_in_cutscene != prev_in_cutscene_) {
                 prev_in_cutscene_ = live_env.game_in_cutscene;
                 ue_runtime_.ResyncAllComponents(store_, live_env);
+                if (!live_env.game_in_cutscene) {
+                    ReassertCameraAntiFadeIfEnabled(true);
+                }
             }
             const size_t prev_tracked = ue_vtable_hooker_.TrackedLiveComponentCount();
             // Calibrate before scanning so a lifecycle upgrade requests one bounded
@@ -2416,6 +2471,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 store_.SetGlobalPaused(!store_.IsGlobalPaused());
                 ue_vtable_hooker_.RebuildModTargetWhitelist(store_, ue_runtime_);
                 ue_runtime_.ResyncAllComponents(store_, live_env);
+                last_antifade_reassert_ms_ = 0;
                 ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
                 ui_orchestrator_.OnGlobalPauseChanged(store_.IsGlobalPaused(), store_, live_env);
                 break;
@@ -2425,7 +2481,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 break;
             case UiPanelEvent::Kind::SaveGlobalConfig: {
                 const bool prev_mat_mods_only = ue_runtime_.MaterialModsOnly();
-                SaveGlobalConfig(config_ini_path_, config_);
+                SaveGlobalConfigAndSuppressWatchLocked();
                 auto_hot_reload_cached_.store(config_.auto_hot_reload, std::memory_order_release);
                 SpfLogger::Instance().SetLevel(ParseLogLevel(config_.log_level));
                 input_router_.SetGlobalConfig(config_);
@@ -2439,6 +2495,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                     ue_runtime_.ResyncAllComponents(store_, live_env);
                 }
                 RebuildWatchedVkTable();
+                last_antifade_reassert_ms_ = 0;
                 ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
                 break;
             }
@@ -2864,11 +2921,15 @@ bool SpfRuntimeHost::OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers,
         ue_bridge_.QueryLiveGameContext(in_cut, pawn);
         if (ue_bridge_.ConsumeMapContextChanged()) {
             ue_bridge_.PurgeStaleCaches();
+            last_antifade_reassert_ms_ = 0;
+            ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
             ui_orchestrator_.OnMapTransition(store_, config_, ue_runtime_.CollectEntityCounts(), env_ctx);
         }
         if (ue_bridge_.ConsumePlayerPawnChanged()) {
             ue_vtable_hooker_.RefreshPlayerPawnOwnership(ue_bridge_, ue_runtime_);
+            ReassertCameraAntiFadeIfEnabled(false);
         }
+        ReassertCameraAntiFadeIfEnabled(false);
         counts = ue_runtime_.CollectEntityCounts();
         on_screen_filtered = ue_runtime_.CollectOnScreenActiveModIds(active, preferred_world, &off_screen_mods);
         if (!on_screen_filtered) {
@@ -2943,6 +3004,7 @@ bool SpfRuntimeHost::OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers,
         store_.SetGlobalPaused(!store_.IsGlobalPaused());
         ue_vtable_hooker_.RebuildModTargetWhitelist(store_, ue_runtime_);
         ue_runtime_.ResyncAllComponents(store_, env_ctx);
+        last_antifade_reassert_ms_ = 0;
         ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
         ui_orchestrator_.OnGlobalPauseChanged(store_.IsGlobalPaused(), store_, env_ctx);
         BumpUiRevision();

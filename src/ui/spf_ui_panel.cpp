@@ -3454,11 +3454,11 @@ void SpfModHubPanel::RenderSettingsTab(
 
     if (draw_setting_toggle(
             "##ToggleCamAntiFade",
-            L("镜头近距防虚化", "Disable Close-Camera Fade"),
+            L("镜头近距防虚化", "Disable Close-Camera & Proximity Fade"),
             L("已启用", "Enabled"), L("已关闭", "Disabled"),
             config.disable_camera_fade,
-            L("拉近视角时禁止角色模型自动半透消失（通过游戏原生物理材质参数集合 MPC 实时控制，零额外性能开销）。",
-              "Prevents characters from fading out when zooming the camera close (via native UE MPC, zero extra overhead)."))) {
+            L("默认开启：内置关闭主控角色近镜头虚化、NPC/路人贴近镜头虚化，以及角色互相靠太近时的虚化（零每帧轮询，关闭后自动还原原版数值）。",
+              "On by default: prevents close-camera fade on characters/NPCs/passersby and character-to-character proximity fade (zero per-frame polling, cleanly restores vanilla values when disabled)."))) {
         config.disable_camera_fade = !config.disable_camera_fade;
         out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
     }

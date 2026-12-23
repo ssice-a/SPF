@@ -273,6 +273,8 @@ public:
         const std::string& mpc_ue_path,
         const std::string& param_name,
         float r, float g, float b, float a) override;
+    bool ApplyNativeCameraAntiFade(bool disable_fade) override;
+    void RestoreAntiFadeMemoryOnly();
 
     void SetAnimInstanceScalarProperty(
         UeComponentHandle comp, const std::string& prop_name, double value) override;
@@ -540,6 +542,14 @@ private:
     void* FindKismetSystemLibraryCdo();
     void* FindKismetMaterialLibraryCdo();
     void* FindWidgetBlueprintLibraryCdo();
+    void RememberMpcParameterFNames(void* mpc_obj);
+    bool ExecuteConsoleCommand(const std::string& cmd);
+    void DiscoverSpGameSystemsFast(
+        void*& out_camera_sys,
+        void*& out_role_mgr,
+        void*& out_npc_flow_mgr,
+        void*& out_npc_crowd_mgr,
+        void*& out_scenario_mgr);
     void* CreateClonedMidFromParent(
         UeComponentHandle comp,
         int slot_index,
@@ -1059,6 +1069,24 @@ private:
     std::unordered_map<void*, CachedParentOpacityParam> parent_opacity_param_cache_;
     std::unordered_map<std::string, float> mpc_scalar_cache_;
     std::unordered_map<std::string, std::array<float, 4>> mpc_vector_cache_;
+    std::unordered_map<void*, UeWeakObjectHandle> mpc_fnames_warmed_;
+    struct AntiFadeFloatBackup {
+        UeWeakObjectHandle obj_weak;
+        uint32_t offset = 0;
+        float orig_value = 0.0f;
+    };
+    std::vector<AntiFadeFloatBackup> anti_fade_float_backups_;
+    UeWeakObjectHandle cached_sp_camera_sys_weak_{};
+    UeWeakObjectHandle cached_sp_role_mgr_weak_{};
+    UeWeakObjectHandle cached_sp_npc_flow_mgr_weak_{};
+    UeWeakObjectHandle cached_sp_npc_crowd_mgr_weak_{};
+    UeWeakObjectHandle cached_sp_scenario_mgr_weak_{};
+    uint32_t off_gi_gsm_ = UINT32_MAX;
+    uint32_t off_gsm_map_ = UINT32_MAX;
+    uint32_t off_gsm_collected_map_ = UINT32_MAX;
+    bool sp_camera_ignore_dither_applied_ = false;
+    int anti_fade_cvar_state_ = -1;
+    uint32_t anti_fade_diag_mask_ = 0;
 
     std::unordered_map<void*, CachedMeshAssetPath> obs_mesh_path_cache_;
     std::unordered_map<std::string, ObservedExternalMeshState> observed_external_presets_;

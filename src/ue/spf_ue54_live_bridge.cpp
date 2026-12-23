@@ -228,6 +228,19 @@ void SpfUe54LiveBridge::ResetFastCaches() {
     parent_opacity_param_cache_.clear();
     mpc_scalar_cache_.clear();
     mpc_vector_cache_.clear();
+    mpc_fnames_warmed_.clear();
+    anti_fade_float_backups_.clear();
+    cached_sp_camera_sys_weak_ = {};
+    cached_sp_role_mgr_weak_ = {};
+    cached_sp_npc_flow_mgr_weak_ = {};
+    cached_sp_npc_crowd_mgr_weak_ = {};
+    cached_sp_scenario_mgr_weak_ = {};
+    off_gi_gsm_ = UINT32_MAX;
+    off_gsm_map_ = UINT32_MAX;
+    off_gsm_collected_map_ = UINT32_MAX;
+    sp_camera_ignore_dither_applied_ = false;
+    anti_fade_cvar_state_ = -1;
+    anti_fade_diag_mask_ = 0;
     pc_cursor_prop_probed_ = false;
     pc_cursor_prop_off_ = UINT32_MAX;
     cursor_forced_by_spf_ = false;
@@ -674,6 +687,34 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
         cached_pc_weak_ = {};
         ++evicted;
     }
+    // Map transition / world teardown creates fresh UMaterialParameterCollectionInstance & renderer state:
+    // clear MPC write diff-caches and CVar state so anti-fade and MPC rules re-apply cleanly in the new world.
+    mpc_scalar_cache_.clear();
+    mpc_vector_cache_.clear();
+    anti_fade_cvar_state_ = -1;
+    for (auto it = mpc_fnames_warmed_.begin(); it != mpc_fnames_warmed_.end(); ) {
+        if (!refl_.ResolveWeak(it->second)) {
+            it = mpc_fnames_warmed_.erase(it);
+            ++evicted;
+        } else {
+            ++it;
+        }
+    }
+    anti_fade_float_backups_.erase(
+        std::remove_if(anti_fade_float_backups_.begin(), anti_fade_float_backups_.end(),
+                       [&](const AntiFadeFloatBackup& b) { return !refl_.ResolveWeak(b.obj_weak); }),
+        anti_fade_float_backups_.end());
+    auto prune_weak = [&](UeWeakObjectHandle& w) {
+        if (w.expected_ptr && !refl_.ResolveWeak(w)) {
+            w = {};
+            ++evicted;
+        }
+    };
+    prune_weak(cached_sp_camera_sys_weak_);
+    prune_weak(cached_sp_role_mgr_weak_);
+    prune_weak(cached_sp_npc_flow_mgr_weak_);
+    prune_weak(cached_sp_npc_crowd_mgr_weak_);
+    prune_weak(cached_sp_scenario_mgr_weak_);
     if (cached_engine_weak_.expected_ptr && !refl_.ResolveWeak(cached_engine_weak_)) {
         cached_engine_weak_ = {};
         ++evicted;
@@ -701,6 +742,19 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
     parent_opacity_param_cache_.clear();
     mpc_scalar_cache_.clear();
     mpc_vector_cache_.clear();
+    mpc_fnames_warmed_.clear();
+    anti_fade_float_backups_.clear();
+    cached_sp_camera_sys_weak_ = {};
+    cached_sp_role_mgr_weak_ = {};
+    cached_sp_npc_flow_mgr_weak_ = {};
+    cached_sp_npc_crowd_mgr_weak_ = {};
+    cached_sp_scenario_mgr_weak_ = {};
+    off_gi_gsm_ = UINT32_MAX;
+    off_gsm_map_ = UINT32_MAX;
+    off_gsm_collected_map_ = UINT32_MAX;
+    sp_camera_ignore_dither_applied_ = false;
+    anti_fade_cvar_state_ = -1;
+    anti_fade_diag_mask_ = 0;
     auto prune_vec = [&](auto& vec, auto&& pred) {
         const size_t before = vec.size();
         vec.erase(std::remove_if(vec.begin(), vec.end(), pred), vec.end());

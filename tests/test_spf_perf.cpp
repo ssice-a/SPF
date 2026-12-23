@@ -57,6 +57,8 @@ struct PerfMockBackend final : public IUeEngineBackend {
     int restore_slot_calls = 0;
     int mpc_scalar_calls = 0;
     int mpc_vector_calls = 0;
+    int native_anti_fade_calls = 0;
+    bool native_anti_fade_last = false;
     int physics_override_calls = 0;
     int bone_query_calls = 0;
     int niagara_spawn_calls = 0;
@@ -155,6 +157,11 @@ struct PerfMockBackend final : public IUeEngineBackend {
     bool SetMpcVectorParam(const std::string& mpc_ue_path, const std::string& param_name, float r, float g, float b, float a) override {
         ++mpc_vector_calls;
         mpc_vectors[mpc_ue_path + "|" + param_name] = {r, g, b, a};
+        return true;
+    }
+    bool ApplyNativeCameraAntiFade(bool disable_fade) override {
+        ++native_anti_fade_calls;
+        native_anti_fade_last = disable_fade;
         return true;
     }
     ComponentVisibilityStatus QueryComponentVisibility(UeComponentHandle comp, EntitySource /*source*/) override {
@@ -399,20 +406,31 @@ vector.Opacity Sphere Center Offset=0.0, 0.0, 10.0, 1.0
 
     // Built-in Camera Anti-Fade + clean restore
     rt.ApplyCameraAntiFade(true);
+    Check(bk.native_anti_fade_calls == 1 && bk.native_anti_fade_last == true,
+          "camera_anti_fade_invokes_native_backend_enable");
     Check(std::fabs(bk.mpc_scalars["/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character|Opacity Sphere Radius"] - 0.0f) < 1e-4f &&
-              std::fabs(bk.mpc_scalars["/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather|CameraDitherRadiusWS"] - 0.0f) < 1e-4f,
+              std::fabs(bk.mpc_scalars["/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather|CameraDitherRadiusWS"] - 0.0f) < 1e-4f &&
+              std::fabs(bk.mpc_scalars["/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather_Local|DitherByCameraDistance"] - 0.0f) < 1e-4f,
           "camera_anti_fade_zeroes_mpc_radii");
     rt.ApplyCameraAntiFade(false);
-    Check(std::fabs(bk.mpc_scalars["/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character|Opacity Sphere Radius"] - 30.0f) < 1e-4f &&
-              std::fabs(bk.mpc_scalars["/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather|CameraDitherRadiusWS"] - 100.0f) < 1e-4f,
+    Check(bk.native_anti_fade_calls == 2 && bk.native_anti_fade_last == false,
+          "camera_anti_fade_invokes_native_backend_restore");
+    Check(std::fabs(bk.mpc_scalars["/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character|Opacity Sphere Num"] - 0.0f) < 1e-4f &&
+              std::fabs(bk.mpc_scalars["/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character|Opacity Sphere Radius"] - 30.0f) < 1e-4f &&
+              std::fabs(bk.mpc_scalars["/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather|CameraDitherRadiusWS"] - 100.0f) < 1e-4f &&
+              std::fabs(bk.mpc_scalars["/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather_Local|DitherByCameraDistance"] - 200.0f) < 1e-4f,
           "camera_anti_fade_restores_defaults_cleanly");
 
-    // Config round-trip for disable_camera_fade
+    // Default enabled + config round-trip for disable_camera_fade (both false & true)
     const std::string tmp_cfg = "bin\\test_phase1_spf.ini";
     GlobalConfig cfg = GlobalConfig::Defaults();
+    Check(cfg.disable_camera_fade == true, "disable_camera_fade_enabled_by_default");
+    cfg.disable_camera_fade = false;
+    Check(SaveGlobalConfig(tmp_cfg, cfg), "save_disable_camera_fade_false_config");
+    GlobalConfig cfg2;
+    Check(LoadGlobalConfig(tmp_cfg, cfg2) && cfg2.disable_camera_fade == false, "load_disable_camera_fade_false_config");
     cfg.disable_camera_fade = true;
     Check(SaveGlobalConfig(tmp_cfg, cfg), "save_disable_camera_fade_config");
-    GlobalConfig cfg2;
     Check(LoadGlobalConfig(tmp_cfg, cfg2) && cfg2.disable_camera_fade == true, "load_disable_camera_fade_config");
     std::error_code ec;
     std::filesystem::remove(tmp_cfg, ec);

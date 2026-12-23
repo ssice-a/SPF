@@ -152,6 +152,8 @@ private:
     std::string AutoDetectAuroraModsDir() const;
     void SyncLiveBridgeBindings();
     void ActivateVerifiedBridge(const Ue54SymbolVerificationReport& report);
+    void ReassertCameraAntiFadeIfEnabled(bool force = false);
+    bool SaveGlobalConfigAndSuppressWatchLocked();
     void PublishPanelSnapshotLocked(bool refresh_physics = true);
     uint64_t binding_revision_ = 0;
     bool publish_on_bind_ = false;
@@ -302,6 +304,9 @@ private:
     std::unordered_map<std::string, std::string> dir_to_mod_id_;               // low mod_dir -> last valid mod_id (dir-keyed rollback!)
     std::mutex staged_reload_mu_;
     std::unique_ptr<StagedReloadBatch> staged_reload_;
+    mutable std::mutex self_cfg_stamp_mu_;
+    std::pair<uint64_t, int64_t> self_cfg_stamp_{0, 0};
+    uint64_t last_antifade_reassert_ms_ = 0;
     PerfTelemetryStats perf_stats_{};
     bool prev_in_cutscene_ = false;
     bool initialized_ = false;

@@ -1776,18 +1776,23 @@ void SpfUeRuntime::ApplyCameraAntiFade(bool disable_fade) {
     if (!backend_) return;
     static constexpr const char* kMpcCharacter = "/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character";
     static constexpr const char* kMpcWeather = "/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather";
+    static constexpr const char* kMpcWeatherLocal = "/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather_Local";
     if (disable_fade) {
         camera_fade_disabled_applied_ = true;
+        backend_->ApplyNativeCameraAntiFade(true);
+        backend_->SetMpcScalarParam(kMpcWeather, "CameraDitherRadiusWS", 0.0f);
+        backend_->SetMpcScalarParam(kMpcWeatherLocal, "DitherByCameraDistance", 0.0f);
         backend_->SetMpcScalarParam(kMpcCharacter, "Opacity Sphere Num", 0.0f);
         backend_->SetMpcScalarParam(kMpcCharacter, "Opacity Sphere Radius", 0.0f);
         backend_->SetMpcScalarParam(kMpcCharacter, "Opacity Sphere Value", 1.0f);
-        backend_->SetMpcScalarParam(kMpcWeather, "CameraDitherRadiusWS", 0.0f);
     } else if (camera_fade_disabled_applied_) {
         camera_fade_disabled_applied_ = false;
-        backend_->SetMpcScalarParam(kMpcCharacter, "Opacity Sphere Num", 1.0f);
+        backend_->ApplyNativeCameraAntiFade(false);
+        backend_->SetMpcScalarParam(kMpcWeather, "CameraDitherRadiusWS", 100.0f);
+        backend_->SetMpcScalarParam(kMpcWeatherLocal, "DitherByCameraDistance", 200.0f);
+        backend_->SetMpcScalarParam(kMpcCharacter, "Opacity Sphere Num", 0.0f);
         backend_->SetMpcScalarParam(kMpcCharacter, "Opacity Sphere Radius", 30.0f);
         backend_->SetMpcScalarParam(kMpcCharacter, "Opacity Sphere Value", 0.0f);
-        backend_->SetMpcScalarParam(kMpcWeather, "CameraDitherRadiusWS", 100.0f);
     }
 }
 

@@ -51,7 +51,7 @@ struct GlobalConfig {
     bool swallow_reload_key = false;
     bool enable_zero_flicker_guard = true;
     bool reset_physics_on_teleport = true;
-    bool disable_camera_fade = false;
+    bool disable_camera_fade = true;
     std::string log_level = "info";
 
     static GlobalConfig Defaults();
