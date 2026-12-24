@@ -34,6 +34,7 @@ struct Ue54DiscoveredCdos {
     void* widget_bp_lib_cdo = nullptr;
     void* kismet_sys_lib_cdo = nullptr;
     void* kismet_mat_lib_cdo = nullptr;
+    void* gameplay_statics_cdo = nullptr;
     void* user_widget_cdo = nullptr;
     void* widget_tree_cdo = nullptr;
     void* game_engine_cdo = nullptr;
@@ -101,13 +102,19 @@ public:
     void SetContextChangeCallback(std::function<void(bool in_cutscene)> cb) {
         on_context_change_cb_ = std::move(cb);
     }
+    void SetUidWidgetMatchedCallback(std::function<void()> cb) {
+        on_uid_widget_matched_cb_ = std::move(cb);
+    }
+    void SetGameThreadId(uint32_t tid) {
+        game_thread_id_.store(tid, std::memory_order_release);
+    }
+    uint32_t GameThreadId() const {
+        return game_thread_id_.load(std::memory_order_acquire);
+    }
 
     // True ONLY when OnRegister + OnUnregister + SetSkinnedAssetAndUpdate are ALL hooked!
     bool HasFullLifecycleHooks() const {
-        return lifecycle_hooked_count_.load(std::memory_order_acquire) > 0 &&
-               active_cdos_.vtable_on_register != UINT32_MAX &&
-               active_cdos_.vtable_on_unregister != UINT32_MAX &&
-               active_cdos_.vtable_set_skinned_asset_and_update != UINT32_MAX;
+        return has_full_lifecycle_hooks_.load(std::memory_order_acquire);
     }
     bool HasSetSkinnedAssetHook() const {
         return lifecycle_hooked_count_.load(std::memory_order_acquire) > 0 &&
@@ -117,10 +124,10 @@ public:
         return active_cdos_.fframe_step_fn != nullptr || active_cdos_.gnatives_table != nullptr;
     }
     bool HasNativeShowMaterialSectionHook() const {
-        return native_show_section_detour_.IsInstalled() && native_show_section_verified_;
+        return native_show_section_verified_.load(std::memory_order_acquire);
     }
     bool HasNativeShowAllSectionsHook() const {
-        return native_show_all_detour_.IsInstalled() && native_show_all_verified_;
+        return native_show_all_verified_.load(std::memory_order_acquire);
     }
     bool HasPendingNativeDetourCalibration() const {
         return (!HasNativeShowMaterialSectionHook() && !native_show_section_failed_) ||
@@ -223,7 +230,14 @@ public:
         const SpfUe54LiveBridge& bridge,
         std::string_view normalized_asset_path) const;
 
-    size_t HookedVTableCount() const { return hooked_count_.load(std::memory_order_acquire); }
+    size_t HookedVTableCount() const {
+        const size_t n = hooked_count_.load(std::memory_order_acquire);
+        size_t active = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (slots_[i].vtable && !slots_[i].retired) ++active;
+        }
+        return active;
+    }
     size_t LifecycleHookedVTableCount() const { return lifecycle_hooked_count_.load(std::memory_order_acquire); }
     size_t HookedUFuncExecCount() const { return ufunc_hooked_count_.load(std::memory_order_acquire); }
     uint64_t OnRegisterEvents() const { return on_register_events_.load(std::memory_order_relaxed); }
@@ -242,7 +256,8 @@ public:
     uint64_t ContextNotifyMaxUs() const { return ctx_notify_max_us_.load(std::memory_order_relaxed); }
     uint64_t ShowDetourMaxUs() const { return show_detour_max_us_.load(std::memory_order_relaxed); }
     uint64_t UFuncExecMaxUs() const { return ufunc_exec_max_us_.load(std::memory_order_relaxed); }
-    uint64_t TotalHookUs() const { return total_hook_us_.load(std::memory_order_relaxed); }
+    uint64_t TotalHookUs() const { return total_hook_ns_.load(std::memory_order_relaxed) / 1000ULL; }
+    uint64_t TotalHookNs() const { return total_hook_ns_.load(std::memory_order_relaxed); }
     bool IsModWhitelistActive() const { return mod_whitelist_active_.load(std::memory_order_acquire) != 0; }
     bool IsTrackedComponentFast(const void* comp) const;
     bool IsAnimPpWatchedFast(const void* comp) const;
@@ -264,6 +279,7 @@ private:
         size_t index = 0;
         UeProcessEventFn original_pe = nullptr;
         bool is_mesh_fallback = false;
+        bool retired = false;
     };
 
     struct LifecycleVTableSlot {
@@ -287,6 +303,8 @@ private:
         MeshMatObserve = 5,
         AnimPpObserve = 6,
         ContextNotifyView = 7,
+        WidgetCreateNotify = 8,
+        WidgetViewportNotify = 9,
     };
 
     struct HookedUFuncSlot {
@@ -407,14 +425,26 @@ private:
     std::atomic<uint64_t> ctx_notify_max_us_{0};
     std::atomic<uint64_t> show_detour_max_us_{0};
     std::atomic<uint64_t> ufunc_exec_max_us_{0};
-    std::atomic<uint64_t> total_hook_us_{0};
+    std::atomic<uint64_t> total_hook_ns_{0};
+    std::atomic<uint32_t> game_thread_id_{0};
+    std::atomic<bool> detaching_{false};
+    std::atomic<bool> has_full_lifecycle_hooks_{false};
     uint64_t last_view_notify_ms_ = 0;
-    const void* last_view_notify_pc_ = nullptr;
-    const void* last_ctx_pruned_pc_ = nullptr;
+    UeWeakObjectHandle last_view_notify_pc_weak_{};
+    UeWeakObjectHandle last_ctx_pruned_pc_weak_{};
+    bool IsOnGameThreadFast() const noexcept;
+    void RefreshFullLifecycleFlag() noexcept {
+        const bool full = lifecycle_hooked_count_.load(std::memory_order_acquire) > 0 &&
+                          active_cdos_.vtable_on_register != UINT32_MAX &&
+                          active_cdos_.vtable_on_unregister != UINT32_MAX &&
+                          active_cdos_.vtable_set_skinned_asset_and_update != UINT32_MAX;
+        has_full_lifecycle_hooks_.store(full, std::memory_order_release);
+    }
 
     Ue54DiscoveredCdos active_cdos_{};
     std::function<void()> on_lifecycle_change_cb_;
     std::function<void(bool in_cutscene)> on_context_change_cb_;
+    std::function<void()> on_uid_widget_matched_cb_;
     SpfUe54LiveBridge* bridge_ = nullptr;
     LiveBridgeContext* ctx_ = nullptr;
     std::function<void()> calibration_wake_;
@@ -438,12 +468,12 @@ private:
     uint64_t last_native_calib_ms_ = 0;
     X64Detour native_show_section_detour_;
     X64Detour native_show_all_detour_;
-    ShowMaterialSectionCppFn orig_native_show_section_ = nullptr;
-    ShowAllMaterialSectionsCppFn orig_native_show_all_ = nullptr;
+    std::atomic<ShowMaterialSectionCppFn> orig_native_show_section_{nullptr};
+    std::atomic<ShowAllMaterialSectionsCppFn> orig_native_show_all_{nullptr};
     bool native_show_section_failed_ = false;
     bool native_show_all_failed_ = false;
-    bool native_show_section_verified_ = false;
-    bool native_show_all_verified_ = false;
+    std::atomic<bool> native_show_section_verified_{false};
+    std::atomic<bool> native_show_all_verified_{false};
     std::vector<uintptr_t> discovered_exec_helpers_;
     std::atomic<uint64_t> native_show_section_guard_hits_{0};
     std::atomic<bool> logged_first_native_guard_managed_{false};

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace spf {
@@ -40,6 +41,10 @@ struct NiagaraEvaluatedParams {
     std::unordered_map<std::string, float> scalars;
     std::unordered_map<std::string, std::array<float, 3>> vectors;
     std::unordered_map<std::string, std::array<float, 4>> colors;
+    std::unordered_map<std::string, float> mat_scalars;
+    std::unordered_map<std::string, std::array<float, 4>> mat_colors;
+    bool has_ground_trace = false;
+    std::array<float, 3> ground_trace_offset = {0.0f, 0.0f, 0.0f};
 };
 
 struct EvaluatedMpcOverride {
@@ -89,6 +94,22 @@ struct SectionAppearanceState {
     std::unordered_map<std::string, bool> attachment_visible;
     std::unordered_map<std::string, double> attachment_speed;
     std::unordered_map<std::string, NiagaraEvaluatedParams> attachment_niagara_params;
+
+    void Clear() {
+        if (!section_visible.empty()) section_visible.clear();
+        if (!mat_scalars.empty()) mat_scalars.clear();
+        if (!mat_vectors.empty()) mat_vectors.clear();
+        if (!mat_assets.empty()) mat_assets.clear();
+        if (!mat_textures.empty()) mat_textures.clear();
+        if (!mat_opacities.empty()) mat_opacities.clear();
+        if (!morph_values.empty()) morph_values.clear();
+        if (!anim_vars.empty()) anim_vars.clear();
+        if (!anim_vec_vars.empty()) anim_vec_vars.clear();
+        if (!physics_enabled.empty()) physics_enabled.clear();
+        if (!attachment_visible.empty()) attachment_visible.clear();
+        if (!attachment_speed.empty()) attachment_speed.clear();
+        if (!attachment_niagara_params.empty()) attachment_niagara_params.clear();
+    }
 };
 
 struct ResolvedNativePhysicsRule {
@@ -317,7 +338,9 @@ public:
     void ClearAnimChannelSample(const std::string& mod_id, int param_index);
 
     // Parallel curve animation runner (zero skeletal AnimBP takeover; supports unlimited loops + live speed_variable!).
-    bool AnyActiveCurveAnimation() const;
+    bool AnyActiveCurveAnimation(
+        const std::unordered_set<std::string>* active_bound_mods = nullptr,
+        const ExprEvalContext* env_ctx = nullptr) const;
     bool SetAnimationPlaying(
         const std::string& mod_id,
         const std::string& anim_id,
@@ -346,7 +369,8 @@ public:
     // Zero-idle-cost check: true ONLY if at least one loaded mod uses mouse.* or [Interact*] AND is enabled.
     bool AnyPointerConsumer() const;
     // True ONLY if at least one [Spring*] or [Interact*] is currently oscillating/dragging (0 Hz when settled!).
-    bool AnyActiveSpringOrInteract() const;
+    bool AnyActiveSpringOrInteract(
+        const std::unordered_set<std::string>* active_bound_mods = nullptr) const;
 
     // Step all 1D [Spring*] scalar signal filters and 3D [Interact*] spring states by dt seconds.
     // Returns true if any spring/interact value changed and should flush dirty appearance commands.
@@ -388,6 +412,7 @@ public:
         bool continuous_only = false) const;
     bool HasMpcOverrides() const { return !mpc_programs_.empty(); }
     bool HasContinuousMpcOverrides() const { return has_continuous_mpc_; }
+    bool HasActiveContinuousMpcOverrides(const ExprEvalContext& env_ctx) const;
 
     // Evaluate all global-scope [Attach*] rules (e.g. type=effect Niagara VFX mods).
     std::vector<GlobalAttachmentEvaluation> EvaluateGlobalAttachments(

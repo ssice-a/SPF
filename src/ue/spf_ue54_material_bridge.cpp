@@ -108,6 +108,10 @@ SpfUe54LiveBridge::CachedCompScuLayout SpfUe54LiveBridge::GetOrBuildCompMorphLay
     if (refl_.FindPropertyOffset(cls, "SkinCacheUsage", scu_off, nullptr, true)) {
         layout.scu_arr_off = scu_off;
     }
+    uint32_t ov_mats_off = 0;
+    if (refl_.FindPropertyOffset(cls, "OverrideMaterials", ov_mats_off, nullptr, true)) {
+        layout.override_mats_arr_off = ov_mats_off;
+    }
     uint32_t dm_off = 0;
     if (const void* dm_field = refl_.FindPropertyField(cls, "bDisableMorphTarget", dm_off, nullptr, true)) {
         layout.disable_morph_off = dm_off;
@@ -131,7 +135,7 @@ UeFName SpfUe54LiveBridge::ResolveMorphTargetFName(
     if (out_found_on_mesh) *out_found_on_mesh = false;
     if (out_reflected_ok) *out_reflected_ok = false;
 
-    const std::string low_name = ToLowerAscii(morph_name);
+    const uint64_t morph_hash = morph_name.empty() ? 0ULL : Ue54ReflectionReader::HashShortNameLowerFnv1a(morph_name);
 
     if (mesh_asset && IsFastUserPtr(mesh_asset) && refl_.IsObjectAlive(mesh_asset)) {
         bool have_cached = false;
@@ -148,8 +152,8 @@ UeFName SpfUe54LiveBridge::ResolveMorphTargetFName(
                     have_cached = true;
                     reflected_ok = it->second.reflected_ok;
                     total_morphs = it->second.total_morphs;
-                    if (!low_name.empty()) {
-                        if (auto mit = it->second.by_low_name.find(low_name); mit != it->second.by_low_name.end()) {
+                    if (!morph_name.empty()) {
+                        if (auto mit = it->second.by_hash.find(morph_hash); mit != it->second.by_hash.end()) {
                             found_fn = mit->second;
                             found_hit = true;
                         } else {
@@ -177,7 +181,7 @@ UeFName SpfUe54LiveBridge::ResolveMorphTargetFName(
                     (hdr.num == 0 || IsFastUserPtr(hdr.data))) {
                     entry.reflected_ok = true;
                     entry.total_morphs = hdr.num;
-                    entry.by_low_name.reserve(static_cast<size_t>(hdr.num));
+                    entry.by_hash.reserve(static_cast<size_t>(hdr.num));
                     const size_t stride = static_cast<size_t>(sk_lay.morph_elem_size);
                     for (int32_t i = 0; i < hdr.num; ++i) {
                         void* mt = nullptr;
@@ -188,7 +192,7 @@ UeFName SpfUe54LiveBridge::ResolveMorphTargetFName(
                         const std::string nm = refl_.ResolveFName(fn);
                         if (nm.empty()) continue;
                         refl_.RememberFName(nm, fn);
-                        entry.by_low_name[ToLowerAscii(nm)] = fn;
+                        entry.by_hash[Ue54ReflectionReader::HashShortNameLowerFnv1a(nm)] = fn;
                         if (entry.sample_names.size() < 8u) entry.sample_names.push_back(nm);
                     }
                 }
@@ -196,8 +200,8 @@ UeFName SpfUe54LiveBridge::ResolveMorphTargetFName(
 
             reflected_ok = entry.reflected_ok;
             total_morphs = entry.total_morphs;
-            if (!low_name.empty()) {
-                if (auto mit = entry.by_low_name.find(low_name); mit != entry.by_low_name.end()) {
+            if (!morph_name.empty()) {
+                if (auto mit = entry.by_hash.find(morph_hash); mit != entry.by_hash.end()) {
                     found_fn = mit->second;
                     found_hit = true;
                 } else {
@@ -212,7 +216,7 @@ UeFName SpfUe54LiveBridge::ResolveMorphTargetFName(
 
         if (out_mesh_morphs) *out_mesh_morphs = total_morphs;
         if (out_reflected_ok) *out_reflected_ok = reflected_ok;
-        if (low_name.empty()) return UeFName{};
+        if (morph_name.empty()) return UeFName{};
         if (found_hit) {
             if (out_found_on_mesh) *out_found_on_mesh = true;
             return found_fn;
@@ -221,7 +225,7 @@ UeFName SpfUe54LiveBridge::ResolveMorphTargetFName(
             // Live USkeletalMesh::MorphTargets was read cleanly and does NOT contain this morph:
             // skip expensive 20MB GNames linear scan and emit one-time diagnostic listing actual mesh morphs.
             const std::string mkey =
-                std::to_string(reinterpret_cast<uintptr_t>(mesh_asset)) + "|" + low_name;
+                std::to_string(reinterpret_cast<uintptr_t>(mesh_asset)) + "|" + ToLowerAscii(morph_name);
             bool should_log = false;
             {
                 std::lock_guard<std::mutex> lk(cache_mu_);
@@ -245,7 +249,7 @@ UeFName SpfUe54LiveBridge::ResolveMorphTargetFName(
         }
     }
 
-    if (low_name.empty()) return UeFName{};
+    if (morph_name.empty()) return UeFName{};
     return refl_.MakeFName(morph_name);
 }
 
@@ -262,17 +266,23 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnComponent(UeComponentHandle
     if (!force_recheck_mats) {
         std::lock_guard<std::mutex> lk(cache_mu_);
         if (auto it = morph_compat_ready_comps_.find(comp); it != morph_compat_ready_comps_.end()) {
-            if (refl_.ResolveWeak(it->second) == ready_key) {
-                return; // O(1) hot-path cache hit: already enabled SkinCache + Morph usage on this (comp, mesh)
+            if (refl_.ResolveWeak(it->second.comp_weak) == obj &&
+                refl_.ResolveWeak(it->second.key_weak) == ready_key) {
+                return; // O(1) ABA-safe cache hit: already enabled SkinCache + Morph usage on this (comp, mesh)
             }
         }
     }
 
     constexpr uint8_t kSkinCacheEnabled = 1u;             // ESkinCacheUsage::Enabled
     constexpr uint32_t kSpSkelUsageBit = 0x01u;           // MATUSAGE_SkeletalMesh (bit 0)
-    constexpr uint32_t kSpMorphUsageBit = 0x20u;          // MATUSAGE_MorphTargets (bit 5)
+    uint32_t morph_usage_bit = 0x20u;                     // MATUSAGE_MorphTargets (UE 5.4 default bit 5, overridable via game_profile.ini)
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        if (profile_morph_usage_bit_override_ != 0u) morph_usage_bit = profile_morph_usage_bit_override_;
+    }
+    const uint32_t kSpMorphUsageBit = morph_usage_bit;
     constexpr uint32_t kSpStaticUsageBit = 0x01000000u;   // MATUSAGE_StaticMesh (bit 24)
-    constexpr uint32_t kSpRequiredMorphUsageBits = kSpSkelUsageBit | kSpMorphUsageBit | kSpStaticUsageBit;
+    const uint32_t kSpRequiredMorphUsageBits = kSpSkelUsageBit | kSpMorphUsageBit | kSpStaticUsageBit;
     int lods_enabled = 0;
     int lods_already_enabled = 0;
     int comp_lods_enabled = 0;
@@ -332,8 +342,8 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnComponent(UeComponentHandle
 
     // 2) Ensure USkinnedMeshComponent::SkinCacheUsage does not disable SkinCache AND
     //    clear USkinnedMeshComponent::bDisableMorphTarget if the game disabled morphs on this component!
+    const CachedCompScuLayout comp_lay = GetOrBuildCompMorphLayout(obj);
     {
-        const CachedCompScuLayout comp_lay = GetOrBuildCompMorphLayout(obj);
         const UeWeakObjectHandle comp_weak = refl_.MakeWeak(obj);
         if (comp_lay.scu_arr_off != UINT32_MAX) {
             auto* data = ReadAt<uint8_t*>(obj, comp_lay.scu_arr_off);
@@ -373,43 +383,72 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnComponent(UeComponentHandle
         }
     }
 
-    // 3) Collect all live slot materials & their Parent chains BEFORE mutating any UsageFlags,
-    //    so one-time dynamic discovery of Silver Palace's non-UPROPERTY cached UMaterialInstance::UsageFlags
-    //    (copied from BasePropertyOverrides during UMaterialInstance::UpdateOverridableBaseProperties at PostLoad)
-    //    can cross-validate across all distinct MI bitmasks (e.g. 0x01000001 vs 0x01400001) with 0 hardcoding!
+    // 3) Collect all live slot materials & their Parent chains BEFORE mutating any UsageFlags.
+    //    Fast direct-memory path (0 ProcessEvents!) reads UMeshComponent::OverrideMaterials + USkeletalMesh::Materials
+    //    directly when both are reflected (eliminates 32 ProcessEvents on 31-slot characters on first bind!).
     std::vector<void*> slot_mats;
-    int32_t num_mats = 0;
-    if (refl_.Symbols().process_event &&
-        InvokeReflectedFunction(
-            obj, "GetNumMaterials", nullptr,
-            [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
-                for (const auto& p : ps) {
-                    if (p.is_return_param) {
-                        num_mats = static_cast<int32_t>(Ue54ReflectionReader::ReadIntParam(buf, p));
-                        break;
+    bool collected_direct = false;
+    if (mesh_asset && sk_lay.mats_arr_off != UINT32_MAX &&
+        sk_lay.mats_elem_size > 0 && sk_lay.mats_iface_off != UINT32_MAX &&
+        (comp_lay.override_mats_arr_off != UINT32_MAX || !refl_.Symbols().process_event)) {
+        const auto* mesh_data = ReadAt<const uint8_t*>(mesh_asset, sk_lay.mats_arr_off);
+        const int32_t mesh_num = ReadAt<int32_t>(mesh_asset, sk_lay.mats_arr_off + 8);
+        const int32_t mesh_max = ReadAt<int32_t>(mesh_asset, sk_lay.mats_arr_off + 12);
+        const bool mesh_ok = (mesh_num >= 0 && mesh_num <= 64 && mesh_num <= mesh_max &&
+                              (mesh_num == 0 || IsFastUserPtr(mesh_data)));
+
+        const uint8_t* ov_data = nullptr;
+        int32_t ov_num = 0;
+        bool ov_ok = true;
+        if (comp_lay.override_mats_arr_off != UINT32_MAX) {
+            ov_data = ReadAt<const uint8_t*>(obj, comp_lay.override_mats_arr_off);
+            ov_num = ReadAt<int32_t>(obj, comp_lay.override_mats_arr_off + 8);
+            const int32_t ov_max = ReadAt<int32_t>(obj, comp_lay.override_mats_arr_off + 12);
+            ov_ok = (ov_num >= 0 && ov_num <= 64 && ov_num <= ov_max &&
+                     (ov_num == 0 || IsFastUserPtr(ov_data)));
+        }
+
+        if (mesh_ok && ov_ok) {
+            const int32_t lim = std::min<int32_t>(std::max<int32_t>(mesh_num, ov_num), 64);
+            if (lim > 0) {
+                slot_mats.reserve(static_cast<size_t>(lim));
+                for (int32_t i = 0; i < lim; ++i) {
+                    void* mat = nullptr;
+                    if (i < ov_num && ov_data) {
+                        void* ov = ReadAt<void*>(ov_data, static_cast<size_t>(i) * sizeof(void*));
+                        if (IsFastUserPtr(ov) && refl_.IsObjectAlive(ov)) mat = ov;
                     }
+                    if (!mat && i < mesh_num && mesh_data) {
+                        void* mm = ReadAt<void*>(
+                            mesh_data + static_cast<size_t>(i) * static_cast<size_t>(sk_lay.mats_elem_size),
+                            sk_lay.mats_iface_off);
+                        if (IsFastUserPtr(mm) && refl_.IsObjectAlive(mm)) mat = mm;
+                    }
+                    if (mat) slot_mats.push_back(mat);
                 }
-            }) && num_mats > 0) {
-        const int32_t lim = std::min<int32_t>(num_mats, 64);
-        slot_mats.reserve(static_cast<size_t>(lim));
-        for (int32_t i = 0; i < lim; ++i) {
-            if (void* mat = GetMaterialSlotObject(obj, i)) {
-                slot_mats.push_back(mat);
+                collected_direct = !slot_mats.empty();
             }
         }
-    } else if (mesh_asset && sk_lay.mats_arr_off != UINT32_MAX &&
-               sk_lay.mats_elem_size > 0 && sk_lay.mats_iface_off != UINT32_MAX) {
-        // Fallback when GetNumMaterials isn't bound (e.g. minimal meshes): inspect USkeletalMesh::Materials directly
-        const auto* data = ReadAt<const uint8_t*>(mesh_asset, sk_lay.mats_arr_off);
-        const int32_t num = ReadAt<int32_t>(mesh_asset, sk_lay.mats_arr_off + 8);
-        const int32_t max_n = ReadAt<int32_t>(mesh_asset, sk_lay.mats_arr_off + 12);
-        if (IsFastUserPtr(data) && num > 0 && num <= 64 && num <= max_n) {
-            slot_mats.reserve(static_cast<size_t>(num));
-            for (int32_t i = 0; i < num; ++i) {
-                void* mat = ReadAt<void*>(
-                    data + static_cast<size_t>(i) * static_cast<size_t>(sk_lay.mats_elem_size),
-                    sk_lay.mats_iface_off);
-                if (IsFastUserPtr(mat) && refl_.IsObjectAlive(mat)) slot_mats.push_back(mat);
+    }
+    if (!collected_direct) {
+        int32_t num_mats = 0;
+        if (refl_.Symbols().process_event &&
+            InvokeReflectedFunction(
+                obj, "GetNumMaterials", nullptr,
+                [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
+                    for (const auto& p : ps) {
+                        if (p.is_return_param) {
+                            num_mats = static_cast<int32_t>(Ue54ReflectionReader::ReadIntParam(buf, p));
+                            break;
+                        }
+                    }
+                }) && num_mats > 0) {
+            const int32_t lim = std::min<int32_t>(num_mats, 64);
+            slot_mats.reserve(static_cast<size_t>(lim));
+            for (int32_t i = 0; i < lim; ++i) {
+                if (void* mat = GetMaterialSlotObject(obj, i)) {
+                    slot_mats.push_back(mat);
+                }
             }
         }
     }
@@ -795,6 +834,19 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnComponent(UeComponentHandle
             const CachedMiClassLayout* lay = &node.lay;
             const UeWeakObjectHandle mat_weak = refl_.MakeWeak(node.obj);
 
+            auto record_u32_backup_dedup = [&](const UeWeakObjectHandle& mw, uint32_t foff, uint32_t orig_v) {
+                std::lock_guard<std::mutex> lk(cache_mu_);
+                for (const auto& b : morph_mat_u32_backups_) {
+                    if (b.mat_weak.expected_ptr == mw.expected_ptr && b.field_off == foff &&
+                        refl_.ResolveWeak(b.mat_weak) == mw.expected_ptr) {
+                        return; // Already backed up original pre-SPF value!
+                    }
+                }
+                if (morph_mat_u32_backups_.size() < 8192u) {
+                    morph_mat_u32_backups_.push_back({mw, foff, orig_v});
+                }
+            };
+
             // 3A) Silver Palace per-MI BasePropertyOverrides.UsageFlags & bOverride_UsageFlags + non-UPROPERTY CachedUsageFlags
             if (lay->bpo_off != UINT32_MAX) {
                 uint32_t uf_before = 0u, uf_after = 0u;
@@ -806,11 +858,8 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnComponent(UeComponentHandle
                     uf_before = ReadAt<uint32_t>(node.obj, field_off);
                     uf_after = uf_before | full_required_uf;
                     if (uf_before != uf_after) {
-                        {
-                            std::lock_guard<std::mutex> lk(cache_mu_);
-                            morph_mat_u32_backups_.push_back({mat_weak, field_off, uf_before});
-                        }
-                        WriteAt<uint32_t>(node.obj, field_off, uf_after);
+                        record_u32_backup_dedup(mat_weak, field_off, uf_before);
+                        SafeAtomicPatchU32Raw(static_cast<uint8_t*>(node.obj) + field_off, 0u, full_required_uf);
                         ++mi_usage_unlocked;
                         uf_modified = true;
                     }
@@ -824,22 +873,16 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnComponent(UeComponentHandle
                     // when an MI already has non-zero bOverride_UsageFlags!
                     if (ov_before != 0u && (ov_before & kSpMorphUsageBit) == 0u) {
                         ov_after = ov_before | kSpMorphUsageBit;
-                        {
-                            std::lock_guard<std::mutex> lk(cache_mu_);
-                            morph_mat_u32_backups_.push_back({mat_weak, field_off, ov_before});
-                        }
-                        WriteAt<uint32_t>(node.obj, field_off, ov_after);
+                        record_u32_backup_dedup(mat_weak, field_off, ov_before);
+                        SafeAtomicPatchU32Raw(static_cast<uint8_t*>(node.obj) + field_off, 0u, kSpMorphUsageBit);
                     }
                 }
                 if (cached_mi_uf_off != UINT32_MAX &&
                     SafeReadMemRaw(static_cast<const uint8_t*>(node.obj) + cached_mi_uf_off, &cuf_before, sizeof(cuf_before))) {
                     cuf_after = cuf_before | full_required_uf;
                     if (cuf_before != cuf_after) {
-                        {
-                            std::lock_guard<std::mutex> lk(cache_mu_);
-                            morph_mat_u32_backups_.push_back({mat_weak, cached_mi_uf_off, cuf_before});
-                        }
-                        WriteAt<uint32_t>(node.obj, cached_mi_uf_off, cuf_after);
+                        record_u32_backup_dedup(mat_weak, cached_mi_uf_off, cuf_before);
+                        SafeAtomicPatchU32Raw(static_cast<uint8_t*>(node.obj) + cached_mi_uf_off, 0u, full_required_uf);
                         ++mi_cached_uf_unlocked;
                         uf_modified = true;
                     }
@@ -867,11 +910,8 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnComponent(UeComponentHandle
                 if (lay->usage_warn_off != UINT32_MAX) {
                     warn_before = ReadAt<uint32_t>(node.obj, lay->usage_warn_off);
                     if ((warn_before & kSpMorphUsageBit) != 0u) {
-                        {
-                            std::lock_guard<std::mutex> lk(cache_mu_);
-                            morph_mat_u32_backups_.push_back({mat_weak, lay->usage_warn_off, warn_before});
-                        }
-                        WriteAt<uint32_t>(node.obj, lay->usage_warn_off, warn_before & ~kSpMorphUsageBit);
+                        record_u32_backup_dedup(mat_weak, lay->usage_warn_off, warn_before);
+                        SafeAtomicPatchU32Raw(static_cast<uint8_t*>(node.obj) + lay->usage_warn_off, kSpMorphUsageBit, 0u);
                     }
                 }
                 if (cached_mat_uf_off != UINT32_MAX) {
@@ -879,11 +919,8 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnComponent(UeComponentHandle
                     if (SafeReadMemRaw(static_cast<const uint8_t*>(node.obj) + cached_mat_uf_off, &mcuf_before, 4u)) {
                         const uint32_t mcuf_after = mcuf_before | full_required_uf;
                         if (mcuf_before != mcuf_after) {
-                            {
-                                std::lock_guard<std::mutex> lk(cache_mu_);
-                                morph_mat_u32_backups_.push_back({mat_weak, cached_mat_uf_off, mcuf_before});
-                            }
-                            WriteAt<uint32_t>(node.obj, cached_mat_uf_off, mcuf_after);
+                            record_u32_backup_dedup(mat_weak, cached_mat_uf_off, mcuf_before);
+                            SafeAtomicPatchU32Raw(static_cast<uint8_t*>(node.obj) + cached_mat_uf_off, 0u, full_required_uf);
                             ++base_cached_uf_unlocked;
                         }
                     }
@@ -903,7 +940,13 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnComponent(UeComponentHandle
 
             {
                 std::lock_guard<std::mutex> lk(cache_mu_);
-                if (morph_compat_patched_mats_.size() >= 4096u) EvictHalfMap(morph_compat_patched_mats_);
+                if (morph_compat_patched_mats_.size() >= 4096u) {
+                    for (auto mit = morph_compat_patched_mats_.begin(); mit != morph_compat_patched_mats_.end(); ) {
+                        if (!refl_.ResolveWeak(mit->second)) mit = morph_compat_patched_mats_.erase(mit);
+                        else ++mit;
+                    }
+                    if (morph_compat_patched_mats_.size() >= 4096u) EvictHalfMap(morph_compat_patched_mats_);
+                }
                 morph_compat_patched_mats_[node.obj] = mat_weak;
             }
         }
@@ -919,7 +962,7 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnComponent(UeComponentHandle
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
         if (morph_compat_ready_comps_.size() >= 2048u) EvictHalfMap(morph_compat_ready_comps_);
-        morph_compat_ready_comps_[comp] = refl_.MakeWeak(ready_key);
+        morph_compat_ready_comps_[comp] = {refl_.MakeWeak(obj), refl_.MakeWeak(ready_key)};
         morph_compat_comp_count_.store(static_cast<uint32_t>(morph_compat_ready_comps_.size()), std::memory_order_relaxed);
     }
 
@@ -971,9 +1014,14 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnSingleMat(UeComponentHandle
     }
 
     constexpr uint32_t kSpSkelUsageBit = 0x01u;
-    constexpr uint32_t kSpMorphUsageBit = 0x20u;
+    uint32_t morph_usage_bit = 0x20u;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        if (profile_morph_usage_bit_override_ != 0u) morph_usage_bit = profile_morph_usage_bit_override_;
+    }
+    const uint32_t kSpMorphUsageBit = morph_usage_bit;
     constexpr uint32_t kSpStaticUsageBit = 0x01000000u;
-    constexpr uint32_t kSpRequiredMorphUsageBits = kSpSkelUsageBit | kSpMorphUsageBit | kSpStaticUsageBit;
+    const uint32_t kSpRequiredMorphUsageBits = kSpSkelUsageBit | kSpMorphUsageBit | kSpStaticUsageBit;
 
     struct SingleNode {
         void* obj = nullptr;
@@ -1010,28 +1058,35 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnSingleMat(UeComponentHandle
         const CachedMiClassLayout* lay = &node.lay;
         const UeWeakObjectHandle mat_weak = refl_.MakeWeak(node.obj);
 
+        auto record_u32_backup_single = [&](uint32_t foff, uint32_t orig_v) {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            for (const auto& ex : morph_mat_u32_backups_) {
+                if (ex.mat_weak.expected_ptr == mat_weak.expected_ptr &&
+                    ex.mat_weak.object_index == mat_weak.object_index &&
+                    ex.mat_weak.serial_number == mat_weak.serial_number &&
+                    ex.field_off == foff) {
+                    return;
+                }
+            }
+            morph_mat_u32_backups_.push_back({mat_weak, foff, orig_v});
+        };
+
         if (lay->bpo_off != UINT32_MAX) {
             if (lay->bpo_usage_flags_off != UINT32_MAX) {
                 const uint32_t field_off = lay->bpo_off + lay->bpo_usage_flags_off;
                 const uint32_t uf_before = ReadAt<uint32_t>(node.obj, field_off);
                 const uint32_t uf_after = uf_before | full_required_uf;
                 if (uf_before != uf_after) {
-                    {
-                        std::lock_guard<std::mutex> lk(cache_mu_);
-                        morph_mat_u32_backups_.push_back({mat_weak, field_off, uf_before});
-                    }
-                    WriteAt<uint32_t>(node.obj, field_off, uf_after);
+                    record_u32_backup_single(field_off, uf_before);
+                    SafeAtomicPatchU32Raw(static_cast<uint8_t*>(node.obj) + field_off, 0u, full_required_uf);
                 }
             }
             if (lay->bpo_ov_usage_off != UINT32_MAX && lay->bpo_ov_usage_esz == 4) {
                 const uint32_t field_off = lay->bpo_off + lay->bpo_ov_usage_off;
                 const uint32_t ov_before = ReadAt<uint32_t>(node.obj, field_off);
                 if (ov_before != 0u && (ov_before & kSpMorphUsageBit) == 0u) {
-                    {
-                        std::lock_guard<std::mutex> lk(cache_mu_);
-                        morph_mat_u32_backups_.push_back({mat_weak, field_off, ov_before});
-                    }
-                    WriteAt<uint32_t>(node.obj, field_off, ov_before | kSpMorphUsageBit);
+                    record_u32_backup_single(field_off, ov_before);
+                    SafeAtomicPatchU32Raw(static_cast<uint8_t*>(node.obj) + field_off, 0u, kSpMorphUsageBit);
                 }
             }
             if (cached_mi_uf_off != UINT32_MAX) {
@@ -1039,11 +1094,8 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnSingleMat(UeComponentHandle
                 if (SafeReadMemRaw(static_cast<const uint8_t*>(node.obj) + cached_mi_uf_off, &cuf_before, sizeof(cuf_before))) {
                     const uint32_t cuf_after = cuf_before | full_required_uf;
                     if (cuf_before != cuf_after) {
-                        {
-                            std::lock_guard<std::mutex> lk(cache_mu_);
-                            morph_mat_u32_backups_.push_back({mat_weak, cached_mi_uf_off, cuf_before});
-                        }
-                        WriteAt<uint32_t>(node.obj, cached_mi_uf_off, cuf_after);
+                        record_u32_backup_single(cached_mi_uf_off, cuf_before);
+                        SafeAtomicPatchU32Raw(static_cast<uint8_t*>(node.obj) + cached_mi_uf_off, 0u, full_required_uf);
                     }
                 }
             }
@@ -1066,11 +1118,8 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnSingleMat(UeComponentHandle
             if (lay->usage_warn_off != UINT32_MAX) {
                 const uint32_t warn_before = ReadAt<uint32_t>(node.obj, lay->usage_warn_off);
                 if ((warn_before & kSpMorphUsageBit) != 0u) {
-                    {
-                        std::lock_guard<std::mutex> lk(cache_mu_);
-                        morph_mat_u32_backups_.push_back({mat_weak, lay->usage_warn_off, warn_before});
-                    }
-                    WriteAt<uint32_t>(node.obj, lay->usage_warn_off, warn_before & ~kSpMorphUsageBit);
+                    record_u32_backup_single(lay->usage_warn_off, warn_before);
+                    SafeAtomicPatchU32Raw(static_cast<uint8_t*>(node.obj) + lay->usage_warn_off, kSpMorphUsageBit, 0u);
                 }
             }
             if (cached_mat_uf_off != UINT32_MAX) {
@@ -1078,11 +1127,8 @@ void SpfUe54LiveBridge::EnsureMorphTargetCompatibleOnSingleMat(UeComponentHandle
                 if (SafeReadMemRaw(static_cast<const uint8_t*>(node.obj) + cached_mat_uf_off, &mcuf_before, 4u)) {
                     const uint32_t mcuf_after = mcuf_before | full_required_uf;
                     if (mcuf_before != mcuf_after) {
-                        {
-                            std::lock_guard<std::mutex> lk(cache_mu_);
-                            morph_mat_u32_backups_.push_back({mat_weak, cached_mat_uf_off, mcuf_before});
-                        }
-                        WriteAt<uint32_t>(node.obj, cached_mat_uf_off, mcuf_after);
+                        record_u32_backup_single(cached_mat_uf_off, mcuf_before);
+                        SafeAtomicPatchU32Raw(static_cast<uint8_t*>(node.obj) + cached_mat_uf_off, 0u, full_required_uf);
                     }
                 }
             }
@@ -1099,16 +1145,15 @@ void SpfUe54LiveBridge::RestoreMorphTargetCompatMemoryOnly() {
     std::lock_guard<std::mutex> lk(cache_mu_);
     for (const auto& b : morph_mat_bit_backups_) {
         if (void* mat = refl_.ResolveWeak(b.mat_weak)) {
-            auto* bp = static_cast<uint8_t*>(mat) + b.prop_off + b.byte_off;
-            *bp = static_cast<uint8_t>(((*bp) & static_cast<uint8_t>(~b.field_mask)) |
-                                       (b.orig_bit ? b.byte_mask : 0u));
+            // Atomic 32-bit CAS so RenderThread never sees torn bitfield writes!
+            WriteBoolBitSpec(mat, b.prop_off, {b.byte_off, b.byte_mask, b.field_mask}, b.orig_bit);
         }
     }
     morph_mat_bit_backups_.clear();
 
     for (const auto& b : morph_mat_u32_backups_) {
         if (void* mat = refl_.ResolveWeak(b.mat_weak)) {
-            WriteAt<uint32_t>(mat, b.field_off, b.orig_val);
+            SafeAtomicPatchU32Raw(static_cast<uint8_t*>(mat) + b.field_off, 0xFFFFFFFFu, b.orig_val);
         }
     }
     morph_mat_u32_backups_.clear();
@@ -1147,21 +1192,31 @@ void SpfUe54LiveBridge::RestoreMorphTargetCompatMemoryOnly() {
 
 void SpfUe54LiveBridge::SetMorphTargetWeight(UeComponentHandle comp, const std::string& morph_name, float weight) {
     if (comp == 0 || morph_name.empty() || !IsComponentAlive(comp)) return;
-    const bool is_zero = std::fabs(weight) <= 1e-5f;
-    bool first_nonzero_on_comp = false;
-    if (!is_zero) {
-        {
-            std::lock_guard<std::mutex> lk(cache_mu_);
-            first_nonzero_on_comp = (morph_diag_logged_comps_.count(comp) == 0);
-        }
-        // On first non-zero morph activation for this component, re-check live slot materials so any
-        // UMaterialInstanceDynamic created by the game between OnRegister and morph activation is unlocked!
-        EnsureMorphTargetCompatibleOnComponent(comp, first_nonzero_on_comp);
-    }
     void* obj = reinterpret_cast<void*>(comp);
     const auto& prof = refl_.Profile();
     void* mesh_asset = (prof.skinned_mesh_asset != 0) ? ReadAt<void*>(obj, prof.skinned_mesh_asset) : nullptr;
     if (mesh_asset && !refl_.IsObjectAlive(mesh_asset)) mesh_asset = nullptr;
+
+    const bool is_zero = std::fabs(weight) <= 1e-5f;
+    bool already_logged = false;
+    if (!is_zero) {
+        void* ready_key = mesh_asset ? mesh_asset : obj;
+        bool already_compat = false;
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            already_logged = (morph_diag_logged_comps_.count(comp) > 0);
+            if (auto it = morph_compat_ready_comps_.find(comp); it != morph_compat_ready_comps_.end()) {
+                already_compat = (refl_.ResolveWeak(it->second.comp_weak) == obj &&
+                                  refl_.ResolveWeak(it->second.key_weak) == ready_key);
+            }
+        }
+        // Re-check live OverrideMaterials ONCE on first non-zero morph write (!already_logged) so any late
+        // UMaterialInstanceDynamic swapped onto the component AFTER OnRegister gets unlocked immediately!
+        // Already-patched materials are skipped in O(1) via morph_compat_patched_mats_ (zero ProcessEvents!).
+        if (!already_compat || !already_logged) {
+            EnsureMorphTargetCompatibleOnComponent(comp, !already_logged);
+        }
+    }
 
     int32_t mesh_morphs = -1;
     bool found_on_mesh = false;
@@ -1181,7 +1236,7 @@ void SpfUe54LiveBridge::SetMorphTargetWeight(UeComponentHandle comp, const std::
         }
     });
 
-    if (!is_zero) {
+    if (!is_zero && !already_logged) {
         bool log_first = false;
         {
             std::lock_guard<std::mutex> lk(cache_mu_);
@@ -1190,6 +1245,7 @@ void SpfUe54LiveBridge::SetMorphTargetWeight(UeComponentHandle comp, const std::
             }
         }
         if (log_first) {
+            // Single lightweight GetMorphTarget readback once per component lifetime (ZERO GetMaterial slot loop!)
             double readback = -1.0;
             bool get_ok = InvokeReflectedFunction(
                 obj, "GetMorphTarget",
@@ -1208,70 +1264,9 @@ void SpfUe54LiveBridge::SetMorphTargetWeight(UeComponentHandle comp, const std::
                         }
                     }
                 });
-            // Live material state diagnostic on morph-relevant slots (all Skin/Pubic slots up to 3, or Slot 0)
-            std::string live_slots_summary;
-            uint32_t diag_cuf_off = UINT32_MAX;
-            {
-                std::lock_guard<std::mutex> lk(cache_mu_);
-                diag_cuf_off = mi_cached_usage_flags_off_;
-            }
-            int32_t nm = 0;
-            if (InvokeReflectedFunction(
-                    obj, "GetNumMaterials", nullptr,
-                    [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
-                        for (const auto& p : ps) {
-                            if (p.is_return_param) {
-                                nm = static_cast<int32_t>(Ue54ReflectionReader::ReadIntParam(buf, p));
-                                break;
-                            }
-                        }
-                    }) && nm > 0) {
-                const int32_t lim = std::min<int32_t>(nm, 64);
-                int printed = 0;
-                void* fallback_mat = nullptr;
-                int fallback_idx = -1;
-                auto append_slot_diag = [&](int idx, void* m) {
-                    const std::string mn = refl_.GetObjectName(m);
-                    const std::string mc = refl_.GetClassName(m);
-                    uint32_t bpo = 0u, ov = 0u, cuf = 0u;
-                    CachedMiClassLayout dlay_val;
-                    if (GetOrBuildMiClassLayout(m, dlay_val)) {
-                        const CachedMiClassLayout* dlay = &dlay_val;
-                        if (dlay->bpo_off != UINT32_MAX && dlay->bpo_usage_flags_off != UINT32_MAX) {
-                            bpo = ReadAt<uint32_t>(m, dlay->bpo_off + dlay->bpo_usage_flags_off);
-                        }
-                        if (dlay->bpo_off != UINT32_MAX && dlay->bpo_ov_usage_off != UINT32_MAX &&
-                            dlay->bpo_ov_usage_esz == 4) {
-                            ov = ReadAt<uint32_t>(m, dlay->bpo_off + dlay->bpo_ov_usage_off);
-                        }
-                        if (diag_cuf_off != UINT32_MAX) {
-                            SafeReadMemRaw(static_cast<const uint8_t*>(m) + diag_cuf_off, &cuf, 4u);
-                        }
-                    }
-                    char buf[256];
-                    std::snprintf(
-                        buf, sizeof(buf), "%s[%d]=%s(%s bpo=0x%X ov=0x%X cuf=0x%X@0x%X)",
-                        live_slots_summary.empty() ? "" : " ", idx, mn.c_str(), mc.c_str(),
-                        bpo, ov, cuf, diag_cuf_off);
-                    live_slots_summary += buf;
-                };
-                for (int32_t i = 0; i < lim && printed < 3; ++i) {
-                    void* m = GetMaterialSlotObject(obj, i);
-                    if (!m) continue;
-                    if (!fallback_mat) { fallback_mat = m; fallback_idx = i; }
-                    const std::string low = ToLowerAscii(refl_.GetObjectName(m));
-                    if (low.find("skin") != std::string::npos || low.find("pubic") != std::string::npos) {
-                        append_slot_diag(i, m);
-                        ++printed;
-                    }
-                }
-                if (printed == 0 && fallback_mat) {
-                    append_slot_diag(fallback_idx, fallback_mat);
-                }
-            }
             SpfLogger::Instance().Log(
                 LogLevel::Info, "MORPH",
-                "First non-zero SetMorphTarget comp=0x%llX morph=%s w=%.3f readback=%.3f(get_ok=%d) fn=%d mesh_morphs=%d found=%d refl=%d set_ok=%d LiveSlots={%s}",
+                "First non-zero SetMorphTarget comp=0x%llX morph=%s w=%.3f readback=%.3f(get_ok=%d) fn=%d mesh_morphs=%d found=%d refl=%d set_ok=%d",
                 static_cast<unsigned long long>(comp),
                 morph_name.c_str(),
                 static_cast<double>(weight),
@@ -1280,23 +1275,24 @@ void SpfUe54LiveBridge::SetMorphTargetWeight(UeComponentHandle comp, const std::
                 mesh_morphs,
                 found_on_mesh ? 1 : 0,
                 reflected_ok ? 1 : 0,
-                set_ok ? 1 : 0,
-                live_slots_summary.empty() ? "none" : live_slots_summary.c_str());
+                set_ok ? 1 : 0);
         }
     }
 }
 
 void* SpfUe54LiveBridge::GetOrCreateMid(UeComponentHandle comp, int slot_index) {
+    void* obj = reinterpret_cast<void*>(comp);
     const uint64_t key = (static_cast<uint64_t>(comp) << 16) ^ static_cast<uint64_t>(slot_index & 0xFFFF);
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
         if (auto it = mid_cache_.find(key); it != mid_cache_.end()) {
-            if (void* alive = refl_.ResolveWeak(it->second)) return alive;
+            if (refl_.ResolveWeak(it->second.comp_weak) == obj) {
+                if (void* alive = refl_.ResolveWeak(it->second.mid_weak)) return alive;
+            }
             mid_cache_.erase(it);
             ++stale_gc_evictions_;
         }
     }
-    void* obj = reinterpret_cast<void*>(comp);
     // Reuse an existing MaterialInstanceDynamic already assigned to this slot so we NEVER clobber
     // a third-party author's cached MID (e.g. AlfAtelier SilkKnitMID / SilkTransMID)!
     void* cur_mat = nullptr;
@@ -1320,9 +1316,12 @@ void* SpfUe54LiveBridge::GetOrCreateMid(UeComponentHandle comp, int slot_index) 
         const std::string cur_cls = refl_.GetClassName(cur_mat);
         if (cur_cls.find("MaterialInstanceDynamic") != std::string::npos) {
             std::lock_guard<std::mutex> lk(cache_mu_);
-            mid_cache_[key] = refl_.MakeWeak(cur_mat);
+            const UeWeakObjectHandle comp_w = refl_.MakeWeak(obj);
+            const UeWeakObjectHandle mid_w = refl_.MakeWeak(cur_mat);
+            mid_cache_[key] = {comp_w, mid_w};
             auto& entry = mid_owner_map_[cur_mat];
-            entry.comp_weak = refl_.MakeWeak(obj);
+            entry.comp_weak = comp_w;
+            entry.mid_weak = mid_w;
             entry.slot_index = slot_index;
             TrackCompMidKeyLocked(comp, key);
             TrackCompMidPtrLocked(comp, cur_mat);
@@ -1352,9 +1351,12 @@ void* SpfUe54LiveBridge::GetOrCreateMid(UeComponentHandle comp, int slot_index) 
         bool need_morph_recheck = false;
         {
             std::lock_guard<std::mutex> lk(cache_mu_);
-            mid_cache_[key] = refl_.MakeWeak(mid);
+            const UeWeakObjectHandle comp_w = refl_.MakeWeak(obj);
+            const UeWeakObjectHandle mid_w = refl_.MakeWeak(mid);
+            mid_cache_[key] = {comp_w, mid_w};
             auto& entry = mid_owner_map_[mid];
-            entry.comp_weak = refl_.MakeWeak(obj);
+            entry.comp_weak = comp_w;
+            entry.mid_weak = mid_w;
             entry.slot_index = slot_index;
             if (auto sit = saved_slot_materials_.find(key); sit != saved_slot_materials_.end()) {
                 sit->second.active_scalars.clear();
@@ -1374,13 +1376,16 @@ void* SpfUe54LiveBridge::GetOrCreateMid(UeComponentHandle comp, int slot_index) 
 void SpfUe54LiveBridge::SetMaterialScalarParam(
     UeComponentHandle comp, int slot_index, const std::string& param_name, float value) {
     if (comp == 0 || !IsComponentAlive(comp)) return;
+    void* obj = reinterpret_cast<void*>(comp);
     const uint64_t key = (static_cast<uint64_t>(comp) << 16) ^ static_cast<uint64_t>(slot_index & 0xFFFF);
     void* fast_mid = nullptr;
     bool has_saved_orig = false;
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
         if (auto mit = mid_cache_.find(key); mit != mid_cache_.end()) {
-            fast_mid = refl_.ResolveWeak(mit->second);
+            if (refl_.ResolveWeak(mit->second.comp_weak) == obj) {
+                fast_mid = refl_.ResolveWeak(mit->second.mid_weak);
+            }
             if (!fast_mid) mid_cache_.erase(mit);
         }
         if (auto sit = saved_slot_materials_.find(key); sit != saved_slot_materials_.end() &&
@@ -1431,13 +1436,16 @@ void SpfUe54LiveBridge::SetMaterialVectorParam(
     UeComponentHandle comp, int slot_index, const std::string& param_name,
     float r, float g, float b, float a) {
     if (comp == 0 || !IsComponentAlive(comp)) return;
+    void* obj = reinterpret_cast<void*>(comp);
     const uint64_t key = (static_cast<uint64_t>(comp) << 16) ^ static_cast<uint64_t>(slot_index & 0xFFFF);
     void* fast_mid = nullptr;
     bool has_saved_orig = false;
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
         if (auto mit = mid_cache_.find(key); mit != mid_cache_.end()) {
-            fast_mid = refl_.ResolveWeak(mit->second);
+            if (refl_.ResolveWeak(mit->second.comp_weak) == obj) {
+                fast_mid = refl_.ResolveWeak(mit->second.mid_weak);
+            }
             if (!fast_mid) mid_cache_.erase(mit);
         }
         if (auto sit = saved_slot_materials_.find(key); sit != saved_slot_materials_.end() &&
@@ -1484,7 +1492,7 @@ void SpfUe54LiveBridge::SetMaterialVectorParam(
         for (auto& kv : vec) {
             if (EqualsIgnoreCase(kv.first, param_name)) { kv.second = arr; updated = true; break; }
         }
-        if (!updated && vec.size() < 16u) vec.emplace_back(param_name, arr);
+        if (!updated && vec.size() < 64u) vec.emplace_back(param_name, arr);
     }
 }
 
@@ -1609,6 +1617,11 @@ void SpfUe54LiveBridge::EnsureOriginalSlotMaterialSaved(UeComponentHandle comp, 
         }
         return;
     }
+    if (it != saved_slot_materials_.end()) {
+        // Evict stale record (dead comp or recycled slot) cleanly before overwriting so RootSet refcounts never leak!
+        UnpinMaterialRootLocked(it->second.orig_mat_weak.expected_ptr);
+        saved_slot_materials_.erase(it);
+    }
     if (saved_slot_materials_.size() >= 4096u) {
         for (auto sit = saved_slot_materials_.begin(); sit != saved_slot_materials_.end(); ) {
             if (!refl_.ResolveWeak(sit->second.comp_weak) || !refl_.ResolveWeak(sit->second.orig_mat_weak)) {
@@ -1625,7 +1638,13 @@ void SpfUe54LiveBridge::EnsureOriginalSlotMaterialSaved(UeComponentHandle comp, 
     rec.orig_mat_name = refl_.GetObjectName(cur_mat);
     rec.orig_mat_path = NormalizeUePath(refl_.GetFullObjectPath(cur_mat));
     rec.orig_parent_path = std::move(orig_parent_path);
-    PinMaterialRootLocked(cur_mat);
+    // Never pin transient component/world-outered UMaterialInstanceDynamic objects into RootSet
+    // (otherwise their Outer chain can keep an unloaded UWorld alive across map transitions!).
+    const std::string cur_cls_name = refl_.GetClassName(cur_mat);
+    const bool is_transient_mid = EqualsIgnoreCase(cur_cls_name, "MaterialInstanceDynamic");
+    if (!is_transient_mid) {
+        PinMaterialRootLocked(cur_mat);
+    }
     saved_slot_materials_[key] = std::move(rec);
     TrackCompSavedSlotKeyLocked(comp, key);
     saved_slot_mat_count_.store(static_cast<uint32_t>(saved_slot_materials_.size()), std::memory_order_relaxed);
@@ -1996,9 +2015,10 @@ bool SpfUe54LiveBridge::InspectComponentMaterials(
                         }
                     }
                 } else {
+                    UnpinMaterialRootLocked(sit->second.orig_mat_weak.expected_ptr);
                     saved_slot_materials_.erase(sit);
                     saved_slot_mat_count_.store(static_cast<uint32_t>(saved_slot_materials_.size()), std::memory_order_relaxed);
-    RebuildSavedSlotCompsBloomLocked();
+                    RebuildSavedSlotCompsBloomLocked();
                 }
             }
         }
@@ -2191,12 +2211,15 @@ void* SpfUe54LiveBridge::CreateClonedMidFromParent(
     bool had_morph_compat = false;
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
-        mid_cache_[key] = refl_.MakeWeak(cloned_mid);
+        const UeWeakObjectHandle comp_w = refl_.MakeWeak(obj);
+        const UeWeakObjectHandle mid_w = refl_.MakeWeak(cloned_mid);
+        mid_cache_[key] = {comp_w, mid_w};
         auto& owner_entry = mid_owner_map_[cloned_mid];
-        owner_entry.comp_weak = refl_.MakeWeak(obj);
+        owner_entry.comp_weak = comp_w;
+        owner_entry.mid_weak = mid_w;
         owner_entry.slot_index = slot_index;
         auto& srec = saved_slot_materials_[key];
-        srec.comp_weak = refl_.MakeWeak(obj);
+        srec.comp_weak = comp_w;
         srec.translucent_mid_weak = refl_.MakeWeak(cloned_mid);
         srec.translucent_swapped = true;
         srec.active_scalars.clear();
@@ -2257,6 +2280,7 @@ bool SpfUe54LiveBridge::SetMaterialSlotOpacity(
                 cached_trans_param = sit->second.cached_translucent_op_param;
                 cached_inplace_param = sit->second.cached_in_place_op_param;
             } else {
+                UnpinMaterialRootLocked(sit->second.orig_mat_weak.expected_ptr);
                 saved_slot_materials_.erase(sit);
                 saved_slot_mat_count_.store(static_cast<uint32_t>(saved_slot_materials_.size()), std::memory_order_relaxed);
                 RebuildSavedSlotCompsBloomLocked();
@@ -2828,19 +2852,82 @@ bool SpfUe54LiveBridge::ExecuteConsoleCommand(const std::string& cmd) {
         });
 }
 
-void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(
-    void*& out_camera_sys,
-    void*& out_role_mgr,
-    void*& out_npc_flow_mgr,
-    void*& out_npc_crowd_mgr,
-    void*& out_scenario_mgr) {
-    out_camera_sys = refl_.ResolveWeak(cached_sp_camera_sys_weak_);
-    out_role_mgr = refl_.ResolveWeak(cached_sp_role_mgr_weak_);
-    out_npc_flow_mgr = refl_.ResolveWeak(cached_sp_npc_flow_mgr_weak_);
-    out_npc_crowd_mgr = refl_.ResolveWeak(cached_sp_npc_crowd_mgr_weak_);
-    out_scenario_mgr = refl_.ResolveWeak(cached_sp_scenario_mgr_weak_);
-    if (out_camera_sys && out_role_mgr && out_npc_flow_mgr && out_npc_crowd_mgr && out_scenario_mgr) {
-        return; // O(1) fast path: all 5 live Silver Palace game systems already cached!
+void SpfUe54LiveBridge::SetAntiFadeProfile(const AntiFadeProfileConfig& prof) {
+    if (IsReady() && (!anti_fade_float_backups_.empty() || sp_camera_ignore_dither_applied_ || anti_fade_cvar_state_ != 0)) {
+        ApplyNativeCameraAntiFade(false);
+    }
+    anti_fade_profile_ = prof;
+    anti_fade_profile_compiled_ = false;
+    anti_fade_patched_configs_.clear();
+    cached_gsm_sig_valid_ = false;
+    anti_fade_diag_mask_ = 0;
+    EnsureAntiFadeProfileCompiled();
+}
+
+void SpfUe54LiveBridge::EnsureAntiFadeProfileCompiled() {
+    if (anti_fade_profile_compiled_) return;
+    anti_fade_system_names_.clear();
+    cached_sp_systems_.clear();
+    anti_fade_groups_.clear();
+    anti_fade_ignore_dither_sys_idx_ = SIZE_MAX;
+
+    auto intern_system = [&](const std::string& sys_cls) -> size_t {
+        if (sys_cls.empty()) return SIZE_MAX;
+        for (size_t i = 0; i < anti_fade_system_names_.size(); ++i) {
+            if (EqualsIgnoreCase(anti_fade_system_names_[i], sys_cls)) return i;
+        }
+        anti_fade_system_names_.push_back(sys_cls);
+        cached_sp_systems_.push_back(UeWeakObjectHandle{});
+        return anti_fade_system_names_.size() - 1u;
+    };
+
+    if (!anti_fade_profile_.ignore_dither_system.empty() && !anti_fade_profile_.ignore_dither_func.empty()) {
+        anti_fade_ignore_dither_sys_idx_ = intern_system(anti_fade_profile_.ignore_dither_system);
+    }
+
+    for (size_t ri = 0; ri < anti_fade_profile_.field_rules.size(); ++ri) {
+        const auto& r = anti_fade_profile_.field_rules[ri];
+        if (r.system_class.empty() || r.config_prop.empty() || r.field_prop.empty()) continue;
+        const size_t sidx = intern_system(r.system_class);
+        size_t gidx = SIZE_MAX;
+        for (size_t gi = 0; gi < anti_fade_groups_.size(); ++gi) {
+            if (anti_fade_groups_[gi].sys_idx == sidx &&
+                EqualsIgnoreCase(anti_fade_groups_[gi].config_prop, r.config_prop)) {
+                gidx = gi;
+                break;
+            }
+        }
+        if (gidx == SIZE_MAX) {
+            gidx = anti_fade_groups_.size();
+            CompiledAntiFadeGroup grp;
+            grp.sys_idx = sidx;
+            grp.config_prop = r.config_prop;
+            anti_fade_groups_.push_back(std::move(grp));
+        }
+        anti_fade_groups_[gidx].rule_indices.push_back(ri);
+    }
+    anti_fade_profile_compiled_ = true;
+}
+
+void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(std::vector<void*>& out_systems) {
+    EnsureAntiFadeProfileCompiled();
+    const size_t nsys = anti_fade_system_names_.size();
+    out_systems.assign(nsys, nullptr);
+    if (nsys == 0) return;
+
+    bool any_cached_died = false;
+    bool all_found = true;
+    for (size_t i = 0; i < nsys; ++i) {
+        void* p = refl_.ResolveWeak(cached_sp_systems_[i]);
+        if (!p && cached_sp_systems_[i].expected_ptr) {
+            cached_sp_systems_[i] = {};
+            any_cached_died = true;
+        }
+        out_systems[i] = p;
+        if (!p) all_found = false;
+    }
+    if (all_found) {
+        return; // O(1) fast path: all configured game systems already cached!
     }
 
     void* world = ResolveLiveWorldFast();
@@ -2881,7 +2968,49 @@ void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(
             }
         }
 
-        auto class_matches_hierarchy = [&](const void* cls_ptr, const char* target_name) -> bool {
+        // O(1) fast skip when GameSystemManager, its sparse TMap AllocationFlags bitmask, and ArrayNum
+        // are unchanged AND no previously cached system just expired (handles BOTH absent dungeon systems
+        // AND UE TSparseArray free-list slot reuse without growing ArrayNum!).
+        auto compute_tmap_sig = [&](uint32_t map_off) -> uint64_t {
+            if (map_off == UINT32_MAX) return 0xA5A5A5A5ULL;
+            const uint8_t* map_base = static_cast<const uint8_t*>(gsm) + map_off;
+            const int32_t array_num = ReadAt<int32_t>(map_base, 0x08);
+            uint64_t sig = 14695981039346656037ULL ^ static_cast<uint32_t>(array_num);
+            sig *= 1099511628211ULL;
+            if (array_num > 0 && array_num <= 512) {
+                const int32_t num_bits = ReadAt<int32_t>(map_base, 0x28);
+                const int32_t max_bits = ReadAt<int32_t>(map_base, 0x2C);
+                if (num_bits == array_num && max_bits >= array_num && max_bits <= 4096) {
+                    const uint32_t* bit_words = nullptr;
+                    if (max_bits <= 128) {
+                        bit_words = reinterpret_cast<const uint32_t*>(map_base + 0x10);
+                    } else {
+                        const auto* sec = ReadAt<const uint32_t*>(map_base, 0x20);
+                        if (IsFastUserPtr(sec)) bit_words = sec;
+                    }
+                    if (bit_words) {
+                        const int32_t words = std::min<int32_t>((array_num + 31) / 32, 16);
+                        for (int32_t w = 0; w < words; ++w) {
+                            sig ^= bit_words[w];
+                            sig *= 1099511628211ULL;
+                        }
+                    }
+                }
+            }
+            return sig;
+        };
+        const uint64_t cur_map_sig = compute_tmap_sig(off_gsm_map_);
+        const uint64_t cur_coll_sig = compute_tmap_sig(off_gsm_collected_map_);
+        if (!any_cached_died &&
+            cached_gsm_sig_valid_ &&
+            cached_gsm_weak_.expected_ptr == gsm &&
+            refl_.ResolveWeak(cached_gsm_weak_) == gsm &&
+            cached_gsm_map_sig_ == cur_map_sig &&
+            cached_gsm_collected_sig_ == cur_coll_sig) {
+            return;
+        }
+
+        auto class_matches_hierarchy = [&](const void* cls_ptr, const std::string& target_name) -> bool {
             const void* cur = cls_ptr;
             for (int depth = 0; cur && depth < 8 && IsFastUserPtr(cur); ++depth) {
                 if (!refl_.IsObjectAlive(cur)) break;
@@ -2912,8 +3041,6 @@ void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(
                 }
             }
 
-            // Each TSetElement<TPair<UClass*, USPGameSystem*>> on x64 is 24 bytes:
-            //   +0x00 Key (UClass*), +0x08 Value (USPGameSystem*), +0x10 HashNextId (4B), +0x14 HashIndex (4B).
             constexpr size_t kElemStride = 24u;
             for (int32_t i = 0; i < array_num; ++i) {
                 if (bit_words) {
@@ -2929,57 +3056,56 @@ void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(
                 void* val_cls = refl_.GetObjectClass(sys_obj);
                 if (!IsFastUserPtr(val_cls) || !refl_.IsObjectAlive(val_cls)) continue;
 
-                auto matches = [&](const char* target) -> bool {
-                    return class_matches_hierarchy(key_cls, target) || class_matches_hierarchy(val_cls, target);
-                };
-                if (!out_camera_sys && matches("SPCameraGameSystem")) {
-                    out_camera_sys = sys_obj;
-                    cached_sp_camera_sys_weak_ = refl_.MakeWeak(sys_obj);
-                } else if (!out_role_mgr && matches("SPRoleManagerSystem")) {
-                    out_role_mgr = sys_obj;
-                    cached_sp_role_mgr_weak_ = refl_.MakeWeak(sys_obj);
-                } else if (!out_npc_flow_mgr && matches("NPCFlowManager")) {
-                    out_npc_flow_mgr = sys_obj;
-                    cached_sp_npc_flow_mgr_weak_ = refl_.MakeWeak(sys_obj);
-                } else if (!out_npc_crowd_mgr && matches("NPCCrowdManager")) {
-                    out_npc_crowd_mgr = sys_obj;
-                    cached_sp_npc_crowd_mgr_weak_ = refl_.MakeWeak(sys_obj);
-                } else if (!out_scenario_mgr && matches("ScenarioPlayerManager")) {
-                    out_scenario_mgr = sys_obj;
-                    cached_sp_scenario_mgr_weak_ = refl_.MakeWeak(sys_obj);
+                for (size_t si = 0; si < nsys; ++si) {
+                    if (out_systems[si]) continue;
+                    if (class_matches_hierarchy(key_cls, anti_fade_system_names_[si]) ||
+                        class_matches_hierarchy(val_cls, anti_fade_system_names_[si])) {
+                        out_systems[si] = sys_obj;
+                        cached_sp_systems_[si] = refl_.MakeWeak(sys_obj);
+                    }
                 }
             }
         };
 
         scan_system_tmap(off_gsm_map_);
-        if (!out_camera_sys || !out_role_mgr || !out_npc_flow_mgr || !out_npc_crowd_mgr || !out_scenario_mgr) {
+        bool any_missing = false;
+        for (void* p : out_systems) {
+            if (!p) { any_missing = true; break; }
+        }
+        if (any_missing) {
             scan_system_tmap(off_gsm_collected_map_);
         }
+        cached_gsm_weak_ = refl_.MakeWeak(gsm);
+        cached_gsm_map_sig_ = cur_map_sig;
+        cached_gsm_collected_sig_ = cur_coll_sig;
+        cached_gsm_sig_valid_ = true;
     });
 }
 
 bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
     if (!IsReady()) return false;
+    EnsureAntiFadeProfileCompiled();
 
-    void* cam_sys = nullptr;
-    void* role_mgr = nullptr;
-    void* npc_flow_mgr = nullptr;
-    void* npc_crowd_mgr = nullptr;
-    void* scenario_mgr = nullptr;
-    DiscoverSpGameSystemsFast(cam_sys, role_mgr, npc_flow_mgr, npc_crowd_mgr, scenario_mgr);
+    std::vector<void*> systems;
+    DiscoverSpGameSystemsFast(systems);
+    void* cam_sys = (anti_fade_ignore_dither_sys_idx_ < systems.size())
+                        ? systems[anti_fade_ignore_dither_sys_idx_]
+                        : nullptr;
 
     auto invoke_set_ignore_dither = [&](bool ignore) -> bool {
-        if (!cam_sys || !refl_.IsObjectAlive(cam_sys) || !refl_.Symbols().process_event) return false;
-        // ECameraIgnoreDitherReason::CameraDebugger = 3 (dedicated non-gameplay bitmask slot)
-        constexpr int64_t kReasonCameraDebugger = 3;
+        if (!cam_sys || anti_fade_profile_.ignore_dither_func.empty() ||
+            !refl_.IsObjectAlive(cam_sys) || !refl_.Symbols().process_event) {
+            return false;
+        }
+        const int64_t reason_val = anti_fade_profile_.ignore_dither_reason;
         return InvokeReflectedFunction(
-            cam_sys, "SetIgnoreDither",
+            cam_sys, anti_fade_profile_.ignore_dither_func,
             [&](void* buf, const std::vector<ReflectedParamInfo>& ps) {
                 for (const auto& p : ps) {
                     if (ParamNameMatches(p.name, {"In_IgnoreDither", "bIgnoreDither", "IgnoreDither"})) {
                         Ue54ReflectionReader::WriteBoolParam(buf, p, ignore);
                     } else if (ParamNameMatches(p.name, {"Reason"})) {
-                        Ue54ReflectionReader::WriteIntParam(buf, p, kReasonCameraDebugger);
+                        Ue54ReflectionReader::WriteIntParam(buf, p, reason_val);
                     }
                 }
             });
@@ -3005,9 +3131,13 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
             anti_fade_float_backups_.clear();
             restored_any = true;
         }
-        if (anti_fade_cvar_state_ == 1) {
-            ExecuteConsoleCommand("r.DitherByCamera 1");
-            ExecuteConsoleCommand("r.DitherByCamera.TriggerDistance 400");
+        anti_fade_patched_configs_.clear();
+        if (anti_fade_cvar_state_ != 0) {
+            for (const auto& cv : anti_fade_profile_.cvars) {
+                if (!cv.name.empty() && !cv.restore_value.empty()) {
+                    ExecuteConsoleCommand(cv.name + " " + cv.restore_value);
+                }
+            }
             anti_fade_cvar_state_ = 0;
             restored_any = true;
         }
@@ -3015,13 +3145,13 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
         if (restored_any) {
             SpfLogger::Instance().Log(
                 LogLevel::Info, "UE54",
-                "Native anti-fade disabled & restored (fields=%zu cam_dither=restored r.DitherByCamera=1)",
-                restored_fields);
+                "Native anti-fade disabled & restored (fields=%zu cvars=%zu)",
+                restored_fields, anti_fade_profile_.cvars.size());
         }
         return restored_any;
     }
 
-    // ---- Enable built-in multi-layer Silver Palace anti-fade ----
+    // ---- Enable data-driven multi-layer anti-fade (configured by game_profile.ini [AntiFade]) ----
     bool applied_any = false;
     uint32_t new_diag_bits = 0;
     std::string diag_detail;
@@ -3036,7 +3166,7 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
         diag_detail += tmp;
     };
 
-    auto patch_float_field = [&](void* obj, uint32_t byte_off, float target_val, const char* tag) -> bool {
+    auto patch_float_field = [&](void* obj, uint32_t byte_off, float target_val, const std::string* tag) -> bool {
         if (!IsFastUserPtr(obj) || !refl_.IsObjectAlive(obj)) return false;
         const float cur = ReadAt<float>(obj, byte_off);
         bool have_backup = false;
@@ -3051,8 +3181,9 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
             b.obj_weak = refl_.MakeWeak(obj);
             b.offset = byte_off;
             b.orig_value = cur;
+            b.target_value = target_val;
             anti_fade_float_backups_.push_back(b);
-            if (tag) append_diag("%s=%.3g->%.3g", tag, static_cast<double>(cur), static_cast<double>(target_val));
+            if (tag) append_diag("%s=%.3g->%.3g", tag->c_str(), static_cast<double>(cur), static_cast<double>(target_val));
         }
         if (std::fabs(cur - target_val) > 1e-4f) {
             WriteAt<float>(obj, byte_off, target_val);
@@ -3060,14 +3191,14 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
         return true;
     };
 
-    auto patch_obj_float = [&](void* obj, const char* prop_name, float target_val, const char* tag) -> bool {
+    auto patch_obj_float = [&](void* obj, const std::string& prop_name, float target_val, const std::string* tag) -> bool {
         uint32_t off = 0;
         int32_t esz = 0;
         if (!refl_.FindPropertyOffset(obj, prop_name, off, &esz, false) || esz != 4) return false;
         return patch_float_field(obj, off, target_val, tag);
     };
 
-    auto patch_struct_float = [&](void* obj, const char* struct_prop, const char* sub_prop, float target_val, const char* tag) -> bool {
+    auto patch_struct_float = [&](void* obj, const std::string& struct_prop, const std::string& sub_prop, float target_val, const std::string* tag) -> bool {
         uint32_t s_off = 0;
         const void* s_field = refl_.FindPropertyField(obj, struct_prop, s_off, nullptr, false);
         if (!s_field) return false;
@@ -3079,96 +3210,88 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
         return patch_float_field(obj, s_off + sub_off, target_val, tag);
     };
 
-    auto read_obj_ptr_prop = [&](void* obj, const char* prop_name) -> void* {
-        if (!IsFastUserPtr(obj) || !refl_.IsObjectAlive(obj)) return nullptr;
-        uint32_t off = 0;
-        if (!refl_.FindPropertyOffset(obj, prop_name, off, nullptr, false)) return nullptr;
-        void* p = ReadAt<void*>(obj, off);
-        return (IsFastUserPtr(p) && refl_.IsObjectAlive(p)) ? p : nullptr;
+    auto is_cfg_already_patched = [&](void* cfg) -> bool {
+        if (!cfg) return true;
+        auto it = anti_fade_patched_configs_.find(cfg);
+        return it != anti_fade_patched_configs_.end() && refl_.ResolveWeak(it->second) == cfg;
     };
 
-    // Layer 1: SPCameraGameSystem::SetIgnoreDither(true, CameraDebugger)
-    // Stops FSPCameraCollisionModule from triggering MIE_DynamicDither / MIE_DitherShader on player & NPCs!
+    // Layer 1: Camera system ignore-dither UFunction (e.g. SPCameraGameSystem::SetIgnoreDither(true, 3))
     if (invoke_set_ignore_dither(true)) {
         sp_camera_ignore_dither_applied_ = true;
         applied_any = true;
         if ((anti_fade_diag_mask_ & 1u) == 0u) {
             new_diag_bits |= 1u;
-            append_diag("CamSys.SetIgnoreDither(1,3)=ok");
+            append_diag("%s.%s(1,%lld)=ok",
+                        anti_fade_profile_.ignore_dither_system.c_str(),
+                        anti_fade_profile_.ignore_dither_func.c_str(),
+                        static_cast<long long>(anti_fade_profile_.ignore_dither_reason));
         }
     }
 
-    // Layer 2–5: Silver Palace live DataAssets (direct from live SPGameSystems, zero forced disk loads!)
+    // Layer 2-5: Data-driven live SPGameSystem -> Config DataAsset float patches
     InvokeWithSeh([&]() {
-        // Layer 2: RoleManagerConfig (drives dynamic CameraDitherRadiusWS & r.DitherByCamera.TriggerDistance)
-        if (void* role_cfg = read_obj_ptr_prop(role_mgr, "RoleManagerConfig")) {
-            const bool log_new = (anti_fade_diag_mask_ & 2u) == 0u;
-            bool ok = false;
-            ok |= patch_obj_float(role_cfg, "DitherTriggerDistanceMin", 0.0f, log_new ? "Role.Min" : nullptr);
-            ok |= patch_obj_float(role_cfg, "DitherTriggerDistanceMax", 0.0f, log_new ? "Role.Max" : nullptr);
-            ok |= patch_obj_float(role_cfg, "DitherTriggerDistanceDynamicRatio", 0.0f, log_new ? "Role.DynRatio" : nullptr);
-            ok |= patch_struct_float(
-                role_cfg, "CameraDitherRadiusWSConfig", "DitherRadiusWSDefaultCoefficient", 0.0f,
-                log_new ? "Role.RadiusCoeff" : nullptr);
-            if (ok) {
-                applied_any = true;
-                if (log_new) new_diag_bits |= 2u;
+        // Fast O(N_fields) re-assert over already-reflected config fields: ZERO FindPropertyOffset, ZERO ResolveFName!
+        for (const auto& rec : anti_fade_float_backups_) {
+            void* obj = refl_.ResolveWeak(rec.obj_weak);
+            if (!obj) continue;
+            applied_any = true;
+            const float cur = ReadAt<float>(obj, rec.offset);
+            if (std::fabs(cur - rec.target_value) > 1e-4f) {
+                WriteAt<float>(obj, rec.offset, rec.target_value);
             }
         }
 
-        // Layer 3: NPCFlowConfig (walking/cycling passersby: camera close fade + player/horse collision & stopped proximity fade!)
-        if (void* flow_cfg = read_obj_ptr_prop(npc_flow_mgr, "NPCFlowConfig")) {
-            const bool log_new = (anti_fade_diag_mask_ & 4u) == 0u;
-            bool ok = false;
-            ok |= patch_obj_float(flow_cfg, "CameraAroundCheckRadius", 0.0f, log_new ? "Flow.CamAroundR" : nullptr);
-            ok |= patch_obj_float(flow_cfg, "CameraHideCheckRadius", 0.0f, log_new ? "Flow.CamHideR" : nullptr);
-            ok |= patch_obj_float(flow_cfg, "CameraHideFadeRatio", 1.0f, log_new ? "Flow.CamHideRatio" : nullptr);
-            ok |= patch_obj_float(flow_cfg, "CollisionFadeRadius", 0.0f, log_new ? "Flow.ColR" : nullptr);
-            ok |= patch_obj_float(flow_cfg, "HorseCollisionFadeRadius", 0.0f, log_new ? "Flow.HorseColR" : nullptr);
-            ok |= patch_obj_float(flow_cfg, "CollisionFadeRatio", 1.0f, log_new ? "Flow.ColRatio" : nullptr);
-            ok |= patch_obj_float(flow_cfg, "StopedNPCFadeDelay", 1000000.0f, log_new ? "Flow.StopDelay" : nullptr);
-            if (ok) {
-                applied_any = true;
-                if (log_new) new_diag_bits |= 4u;
+        for (size_t gi = 0; gi < anti_fade_groups_.size(); ++gi) {
+            auto& grp = anti_fade_groups_[gi];
+            if (grp.sys_idx >= systems.size()) continue;
+            void* sys_obj = systems[grp.sys_idx];
+            if (!IsFastUserPtr(sys_obj) || !refl_.IsObjectAlive(sys_obj)) continue;
+            if (grp.cached_cfg_prop_off == UINT32_MAX) {
+                uint32_t off = 0;
+                if (!refl_.FindPropertyOffset(sys_obj, grp.config_prop, off, nullptr, false)) continue;
+                grp.cached_cfg_prop_off = off;
             }
-        }
+            void* cfg_obj = ReadAt<void*>(sys_obj, grp.cached_cfg_prop_off);
+            if (!IsFastUserPtr(cfg_obj) || !refl_.IsObjectAlive(cfg_obj)) continue;
+            if (is_cfg_already_patched(cfg_obj)) continue;
 
-        // Layer 4: NPCCrowdConfig (ambient crowd VAT passersby camera fade)
-        if (void* crowd_cfg = read_obj_ptr_prop(npc_crowd_mgr, "CrowdConfig")) {
-            const bool log_new = (anti_fade_diag_mask_ & 8u) == 0u;
+            const uint32_t diag_bit = (gi < 28u) ? (1u << (gi + 1u)) : 0u;
+            const bool log_new = (diag_bit != 0u) && ((anti_fade_diag_mask_ & diag_bit) == 0u);
             bool ok = false;
-            ok |= patch_obj_float(crowd_cfg, "CameraHideFadeRatio", 1.0f, log_new ? "Crowd.CamHideRatio" : nullptr);
-            ok |= patch_obj_float(crowd_cfg, "CameraHideFadeTimeDelay", 1000000.0f, log_new ? "Crowd.CamDelay" : nullptr);
-            if (ok) {
-                applied_any = true;
-                if (log_new) new_diag_bits |= 8u;
+            for (size_t ri : grp.rule_indices) {
+                const auto& r = anti_fade_profile_.field_rules[ri];
+                const std::string tag = log_new ? (r.config_prop + "." + r.field_prop) : std::string{};
+                const std::string* tag_ptr = log_new ? &tag : nullptr;
+                if (r.struct_prop.empty()) {
+                    ok |= patch_obj_float(cfg_obj, r.field_prop, r.target_value, tag_ptr);
+                } else {
+                    ok |= patch_struct_float(cfg_obj, r.struct_prop, r.field_prop, r.target_value, tag_ptr);
+                }
             }
-        }
-
-        // Layer 5: ScenarioConfig.DPlayerCollisionData (story / interactive character proximity collision fade)
-        if (void* scen_cfg = read_obj_ptr_prop(scenario_mgr, "ScenarioConfig")) {
-            const bool log_new = (anti_fade_diag_mask_ & 16u) == 0u;
-            bool ok = false;
-            ok |= patch_struct_float(scen_cfg, "DPlayerCollisionData", "CollisionFadeRadius", 0.0f, log_new ? "Scen.ColR" : nullptr);
-            ok |= patch_struct_float(scen_cfg, "DPlayerCollisionData", "HorseCollisionFadeRadius", 0.0f, log_new ? "Scen.HorseColR" : nullptr);
-            ok |= patch_struct_float(scen_cfg, "DPlayerCollisionData", "Opacity", 1.0f, log_new ? "Scen.Opacity" : nullptr);
             if (ok) {
+                anti_fade_patched_configs_[cfg_obj] = refl_.MakeWeak(cfg_obj);
                 applied_any = true;
-                if (log_new) new_diag_bits |= 16u;
+                if (log_new) new_diag_bits |= diag_bit;
             }
         }
     });
 
     // Layer 6: Global UE renderer camera-dither CVars (once per enable / map load)
-    if (anti_fade_cvar_state_ != 1) {
-        const bool c1 = ExecuteConsoleCommand("r.DitherByCamera 0");
-        const bool c2 = ExecuteConsoleCommand("r.DitherByCamera.TriggerDistance 0");
-        if (c1 || c2) {
+    if (anti_fade_cvar_state_ != 1 && !anti_fade_profile_.cvars.empty()) {
+        int ok_cnt = 0;
+        for (const auto& cv : anti_fade_profile_.cvars) {
+            if (!cv.name.empty() && !cv.disable_value.empty()) {
+                if (ExecuteConsoleCommand(cv.name + " " + cv.disable_value)) ++ok_cnt;
+            }
+        }
+        if (ok_cnt > 0) {
             anti_fade_cvar_state_ = 1;
             applied_any = true;
-            if ((anti_fade_diag_mask_ & 32u) == 0u) {
-                new_diag_bits |= 32u;
-                append_diag("CVar(r.DitherByCamera=0)=%d/%d", c1 ? 1 : 0, c2 ? 1 : 0);
+            constexpr uint32_t kCvarBit = 1u << 30;
+            if ((anti_fade_diag_mask_ & kCvarBit) == 0u) {
+                new_diag_bits |= kCvarBit;
+                append_diag("CVars=%d/%zu", ok_cnt, anti_fade_profile_.cvars.size());
             }
         }
     }
@@ -3183,6 +3306,149 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
     return applied_any;
 }
 
+void SpfUe54LiveBridge::InvalidateAntiFadeMpcCache() {
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        for (const auto& rule : anti_fade_profile_.mpc_scalars) {
+            if (rule.asset_path.empty() || rule.param_name.empty()) continue;
+            const std::string cache_key =
+                ToLowerAscii(NormalizeUePath(rule.asset_path)) + "|" + ToLowerAscii(rule.param_name);
+            mpc_scalar_cache_.erase(cache_key);
+        }
+    }
+    if (anti_fade_cvar_state_ == 1) {
+        anti_fade_cvar_state_ = 2; // Force re-apply CVars on next ApplyNativeCameraAntiFade(true)
+    }
+}
+
+std::string SpfUe54LiveBridge::BuildUpdateResilienceDiagnostics() const {
+    const auto& prof = refl_.Profile();
+    std::string out;
+    char buf[512];
+    out += "\n[ABI Calibration & Update Resilience]\n";
+    uint32_t mi_cuf = UINT32_MAX;
+    uint32_t morph_bit = 0x20u;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        mi_cuf = mi_cached_usage_flags_off_;
+        if (profile_morph_usage_bit_override_ != 0u) morph_bit = profile_morph_usage_bit_override_;
+    }
+    std::snprintf(buf, sizeof(buf),
+                  "  UStruct: Super=0x%X Children=0x%X ChildProps=0x%X | FField: Next=0x%X Name=0x%X Off=0x%X\n"
+                  "  UFunction: Flags=0x%X ParmsSize=0x%X NativeFunc=0x%X | ProcessEvent=vt[%u]\n"
+                  "  Reflected: SkinnedAsset=0x%X CDO=0x%X MiCachedUsageFlags=0x%X MorphBit=0x%X\n",
+                  prof.ustruct_super, prof.ustruct_children, prof.ustruct_child_properties,
+                  prof.ffield_next, prof.ffield_name, prof.fprop_offset_internal,
+                  prof.ufunc_flags, prof.ufunc_parms_size, prof.ufunc_native_ptr,
+                  prof.vtable_process_event,
+                  prof.skinned_mesh_asset,
+                  prof.uclass_cdo == UINT32_MAX ? 0u : prof.uclass_cdo,
+                  mi_cuf == UINT32_MAX ? 0u : mi_cuf,
+                  morph_bit);
+    out += buf;
+
+    std::snprintf(buf, sizeof(buf),
+                  "  AntiFade: configured_systems=%zu field_rules=%zu cvars=%zu mpcs=%zu | live_backups=%zu ignore_dither=%d cvar_state=%d\n",
+                  anti_fade_system_names_.size(),
+                  anti_fade_profile_.field_rules.size(),
+                  anti_fade_profile_.cvars.size(),
+                  anti_fade_profile_.mpc_scalars.size(),
+                  anti_fade_float_backups_.size(),
+                  sp_camera_ignore_dither_applied_ ? 1 : 0,
+                  anti_fade_cvar_state_);
+    out += buf;
+
+    if (!anti_fade_system_names_.empty()) {
+        out += "  AntiFade Systems:";
+        for (size_t i = 0; i < anti_fade_system_names_.size(); ++i) {
+            const bool alive = (i < cached_sp_systems_.size()) && (refl_.ResolveWeak(cached_sp_systems_[i]) != nullptr);
+            out += " " + anti_fade_system_names_[i] + (alive ? "=LIVE" : "=absent");
+        }
+        out += "\n";
+    }
+
+    // List live SPGameSystem classes currently registered in SPGameSystemManager so future game patches
+    // that rename a system can be updated in game_profile.ini without reverse engineering!
+    void* gsm = refl_.ResolveWeak(cached_gsm_weak_);
+    if (IsFastUserPtr(gsm) && off_gsm_map_ != UINT32_MAX) {
+        std::vector<std::string> live_sys_names;
+        InvokeWithSeh([&]() {
+            const uint8_t* map_base = static_cast<const uint8_t*>(gsm) + off_gsm_map_;
+            const uint8_t* elem_data = ReadAt<const uint8_t*>(map_base, 0x00);
+            const int32_t array_num = ReadAt<int32_t>(map_base, 0x08);
+            const int32_t array_max = ReadAt<int32_t>(map_base, 0x0C);
+            if (!IsFastUserPtr(elem_data) || array_num <= 0 || array_num > 512 || array_num > array_max) return;
+            const uint32_t* bit_words = nullptr;
+            const int32_t num_bits = ReadAt<int32_t>(map_base, 0x28);
+            const int32_t max_bits = ReadAt<int32_t>(map_base, 0x2C);
+            if (num_bits == array_num && max_bits >= array_num && max_bits <= 4096) {
+                if (max_bits <= 128) bit_words = reinterpret_cast<const uint32_t*>(map_base + 0x10);
+                else {
+                    const auto* sec = ReadAt<const uint32_t*>(map_base, 0x20);
+                    if (IsFastUserPtr(sec)) bit_words = sec;
+                }
+            }
+            for (int32_t i = 0; i < array_num && live_sys_names.size() < 48u; ++i) {
+                if (bit_words && (bit_words[static_cast<size_t>(i) >> 5] & (1u << (static_cast<unsigned>(i) & 31u))) == 0u) {
+                    continue;
+                }
+                void* sys_obj = ReadAt<void*>(elem_data + static_cast<size_t>(i) * 24u, 0x08);
+                if (!IsFastUserPtr(sys_obj) || !refl_.IsObjectAlive(sys_obj)) continue;
+                const std::string cn = refl_.GetClassName(sys_obj);
+                if (!cn.empty()) live_sys_names.push_back(cn);
+            }
+        });
+        if (!live_sys_names.empty()) {
+            out += "  Live GameSystems (" + std::to_string(live_sys_names.size()) + "): ";
+            for (size_t i = 0; i < live_sys_names.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += live_sys_names[i];
+            }
+            out += "\n";
+        }
+    }
+
+    size_t suppressed_uid_count = 0;
+    for (const auto& rec : hidden_uid_targets_) {
+        if (rec.suppressed) ++suppressed_uid_count;
+    }
+    std::snprintf(buf, sizeof(buf),
+                  "  HideUid: active=%d configured_rules=%zu groups=%zu hidden_widgets=%zu vis_off=0x%X\n",
+                  hide_uid_active_.load(std::memory_order_acquire) ? 1 : 0,
+                  hide_uid_profile_.widget_rules.size(),
+                  hide_uid_groups_.size(),
+                  suppressed_uid_count,
+                  off_uwidget_visibility_ == UINT32_MAX ? 0u : off_uwidget_visibility_);
+    out += buf;
+    if (!hide_uid_groups_.empty()) {
+        out += "  HideUid Classes:";
+        for (const auto& g : hide_uid_groups_) {
+            const bool resolved = (g.cached_cls_weak.expected_ptr != nullptr) &&
+                                  (refl_.ResolveWeak(g.cached_cls_weak) != nullptr);
+            out += " " + g.widget_class + (resolved ? "=RESOLVED" : "=absent");
+        }
+        out += "\n";
+    }
+    {
+        const auto& syms = refl_.Symbols();
+        size_t nt_cached = 0;
+        size_t nt_comps = 0;
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            nt_cached = niagara_template_cache_.size();
+            nt_comps = niagara_comp_mid_map_.size();
+        }
+        std::snprintf(buf, sizeof(buf),
+                      "  NiagaraTemplate: cached=%zu bound_mids=%zu post_load=vt[%u] create_pkg=%d load_pkg=%d realloc=%d\n",
+                      nt_cached, nt_comps, prof.vtable_post_load,
+                      syms.create_package ? 1 : 0,
+                      syms.load_package ? 1 : 0,
+                      syms.fmemory_realloc ? 1 : 0);
+        out += buf;
+    }
+    return out;
+}
+
 void SpfUe54LiveBridge::RestoreAntiFadeMemoryOnly() {
     if (anti_fade_float_backups_.empty()) return;
     InvokeWithSeh([&]() {
@@ -3193,9 +3459,707 @@ void SpfUe54LiveBridge::RestoreAntiFadeMemoryOnly() {
         }
     });
     anti_fade_float_backups_.clear();
+    anti_fade_patched_configs_.clear();
     sp_camera_ignore_dither_applied_ = false;
-    anti_fade_cvar_state_ = -1;
+    anti_fade_cvar_state_ = 0;
     anti_fade_diag_mask_ = 0;
+}
+
+void SpfUe54LiveBridge::SetHideUidProfile(const HideUidProfileConfig& prof) {
+    // Avoid flushing uid_class_verdicts_ and triggering a cold 500k UObject sweep when the UID rules didn't change!
+    auto same_rules = [&](const HideUidProfileConfig& a, const HideUidProfileConfig& b) -> bool {
+        if (a.widget_rules.size() != b.widget_rules.size()) return false;
+        for (size_t i = 0; i < a.widget_rules.size(); ++i) {
+            if (a.widget_rules[i].hidden_visibility != b.widget_rules[i].hidden_visibility ||
+                !EqualsIgnoreCase(a.widget_rules[i].widget_class, b.widget_rules[i].widget_class) ||
+                !EqualsIgnoreCase(a.widget_rules[i].child_widget, b.widget_rules[i].child_widget)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (hide_uid_profile_compiled_ && same_rules(hide_uid_profile_, prof)) {
+        return;
+    }
+    if (IsReady() && (hide_uid_active_.load(std::memory_order_acquire) || !hidden_uid_targets_.empty())) {
+        ApplyNativeHideUid(false, false);
+    }
+    hide_uid_profile_ = prof;
+    hide_uid_profile_compiled_ = false;
+    hide_uid_groups_.clear();
+    uid_class_verdicts_.clear();
+    InvalidateNonUidWidgetClassCache();
+    uid_sweep_pending_.store(false, std::memory_order_release);
+    uid_gobj_watermark_ = 0;
+    hide_uid_diag_logged_mask_ = 0;
+    EnsureHideUidProfileCompiled();
+}
+
+bool SpfUe54LiveBridge::IsNonUidWidgetClassFast(const void* widget) const noexcept {
+    if (!widget || !IsFastUserPtr(widget)) return false;
+    const auto& prof = refl_.Profile();
+    void* cls = nullptr;
+    if (!SafeReadPtrRaw(static_cast<const uint8_t*>(widget) + prof.uobj_class, cls) || !IsFastUserPtr(cls)) {
+        return false;
+    }
+    int32_t cidx = 0;
+    if (!SafeReadInt32Raw(static_cast<const uint8_t*>(cls) + prof.uobj_name, cidx) || cidx <= 0) {
+        return false;
+    }
+    const uintptr_t cu = reinterpret_cast<uintptr_t>(cls);
+    const size_t slot = static_cast<size_t>(((cu >> 5) ^ (cu >> 15)) & (kUidFastSkipCacheSize - 1u));
+    const uint64_t packed = uid_non_uid_cls_cache_[slot].load(std::memory_order_acquire);
+    const uint64_t ep = static_cast<uint64_t>(uid_verdict_epoch_.load(std::memory_order_acquire) & 0xFFFFu);
+    const uint64_t tag = static_cast<uint64_t>((cu >> 4) & 0xFFFFu);
+    const uint64_t expected = (ep << 48) | (tag << 32) | static_cast<uint32_t>(cidx);
+    return packed == expected;
+}
+
+void SpfUe54LiveBridge::RecordNonUidWidgetClassFast(const void* uclass) noexcept {
+    if (!uclass || !IsFastUserPtr(uclass)) return;
+    const auto& prof = refl_.Profile();
+    int32_t cidx = 0;
+    if (!SafeReadInt32Raw(static_cast<const uint8_t*>(uclass) + prof.uobj_name, cidx) || cidx <= 0) {
+        return;
+    }
+    const uintptr_t cu = reinterpret_cast<uintptr_t>(uclass);
+    const size_t slot = static_cast<size_t>(((cu >> 5) ^ (cu >> 15)) & (kUidFastSkipCacheSize - 1u));
+    const uint64_t ep = static_cast<uint64_t>(uid_verdict_epoch_.load(std::memory_order_acquire) & 0xFFFFu);
+    const uint64_t tag = static_cast<uint64_t>((cu >> 4) & 0xFFFFu);
+    const uint64_t packed = (ep << 48) | (tag << 32) | static_cast<uint32_t>(cidx);
+    uid_non_uid_cls_cache_[slot].store(packed, std::memory_order_release);
+}
+
+void SpfUe54LiveBridge::EnsureHideUidProfileCompiled() {
+    if (hide_uid_profile_compiled_) return;
+    hide_uid_groups_.clear();
+    for (const auto& r : hide_uid_profile_.widget_rules) {
+        if (r.widget_class.empty()) continue;
+        const uint8_t tvis = (r.hidden_visibility == kSlateHidden) ? kSlateHidden : kSlateCollapsed;
+        size_t gidx = SIZE_MAX;
+        for (size_t i = 0; i < hide_uid_groups_.size(); ++i) {
+            if (EqualsIgnoreCase(hide_uid_groups_[i].widget_class, r.widget_class)) {
+                gidx = i;
+                break;
+            }
+        }
+        if (gidx == SIZE_MAX) {
+            gidx = hide_uid_groups_.size();
+            CompiledHideUidGroup grp;
+            grp.widget_class = r.widget_class;
+            grp.widget_class_lower = ToLowerAscii(r.widget_class);
+            hide_uid_groups_.push_back(std::move(grp));
+        }
+        auto& children = hide_uid_groups_[gidx].children;
+        bool updated = false;
+        for (auto& existing : children) {
+            if (EqualsIgnoreCase(existing.child_widget, r.child_widget)) {
+                existing.target_vis = tvis;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            CompiledHideUidChildRule cr;
+            cr.child_widget = r.child_widget;
+            cr.target_vis = tvis;
+            children.push_back(std::move(cr));
+        }
+    }
+    hide_uid_profile_compiled_ = true;
+}
+
+bool SpfUe54LiveBridge::MatchHideUidClassGroup(
+    const void* uclass, int32_t& out_group_idx, bool& out_is_user_widget) {
+    out_group_idx = -1;
+    out_is_user_widget = false;
+    if (!IsFastUserPtr(uclass)) return false;
+
+    if (auto it = uid_class_verdicts_.find(uclass); it != uid_class_verdicts_.end()) {
+        if (refl_.ResolveWeak(it->second.cls_weak) == uclass) {
+            out_group_idx = it->second.group_idx;
+            out_is_user_widget = it->second.is_user_widget;
+            return out_group_idx >= 0;
+        }
+        uid_class_verdicts_.erase(it);
+    }
+
+    if (!refl_.IsObjectAlive(uclass)) return false;
+
+    const auto& prof = refl_.Profile();
+    int32_t matched = -1;
+    bool is_uw = false;
+    char name_buf[192]{};
+    InvokeWithSeh([&]() {
+        const void* cur = uclass;
+        for (int depth = 0; cur && depth < 12 && IsFastUserPtr(cur); ++depth) {
+            if (!refl_.IsObjectAlive(cur)) break;
+            if (user_widget_class_ && cur == user_widget_class_) {
+                is_uw = true;
+            }
+            const UeFName cur_fn = ReadAt<UeFName>(cur, prof.uobj_name);
+            size_t nlen = 0;
+            uint64_t nhash = 0;
+            if (refl_.ReadFNameAsciiLowerZeroAlloc(cur_fn, name_buf, sizeof(name_buf), nlen, nhash) && nlen > 0) {
+                const std::string_view sv(name_buf, nlen);
+                if (!is_uw && sv == "userwidget") {
+                    is_uw = true;
+                }
+                if (matched < 0) {
+                    for (size_t gi = 0; gi < hide_uid_groups_.size(); ++gi) {
+                        if (sv == hide_uid_groups_[gi].widget_class_lower) {
+                            matched = static_cast<int32_t>(gi);
+                            if (!hide_uid_groups_[gi].cached_cls_weak.expected_ptr ||
+                                !refl_.ResolveWeak(hide_uid_groups_[gi].cached_cls_weak)) {
+                                hide_uid_groups_[gi].cached_cls_weak = refl_.MakeWeak(cur);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if (is_uw && matched >= 0) break;
+            cur = ReadAt<const void*>(cur, prof.ustruct_super);
+        }
+    });
+
+    if (uid_class_verdicts_.size() >= 16384u) {
+        EvictHalfMap(uid_class_verdicts_);
+    }
+    uid_class_verdicts_[uclass] = {refl_.MakeWeak(uclass), matched, is_uw, 0u};
+    out_group_idx = matched;
+    out_is_user_widget = is_uw;
+    return matched >= 0;
+}
+
+bool SpfUe54LiveBridge::ReadWidgetVisibilityFast(void* widget, uint8_t& out_vis) {
+    if (!IsFastUserPtr(widget) || !refl_.IsObjectAlive(widget)) return false;
+    if (!uwidget_vis_probed_) {
+        uwidget_vis_probed_ = true;
+        uint32_t off = 0;
+        int32_t esz = 0;
+        if (refl_.FindPropertyOffset(widget, "Visibility", off, &esz, false) && esz == 1) {
+            off_uwidget_visibility_ = off;
+        }
+    }
+    if (off_uwidget_visibility_ != UINT32_MAX) {
+        uint8_t v = 0xFFu;
+        bool ok = false;
+        InvokeWithSeh([&]() {
+            v = ReadAt<uint8_t>(widget, off_uwidget_visibility_);
+            ok = (v <= kSlateSelfHitTestInvisible);
+        });
+        if (ok) {
+            out_vis = v;
+            return true;
+        }
+    }
+    if (!refl_.Symbols().process_event) return false;
+    int64_t ret_vis = -1;
+    if (InvokeReflectedFunction(
+            widget, "GetVisibility", nullptr,
+            [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
+                for (const auto& p : ps) {
+                    if (p.is_return_param) {
+                        ret_vis = Ue54ReflectionReader::ReadIntParam(buf, p);
+                        break;
+                    }
+                }
+            }) &&
+        ret_vis >= 0 && ret_vis <= static_cast<int64_t>(kSlateSelfHitTestInvisible)) {
+        out_vis = static_cast<uint8_t>(ret_vis);
+        return true;
+    }
+    return false;
+}
+
+bool SpfUe54LiveBridge::WriteWidgetVisibilityViaUe(void* widget, uint8_t vis) {
+    if (!IsFastUserPtr(widget) || !refl_.IsObjectAlive(widget) || !refl_.Symbols().process_event) return false;
+    return InvokeReflectedFunction(
+        widget, "SetVisibility",
+        [&](void* buf, const std::vector<ReflectedParamInfo>& ps) {
+            for (const auto& p : ps) {
+                if (!p.is_return_param && ParamNameMatches(p.name, {"InVisibility", "Visibility"})) {
+                    Ue54ReflectionReader::WriteIntParam(buf, p, static_cast<int64_t>(vis));
+                }
+            }
+        });
+}
+
+void* SpfUe54LiveBridge::ResolveChildWidgetPtrSafe(void* parent_widget, const std::string& child_name) const {
+    if (!IsFastUserPtr(parent_widget) || child_name.empty() || !refl_.IsObjectAlive(parent_widget)) return nullptr;
+    const auto& prof = refl_.Profile();
+    if (prof.user_widget_tree == 0 || prof.widget_tree_all_widgets == 0) return nullptr;
+    void* found = nullptr;
+    InvokeWithSeh([&]() {
+        const void* tree = ReadAt<const void*>(parent_widget, prof.user_widget_tree);
+        if (!IsFastUserPtr(tree) || !refl_.IsObjectAlive(tree)) return;
+        const auto arr = ReadAt<UeTArray<void*>>(tree, prof.widget_tree_all_widgets);
+        if (!IsFastUserPtr(arr.data) || arr.num <= 0 || arr.num > 4096 || arr.num > arr.max) return;
+        for (int32_t i = 0; i < arr.num; ++i) {
+            void* child = arr.data[i];
+            if (IsFastUserPtr(child) && refl_.IsObjectAlive(child) &&
+                EqualsIgnoreCase(refl_.GetObjectName(child), child_name)) {
+                found = child;
+                return;
+            }
+        }
+    });
+    return found;
+}
+
+bool SpfUe54LiveBridge::SuppressSingleUidTarget(
+    void* target_widget, uint8_t target_vis, const char* log_label, size_t group_idx) {
+    if (!IsFastUserPtr(target_widget) || !refl_.IsObjectAlive(target_widget)) return false;
+
+    for (auto& rec : hidden_uid_targets_) {
+        if (rec.widget_weak.expected_ptr == target_widget && refl_.ResolveWeak(rec.widget_weak) == target_widget) {
+            rec.target_vis = target_vis;
+            uint8_t cur_vis = 0xFFu;
+            if (!ReadWidgetVisibilityFast(target_widget, cur_vis)) return false;
+            if (!rec.suppressed) {
+                // Previously created Collapsed/Hidden (e.g. Photo Share screen); suppress the instant Blueprint reveals it!
+                if (cur_vis == kSlateCollapsed || cur_vis == kSlateHidden) return false;
+                rec.orig_vis = cur_vis;
+                if (!WriteWidgetVisibilityViaUe(target_widget, target_vis)) return false;
+                rec.suppressed = true;
+                const uint64_t gbit = (group_idx < 64u) ? (1ULL << group_idx) : 0ULL;
+                if (gbit == 0ULL || (hide_uid_diag_logged_mask_ & gbit) == 0ULL) {
+                    hide_uid_diag_logged_mask_ |= gbit;
+                    SpfLogger::Instance().Log(
+                        LogLevel::Info, "UID",
+                        "Suppressed delayed-reveal UID widget %s (orig_vis=%u -> %u, active_hidden=%zu)",
+                        log_label ? log_label : "?",
+                        static_cast<unsigned>(cur_vis),
+                        static_cast<unsigned>(target_vis),
+                        hidden_uid_targets_.size());
+                }
+                return true;
+            }
+            if (cur_vis == target_vis) {
+                return false; // Already suppressed: 0 ProcessEvent calls!
+            }
+            return WriteWidgetVisibilityViaUe(target_widget, target_vis);
+        }
+    }
+
+    uint8_t orig_vis = 0xFFu;
+    if (!ReadWidgetVisibilityFast(target_widget, orig_vis)) return false;
+    // If initially Collapsed/Hidden (e.g. Photo Mode Share / Profile sub-widget before Blueprint Construct),
+    // track its weak handle in watch-only mode (suppressed=false) without mutating it, so we catch late reveals!
+    if (orig_vis == kSlateCollapsed || orig_vis == kSlateHidden) {
+        if (hidden_uid_targets_.size() < 512u) {
+            hidden_uid_targets_.push_back({
+                refl_.MakeWeak(target_widget), orig_vis, target_vis, false, group_idx,
+                log_label ? std::string(log_label) : std::string("?")});
+        }
+        return false;
+    }
+
+    if (!WriteWidgetVisibilityViaUe(target_widget, target_vis)) return false;
+    if (hidden_uid_targets_.size() < 512u) {
+        hidden_uid_targets_.push_back({
+            refl_.MakeWeak(target_widget), orig_vis, target_vis, true, group_idx,
+            log_label ? std::string(log_label) : std::string("?")});
+    }
+    const uint64_t gbit = (group_idx < 64u) ? (1ULL << group_idx) : 0ULL;
+    if (gbit == 0ULL || (hide_uid_diag_logged_mask_ & gbit) == 0ULL) {
+        hide_uid_diag_logged_mask_ |= gbit;
+        SpfLogger::Instance().Log(
+            LogLevel::Info, "UID",
+            "Suppressed UID widget %s (orig_vis=%u -> %u, active_hidden=%zu)",
+            log_label ? log_label : "?",
+            static_cast<unsigned>(orig_vis),
+            static_cast<unsigned>(target_vis),
+            hidden_uid_targets_.size());
+    }
+    return true;
+}
+
+bool SpfUe54LiveBridge::SuppressMatchingRootWidget(void* root_widget, size_t group_idx) {
+    if (!IsFastUserPtr(root_widget) || group_idx >= hide_uid_groups_.size()) return false;
+    auto& grp = hide_uid_groups_[group_idx];
+    bool any_changed = false;
+    for (auto& cr : grp.children) {
+        void* target = nullptr;
+        if (cr.child_widget.empty()) {
+            target = root_widget;
+        } else {
+            if (!cr.prop_probed) {
+                cr.prop_probed = true;
+                uint32_t off = 0;
+                int32_t esz = 0;
+                if (refl_.FindPropertyOffset(root_widget, cr.child_widget, off, &esz, false) &&
+                    esz == static_cast<int32_t>(sizeof(void*))) {
+                    cr.cached_prop_off = off;
+                }
+            }
+            if (cr.cached_prop_off != UINT32_MAX) {
+                InvokeWithSeh([&]() {
+                    void* c = ReadAt<void*>(root_widget, cr.cached_prop_off);
+                    if (IsFastUserPtr(c) && refl_.IsObjectAlive(c)) {
+                        target = c;
+                    }
+                });
+            }
+            if (!target) {
+                target = ResolveChildWidgetPtrSafe(root_widget, cr.child_widget);
+            }
+        }
+        if (target) {
+            const std::string lbl = cr.child_widget.empty()
+                                        ? grp.widget_class
+                                        : (grp.widget_class + "." + cr.child_widget);
+            if (SuppressSingleUidTarget(target, cr.target_vis, lbl.c_str(), group_idx)) {
+                any_changed = true;
+            }
+        }
+    }
+    return any_changed;
+}
+
+bool SpfUe54LiveBridge::InspectWidgetTreeForHideUid(void* root_widget) {
+    if (!IsReady() || !hide_uid_active_.load(std::memory_order_acquire) || !IsFastUserPtr(root_widget)) {
+        return false;
+    }
+    EnsureHideUidProfileCompiled();
+    if (hide_uid_groups_.empty()) return false;
+    if (!refl_.IsObjectAlive(root_widget)) return false;
+
+    // O(1) zero-alloc fast-skip for non-UID UUserWidget Blueprint classes whose static WidgetTree
+    // has already been verified to contain zero matching UID sub-widgets (map markers, nameplates, HUD icons).
+    // Any dynamically created UID sub-widget is caught directly by its own WidgetCreateNotify/AddToViewport hook!
+    const void* root_cls = refl_.GetObjectClass(root_widget);
+    if (!IsFastUserPtr(root_cls)) return false;
+    if (auto rit = uid_class_verdicts_.find(root_cls); rit != uid_class_verdicts_.end()) {
+        if (refl_.ResolveWeak(rit->second.cls_weak) == root_cls &&
+            rit->second.group_idx < 0 && rit->second.tree_verdict == 1u) {
+            return false;
+        }
+    }
+
+    const auto& prof = refl_.Profile();
+    constexpr uint32_t kSkipObjFlags = 0x00000010u | 0x00000020u; // RF_ClassDefaultObject | RF_ArchetypeObject
+
+    // Zero-heap-allocation stack BFS queue + open-addressed pointer visited set (eliminates per-widget malloc/free!)
+    constexpr size_t kMaxQueue = 512u;
+    constexpr size_t kVisitedMask = 1023u;
+    void* queue_obj[kMaxQueue];
+    uint8_t queue_depth[kMaxQueue];
+    void* visited_ht[kVisitedMask + 1u]{};
+    auto mark_visited = [&](void* ptr) -> bool {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        size_t slot = static_cast<size_t>(((p >> 4) ^ (p >> 15)) & kVisitedMask);
+        for (size_t probe = 0; probe < 32u; ++probe) {
+            void* cur = visited_ht[slot];
+            if (cur == ptr) return false;
+            if (!cur) {
+                visited_ht[slot] = ptr;
+                return true;
+            }
+            slot = (slot + 1u) & kVisitedMask;
+        }
+        return false;
+    };
+
+    size_t q_count = 0;
+    queue_obj[q_count] = root_widget;
+    queue_depth[q_count] = 0u;
+    ++q_count;
+    mark_visited(root_widget);
+
+    bool matched_any_rule = false;
+    bool root_had_nonempty_tree = false;
+    bool had_uninitialized_sub_uw = false;
+    bool hit_queue_cap = false;
+
+    for (size_t qi = 0; qi < q_count; ++qi) {
+        void* w = queue_obj[qi];
+        const uint8_t depth = queue_depth[qi];
+        if (qi > 0 && (!IsFastUserPtr(w) || !refl_.IsObjectAlive(w))) continue;
+        const void* cls = (qi == 0) ? root_cls : refl_.GetObjectClass(w);
+        int32_t gidx = -1;
+        bool is_uw = false;
+        if (MatchHideUidClassGroup(cls, gidx, is_uw) && gidx >= 0) {
+            const uint32_t flags = ReadAt<uint32_t>(w, prof.uobj_flags);
+            if ((flags & kSkipObjFlags) == 0u) {
+                SuppressMatchingRootWidget(w, static_cast<size_t>(gidx));
+                matched_any_rule = true;
+            }
+        }
+        if (is_uw && depth < 4u && prof.user_widget_tree != 0 && prof.widget_tree_all_widgets != 0) {
+            bool tree_populated = false;
+            InvokeWithSeh([&]() {
+                const void* tree = ReadAt<const void*>(w, prof.user_widget_tree);
+                if (!IsFastUserPtr(tree) || !refl_.IsObjectAlive(tree)) return;
+                const auto arr = ReadAt<UeTArray<void*>>(tree, prof.widget_tree_all_widgets);
+                if (!IsFastUserPtr(arr.data) || arr.num <= 0 || arr.num > 1024 || arr.num > arr.max) return;
+                tree_populated = true;
+                for (int32_t i = 0; i < arr.num; ++i) {
+                    if (q_count >= kMaxQueue) {
+                        hit_queue_cap = true;
+                        break;
+                    }
+                    void* child = arr.data[i];
+                    if (IsFastUserPtr(child) && mark_visited(child)) {
+                        queue_obj[q_count] = child;
+                        queue_depth[q_count] = static_cast<uint8_t>(depth + 1u);
+                        ++q_count;
+                    }
+                }
+            });
+            if (qi == 0) {
+                root_had_nonempty_tree = tree_populated;
+            } else if (!tree_populated) {
+                had_uninitialized_sub_uw = true;
+            }
+        }
+    }
+
+    if (auto rit = uid_class_verdicts_.find(root_cls); rit != uid_class_verdicts_.end()) {
+        if (matched_any_rule) {
+            rit->second.tree_verdict = 2u;
+        } else if (rit->second.group_idx < 0 && root_had_nonempty_tree &&
+                   !had_uninitialized_sub_uw && !hit_queue_cap) {
+            rit->second.tree_verdict = 1u;
+            RecordNonUidWidgetClassFast(root_cls);
+        }
+    }
+    return matched_any_rule;
+}
+
+bool SpfUe54LiveBridge::ApplyNativeHideUid(bool hide_uid, bool force_rescan) {
+    if (!IsReady()) return false;
+    EnsureHideUidProfileCompiled();
+
+    if (!hide_uid) {
+        hide_uid_active_.store(false, std::memory_order_release);
+        size_t restored = 0;
+        const bool had_targets = !hidden_uid_targets_.empty();
+        for (const auto& rec : hidden_uid_targets_) {
+            if (!rec.suppressed) continue; // Never un-hide a watch-only widget that remained Collapsed/Hidden!
+            void* w = refl_.ResolveWeak(rec.widget_weak);
+            if (!w) continue;
+            if (WriteWidgetVisibilityViaUe(w, rec.orig_vis)) {
+                ++restored;
+            }
+        }
+        hidden_uid_targets_.clear();
+        uid_gobj_watermark_ = 0;
+        hide_uid_diag_logged_mask_ = 0;
+        if (had_targets) {
+            SpfLogger::Instance().Log(
+                LogLevel::Info, "UID",
+                "Hide UID disabled & restored (%zu live widgets restored)",
+                restored);
+        }
+        return had_targets;
+    }
+
+    hide_uid_active_.store(true, std::memory_order_release);
+    if (hide_uid_groups_.empty()) return false;
+
+    // Step 1: O(K) re-assert over already-tracked live UID widgets (0 ProcessEvent calls if already collapsed!)
+    bool any_changed = false;
+    for (auto it = hidden_uid_targets_.begin(); it != hidden_uid_targets_.end(); ) {
+        void* w = refl_.ResolveWeak(it->widget_weak);
+        if (!w) {
+            it = hidden_uid_targets_.erase(it);
+            continue;
+        }
+        uint8_t cur_vis = 0xFFu;
+        if (!it->suppressed) {
+            // Watch-only widget (initially Collapsed/Hidden): suppress the instant Blueprint reveals it!
+            if (ReadWidgetVisibilityFast(w, cur_vis) &&
+                cur_vis != kSlateCollapsed && cur_vis != kSlateHidden) {
+                it->orig_vis = cur_vis;
+                if (WriteWidgetVisibilityViaUe(w, it->target_vis)) {
+                    it->suppressed = true;
+                    any_changed = true;
+                    const uint64_t gbit = (it->group_idx < 64u) ? (1ULL << it->group_idx) : 0ULL;
+                    if (gbit == 0ULL || (hide_uid_diag_logged_mask_ & gbit) == 0ULL) {
+                        hide_uid_diag_logged_mask_ |= gbit;
+                        SpfLogger::Instance().Log(
+                            LogLevel::Info, "UID",
+                            "Suppressed delayed-reveal UID widget %s (orig_vis=%u -> %u, active_hidden=%zu)",
+                            it->diag_label.empty() ? "?" : it->diag_label.c_str(),
+                            static_cast<unsigned>(cur_vis),
+                            static_cast<unsigned>(it->target_vis),
+                            hidden_uid_targets_.size());
+                    }
+                }
+            }
+        } else if (!ReadWidgetVisibilityFast(w, cur_vis) || cur_vis != it->target_vis) {
+            if (WriteWidgetVisibilityViaUe(w, it->target_vis)) {
+                any_changed = true;
+            }
+        }
+        ++it;
+    }
+
+    // Step 2: Time-sliced discovery over GUObjectArray (<= 32768 objects & <= 500us per tick -> ZERO frame hitches!).
+    // Small tables (unit tests / title screens <= 32768) finish in 1 call; 600k live maps smoothly slice across ticks!
+    const auto& syms = refl_.Symbols();
+    const auto& prof = refl_.Profile();
+    const int32_t total = CurrentGObjectsCount();
+    if (syms.gobjects && prof.gobjects_chunk_size > 0 && total > 0) {
+        const int32_t limit = std::min<int32_t>(total, 2'000'000);
+        if (force_rescan) {
+            uid_gobj_watermark_ = 0;
+            for (auto vit = uid_class_verdicts_.begin(); vit != uid_class_verdicts_.end(); ) {
+                if (refl_.ResolveWeak(vit->second.cls_weak) != vit->first) {
+                    vit = uid_class_verdicts_.erase(vit);
+                } else {
+                    ++vit;
+                }
+            }
+            InvalidateNonUidWidgetClassCache();
+        } else if (limit < uid_gobj_watermark_) {
+            // Incremental GC shrank GUObjectArray tail during map unload/load: clamp watermark instead of
+            // triggering repeated full 500k+ index-0 sweeps!
+            uid_gobj_watermark_ = limit;
+        }
+        if (limit > uid_gobj_watermark_) {
+            const int32_t start_idx = std::max<int32_t>(0, uid_gobj_watermark_);
+            constexpr int32_t kMaxObjectsPerSlice = 32768;
+            constexpr int64_t kSliceBudgetUs = 500;
+            const int32_t slice_end = std::min<int32_t>(limit, start_idx + kMaxObjectsPerSlice);
+            const auto slice_t0 = std::chrono::steady_clock::now();
+            constexpr uint32_t kSkipObjFlags = 0x00000010u | 0x00000020u; // RF_ClassDefaultObject | RF_ArchetypeObject
+            std::vector<std::pair<void*, size_t>> matched_roots;
+            int32_t reached_idx = start_idx;
+            InvokeWithSeh([&]() {
+                const auto* chunks = ReadAt<uint8_t* const*>(syms.gobjects, prof.gobjects_objects_ptr);
+                if (!IsFastUserPtr(chunks)) {
+                    reached_idx = limit;
+                    return;
+                }
+                const int32_t num_chunks = ReadAt<int32_t>(syms.gobjects, prof.gobjects_num_chunks);
+                uint32_t cached_cidx = UINT32_MAX;
+                const uint8_t* cached_chunk = nullptr;
+                const void* last_cls = nullptr;
+                int32_t last_gidx = -1;
+                char name_buf[192]{};
+                int32_t i = start_idx;
+                for (; i < slice_end; ++i) {
+                    // Check wall-clock time budget every 1024 objects (only when remaining work exceeds 1 slice!)
+                    if (((i - start_idx) & 1023) == 1023 && limit > kMaxObjectsPerSlice) {
+                        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - slice_t0).count();
+                        if (elapsed >= kSliceBudgetUs) break;
+                    }
+                    const uint32_t cidx = static_cast<uint32_t>(i) / prof.gobjects_chunk_size;
+                    const uint32_t widx = static_cast<uint32_t>(i) % prof.gobjects_chunk_size;
+                    if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) {
+                        i = limit;
+                        break;
+                    }
+                    if (cidx != cached_cidx) {
+                        cached_cidx = cidx;
+                        const uint8_t* cp = chunks[cidx];
+                        cached_chunk = IsFastUserPtr(cp) ? cp : nullptr;
+                    }
+                    if (!cached_chunk) continue;
+                    const uint8_t* item = cached_chunk + static_cast<size_t>(widx) * prof.fuobject_item_size;
+                    void* obj = ReadAt<void*>(item, prof.fuobject_item_object);
+                    const uint32_t item_flags = static_cast<uint32_t>(ReadAt<int32_t>(item, prof.fuobject_item_flags));
+                    if (!IsFastUserPtr(obj) || (item_flags & prof.garbage_flags_mask) != 0u) continue;
+                    const uint32_t obj_flags = ReadAt<uint32_t>(obj, prof.uobj_flags);
+                    if ((obj_flags & (kUObjDeadFlagsMask | kSkipObjFlags)) != 0u) continue;
+                    const void* cls = ReadAt<const void*>(obj, prof.uobj_class);
+                    if (!IsFastUserPtr(cls)) continue;
+                    if (cls == last_cls) {
+                        if (last_gidx >= 0) matched_roots.emplace_back(obj, static_cast<size_t>(last_gidx));
+                        continue;
+                    }
+                    int32_t gidx = -1;
+                    bool cache_hit = false;
+                    if (auto vit = uid_class_verdicts_.find(cls); vit != uid_class_verdicts_.end()) {
+                        if (refl_.ResolveWeak(vit->second.cls_weak) == cls) {
+                            gidx = vit->second.group_idx;
+                            cache_hit = true;
+                        } else {
+                            uid_class_verdicts_.erase(vit);
+                        }
+                    }
+                    if (!cache_hit) {
+                        // Zero-alloc, zero-nested-SEH SuperStruct walk using direct GNames lowercase reader!
+                        bool is_uw = false;
+                        const void* cur = cls;
+                        for (int depth = 0; cur && depth < 12 && IsFastUserPtr(cur); ++depth) {
+                            if (user_widget_class_ && cur == user_widget_class_) {
+                                is_uw = true;
+                            }
+                            const UeFName cur_fn = ReadAt<UeFName>(cur, prof.uobj_name);
+                            size_t nlen = 0;
+                            uint64_t nhash = 0;
+                            if (refl_.ReadFNameAsciiLowerZeroAlloc(cur_fn, name_buf, sizeof(name_buf), nlen, nhash) && nlen > 0) {
+                                const std::string_view sv(name_buf, nlen);
+                                if (!is_uw && sv == "userwidget") {
+                                    is_uw = true;
+                                }
+                                if (gidx < 0) {
+                                    for (size_t gi = 0; gi < hide_uid_groups_.size(); ++gi) {
+                                        if (sv == hide_uid_groups_[gi].widget_class_lower) {
+                                            gidx = static_cast<int32_t>(gi);
+                                            if (!hide_uid_groups_[gi].cached_cls_weak.expected_ptr) {
+                                                hide_uid_groups_[gi].cached_cls_weak = refl_.MakeWeak(cur);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (is_uw && gidx >= 0) break;
+                            cur = ReadAt<const void*>(cur, prof.ustruct_super);
+                        }
+                        if (uid_class_verdicts_.size() >= 16384u) {
+                            EvictHalfMap(uid_class_verdicts_);
+                        }
+                        uid_class_verdicts_[cls] = {refl_.MakeWeak(cls), gidx, is_uw, 0u};
+                    }
+                    last_cls = cls;
+                    last_gidx = gidx;
+                    if (gidx >= 0) {
+                        matched_roots.emplace_back(obj, static_cast<size_t>(gidx));
+                    }
+                }
+                reached_idx = i;
+            });
+            for (const auto& [root_obj, gidx] : matched_roots) {
+                if (SuppressMatchingRootWidget(root_obj, gidx)) {
+                    any_changed = true;
+                }
+            }
+            uid_gobj_watermark_ = std::min<int32_t>(limit, reached_idx);
+            uid_sweep_pending_.store(uid_gobj_watermark_ < limit, std::memory_order_release);
+        } else {
+            uid_sweep_pending_.store(false, std::memory_order_release);
+        }
+    } else {
+        uid_sweep_pending_.store(false, std::memory_order_release);
+    }
+
+    return any_changed || !hidden_uid_targets_.empty();
+}
+
+void SpfUe54LiveBridge::RestoreHideUidMemoryOnly() {
+    hide_uid_active_.store(false, std::memory_order_release);
+    uid_sweep_pending_.store(false, std::memory_order_release);
+    InvalidateNonUidWidgetClassCache();
+    if (!hidden_uid_targets_.empty() && off_uwidget_visibility_ != UINT32_MAX) {
+        InvokeWithSeh([&]() {
+            for (const auto& rec : hidden_uid_targets_) {
+                if (!rec.suppressed) continue;
+                void* w = refl_.ResolveWeak(rec.widget_weak);
+                if (!w) continue;
+                WriteAt<uint8_t>(w, off_uwidget_visibility_, rec.orig_vis);
+            }
+        });
+    }
+    hidden_uid_targets_.clear();
+    uid_gobj_watermark_ = 0;
+    hide_uid_diag_logged_mask_ = 0;
 }
 
 } // namespace spf

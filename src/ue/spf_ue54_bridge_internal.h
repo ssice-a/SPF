@@ -196,21 +196,48 @@ inline bool SafeWriteU32Raw(void* addr, uint32_t val) noexcept {
     }
 }
 
-// Zero-C++-unwind SEH trampoline: allows wrapping any UE engine call or reflection path
-// cleanly under /EHsc /W4 /WX without C2712 compiler errors!
-inline bool InvokeWithSehRaw(void (*thunk)(void*), void* ctx, uint32_t* out_code = nullptr) noexcept {
+// Atomic 32-bit read-modify-write for UE UMaterial UsageFlags / packed bitfields shared with RenderThread.
+inline bool SafeAtomicPatchU32Raw(void* addr, uint32_t clear_mask, uint32_t set_mask, uint32_t* out_prev = nullptr) noexcept {
+    if (!addr) return false;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    if (a < 0x10000ULL || a > 0x00007FFFFFFEFFFFULL || (a & 3u) != 0) return false;
+    __try {
+        auto* slot = reinterpret_cast<volatile LONG*>(addr);
+        for (int tries = 0; tries < 32; ++tries) {
+            const LONG cur = *slot;
+            const uint32_t cur_u = static_cast<uint32_t>(cur);
+            const uint32_t next_u = (cur_u & ~clear_mask) | set_mask;
+            if (next_u == cur_u) {
+                if (out_prev) *out_prev = cur_u;
+                return true;
+            }
+            if (InterlockedCompareExchange(slot, static_cast<LONG>(next_u), cur) == cur) {
+                if (out_prev) *out_prev = cur_u;
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Zero-C++-unwind SEH trampoline: catches hardware/memory faults (AV, guard pages) cleanly under
+// /EHsc /W4 /WX without C2712, while intentionally letting MSVC C++ exceptions (0xE06D7363) unwind
+// destructors normally to the outer C++ try/catch firewall!
+inline bool InvokeWithSehRaw(void (*thunk)(void*), void* ctx, uint32_t* out_code = nullptr) {
     if (!thunk) return false;
     __try {
         thunk(ctx);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (GetExceptionCode() == 0xE06D7363u ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER) {
         if (out_code) *out_code = static_cast<uint32_t>(GetExceptionCode());
         return false;
     }
 }
 
 template <typename Fn>
-inline bool InvokeWithSeh(Fn&& fn, uint32_t* out_code = nullptr) noexcept {
+inline bool InvokeWithSeh(Fn&& fn, uint32_t* out_code = nullptr) {
     struct Holder {
         Fn* f;
     } h{&fn};

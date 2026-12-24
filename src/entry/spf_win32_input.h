@@ -29,8 +29,12 @@ public:
     // Throttled pump for high-frequency sources (WM_MOUSEMOVE / 60Hz worker):
     // returns 0 if pumped now, or remaining ms until min_interval_ms elapses since last GameThread tick.
     uint32_t RequestGameThreadPumpThrottled(uint32_t min_interval_ms);
-    bool IsAttached() const { return hwnd_ != nullptr && orig_wndproc_ != nullptr; }
-    HWND TargetWindow() const { return hwnd_; }
+    bool IsAttached() const {
+        return hwnd_.load(std::memory_order_acquire) != nullptr &&
+               orig_wndproc_.load(std::memory_order_acquire) != nullptr;
+    }
+    HWND TargetWindow() const { return hwnd_.load(std::memory_order_acquire); }
+    DWORD GameThreadId() const { return game_thread_id_.load(std::memory_order_acquire); }
 
     // Zero-idle-cost pointer tracking controls (enabled ONLY when at least one loaded mod uses mouse.* / [Interact*])
     void SetPointerTrackingEnabled(bool enabled) {
@@ -49,9 +53,10 @@ private:
     static LRESULT CALLBACK SubclassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static uint8_t QueryCurrentModifiers();
 
-    HWND hwnd_ = nullptr;
-    WNDPROC orig_wndproc_ = nullptr;
-    SpfRuntimeHost* host_ = nullptr;
+    std::atomic<HWND> hwnd_{nullptr};
+    std::atomic<WNDPROC> orig_wndproc_{nullptr};
+    std::atomic<SpfRuntimeHost*> host_{nullptr};
+    std::atomic<DWORD> game_thread_id_{0};
     std::atomic<bool> detaching_{false};
     std::atomic<uint32_t> in_flight_wndproc_{0};
     std::atomic<bool> pump_posted_{false};

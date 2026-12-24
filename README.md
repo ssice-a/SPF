@@ -18,11 +18,11 @@ SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
 - **快捷键换装与部位显隐**  
   支持按作者设定的按键或在面板里直接开关服装部件、切换组合预设。当前选中的状态会自动保存，下次进游戏不用重新调，角色在大世界和界面展示里也会同步生效。
 
-- **实时滑块、形态键与调色**  
-  如果 Mod 提供了形态键、颜色、透明度或其它可调参数，可以直接在面板里拖动滑块实时看到变化。设置里也提供「镜头拉近防虚化」开关，近距离看角色时不会被半透明抖动遮挡。
+- **实时滑块、形态键、防虚化与隐藏 UID**  
+  如果 Mod 提供了形态键、颜色、透明度或其它可调参数，可以直接在面板里拖动滑块实时看到变化。内置**镜头与近距防虚化**与**隐藏界面 UID 水印**（左下角常驻/资料页/拍照分享，保留延迟显示且 F11 暂停时仍保护隐私），两者默认开启，可在设置页随时开关无损还原。
 
-- **物理、配件、动作与 3D 交互**  
-  支持 Mod 附带的物理蓝图、配件/特效挂载与自定义动作；支持在游戏里直接用鼠标点击或拖拽指定部位进行实时互动。进入过场剧情时会自动避让，不干扰正常演出。
+- **物理、配件、Niagara 特效与 3D 交互**  
+  支持 Mod 附带的物理蓝图、骨骼/静态网格挂件、Niagara 粒子特效（含纯蓝图 `niagara.ground_trace` 真实地面/台阶/高台边缘射线感知与官方模板材质/曲线覆写）以及自定义动作；支持在游戏里直接用鼠标点击或拖拽指定部位进行实时互动。进入过场剧情时会自动避让，不干扰正常演出。
 
 - **普通纯 Pak Mod 也能用（在线材质编辑）**  
   就算你装的是没有写 `mod.ini` 的普通 Pak 角色 Mod，也可以在面板里直接展开它的材质槽，实时开关某个部位的显隐、调半透明或修改材质参数，调满意后还能存成自己的配置，不需要改原包。
@@ -40,10 +40,10 @@ SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
    前往 [Aurora GitHub 仓库](https://github.com/Daturaxoxo/Aurora)（或 [getaurora.moe](https://getaurora.moe)）下载安装极光加载器，首次打开按提示配置好《白银之城》游戏目录。
 
 2. **导入 `SPF.asi` 插件**  
-   获取编译好的 `SPF.asi`（从本仓库 Releases 下载，或本地运行 `build.bat` 在 `bin/SPF.asi` 生成），在极光加载器中作为注入插件（`.asi` / `SPF_Aurora_Plugin.zip`）导入并启用。  
-   > 如果你是从源码自行编译，可以直接运行仓库自带的部署脚本，自动把 `SPF.asi`、配置和 29 个内置图标同步到极光与游戏目录：
+   从 Releases 下载 `SPF_Aurora_Plugin.zip`（或本地运行 `build.bat` 生成 `bin/SPF.asi`），在极光加载器中作为注入插件导入并启用；如需 29 个内置面板图标与外置配置模板，可将同版本 `SPF_Data_Pack.zip` 解压到游戏 Mod 目录（`SilverPalace/Content/Paks/AuroraMods/`）生成 `_SPF/` 目录。  
+   > 如果你是从源码自行编译，可以直接运行仓库自带的部署脚本（会自动探测极光 Mod 目录，也可手动传入 `-AuroraModsDir`），自动打包 `SPF_Aurora_Plugin.zip` / `SPF_Data_Pack.zip` 并同步 `SPF.asi`、配置和 29 个内置图标；升级版本时会自动更新带版本号的 `game_profile.ini`，同时完整保留你的 `spf.ini` 和 `game_profile.user.ini`：
    > ```powershell
-   > powershell -ExecutionPolicy Bypass -File tools\deploy_aurora.ps1 -AuroraModsDir "<游戏根目录>\SilverPalace\Content\Paks\AuroraMods"
+   > powershell -ExecutionPolicy Bypass -File tools\deploy_aurora.ps1
    > ```
 
 3. **配置与图标目录（`_SPF` 持久化）**  
@@ -51,14 +51,15 @@ SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
    ```text
    <游戏根目录>/SilverPalace/Content/Paks/AuroraMods/
    ├── _SPF/
-   │   ├── spf.ini                    # 来自 config/spf.ini（全局设置与快捷键）
-   │   ├── game_profile.ini           # 来自 config/game_profile.ini（角色名与默认材质路径）
-   │   ├── ue54_offsets.ini           # 来自 config/ue54_offsets.ini（可选偏移配置）
+   │   ├── spf.ini                    # 来自 config/spf.ini（全局设置与快捷键，升级时保留）
+   │   ├── game_profile.ini           # 来自 config/game_profile.ini（游戏默认材质路径与防虚化规则，随版本自动更新）
+   │   ├── game_profile.user.ini      # 可选：用户自定义覆盖 / 别名 / 增量防虚化规则（永不覆盖，支持 F10 热重载）
+   │   ├── ue54_offsets.ini           # 来自 config/ue54_offsets.ini（可选特征码与偏移配置）
    │   ├── assets/icons/builtin/      # 来自 assets/icons/builtin/*.dds（29 个面板分类图标）
    │   └── logic/                     # 可选：放入全局逻辑包（如 examples/SPF_Global_MaterialOverride）
    └── <你的角色 Mod 文件夹>/          # 由极光管理的 .pak/.utoc 与对应 mod.ini
    ```
-   > 即使不手动复制配置文件，只导入 `SPF.asi` 也能正常启动并自动创建 `_SPF/`；补齐 `config/` 与 `assets/icons/builtin/` 可获得完整中文角色名映射与面板图标。
+   > 即使不手动复制配置文件，只导入 `SPF.asi` 也能正常启动并自动创建 `_SPF/`；补齐 `config/` 与 `assets/icons/builtin/` 可获得完整面板图标与可热修的游戏适配配置。角色名称直接从 UE 资产路径和 `mod.ini` 动态解析，不再维护会随游戏更新过时的离线角色字典。
 
 4. **导入 Mod 并启动游戏**  
    像平常一样在极光里导入并启用角色 Mod（支持带 `mod.ini` 的 SPF Mod，也支持普通纯 Pak Mod），通过极光启动游戏。进游戏后按 `Insert` 打开 SPF 控制面板即可开始切换和调参。
@@ -78,6 +79,11 @@ SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
 | `F10` | 热重载 `spf.ini` 与所有 `mod.ini` 配置 |
 | `F11` | 临时暂停 / 恢复全部 Mod 覆写效果 |
 
+## 抗游戏版本更新设计
+
+- **不写死会随版本变化的内容**：角色名直接从运行时 UE 资产路径提取，不内置离线角色名表；材质路径、消融母材质、镜头防虚化系统/字段/CVar/MPC 以及隐藏 UID 控件规则全部外置到版本化的 `game_profile.ini`（并支持 `game_profile.user.ini` 无损叠加与热重载）。
+- **运行时自校准与自诊断**：核心符号（`GObjects`、`FName::AppendString`、`ProcessEvent` 等）通过 AOB 特征码自动定位，`UStruct` / `FField` / `USkeletalMeshComponent` 字段偏移与 VTable 槽位启动时动态校准；面板设置页支持一键导出 `_SPF/diagnostics_dump.txt`，直接查看当前校准偏移与游戏系统清单，游戏更新改名字段时改 INI 按 `F10` 即可修复，无需重编 DLL。
+
 ## 给 Mod 作者
 
 制作支持 SPF 的 Mod 时，网格、贴图、材质、物理蓝图和动画仍按标准 UE 5.4 方式打包，只需要在 Mod 目录放一份文本格式的 `mod.ini` 来声明按键组、形态键滑块、材质参数、交互区域或自定义界面即可。
@@ -87,9 +93,9 @@ SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
 - 配置示例目录：[examples/](examples/)
 - 架构与 `mod.ini` 语法说明：[docs/architecture-and-spec.md](docs/architecture-and-spec.md)
 - 资源与调度实用指南：[docs/resource-scheduling-guide.md](docs/resource-scheduling-guide.md)
-- 自定义 UMG 界面接入指南：[docs/umg-author-guide.md](docs/umg-author-guide.md) · [docs/Author_Custom_UI_SDK.md](docs/Author_Custom_UI_SDK.md)
+- 自定义 UMG 界面接入指南：[docs/umg-author-guide.md](docs/umg-author-guide.md)
 
-## 从源码编译
+## 从源码编译与目录约定
 
 需要 Windows 10/11 (x64) 和 Visual Studio 2022（带 C++ 桌面开发工具链），在仓库根目录直接运行：
 
@@ -97,7 +103,20 @@ SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
 build.bat
 ```
 
-编译完成后会在 `bin/` 下生成 `SPF.asi` 以及 `mod.ini` 校验工具 `spf_validate.exe`。
+### 生产 DLL 与固定目录说明
+
+| 路径 | 说明 |
+| :--- | :--- |
+| **`bin/SPF.asi`** | **生产插件 DLL/ASI 固定输出路径**（纯代码、零内嵌资源、零 DX12/DXGI 导入、静态 CRT） |
+| `bin/tools/` | 本地辅助工具（`spf_validate.exe`、`spf_convert.exe`、`spf_ui_preview.exe`） |
+| `build/` | 编译中间文件（`obj/`、`imgui/`）、本地调试符号（`symbols/SPF.pdb`）与自动化测试程序（`tests/`） |
+| `dist/` | 发布打包产物（由 `tools\deploy_aurora.ps1` 从 `bin/SPF.asi` 生成 `SPF.asi`、`SPF_Aurora_Plugin.zip`、`SPF_Data_Pack.zip`） |
+| `src/` | 核心 C++17 源码（按 `core/`、`ue/`、`ui/`、`assets/`、`entry/` 分层） |
+| `config/` | 默认外置配置模板（`spf.ini`、`game_profile.ini`、`ue54_offsets.ini`） |
+| `assets/icons/builtin/` | 29 个外置预烘焙 `.dds` 面板图标 |
+| `examples/` | 官方 `mod.ini` 配置示例与默认逻辑包 |
+| `tools/` | 工具源码（`cli/`）、辅助脚本（`scripts/`）、部署脚本（`deploy_aurora.ps1`）与 UE 5.4 作者模板工程（`ue_author/`） |
+| `tests/` / `docs/` | 自动化测试源码与开发/架构文档 |
 
 ## 许可
 

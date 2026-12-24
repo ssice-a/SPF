@@ -76,6 +76,10 @@ public:
         level_.store(static_cast<uint8_t>(level), std::memory_order_release);
     }
 
+    LogLevel MinLevel() const noexcept {
+        return static_cast<LogLevel>(level_.load(std::memory_order_acquire));
+    }
+
     // Enable off-GameThread async disk flush (WorkerThread drains via FlushPendingToDisk).
     void SetAsyncMode(bool enabled, std::function<void()> wake_cb = {}) {
         {

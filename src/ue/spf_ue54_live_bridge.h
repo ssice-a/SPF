@@ -46,7 +46,10 @@ public:
 
     Ue54ReflectionReader& Reflection() { return refl_; }
     const Ue54ReflectionReader& Reflection() const { return refl_; }
-    bool IsReady() const { return refl_.Symbols().HasCoreReflection(); }
+    bool IsReady() const { return is_ready_.load(std::memory_order_acquire); }
+    void RefreshReadyFlag() noexcept {
+        is_ready_.store(refl_.Symbols().HasCoreReflection(), std::memory_order_release);
+    }
 
     // Evict any MID or UMG child handles whose UObject was garbage-collected or slot-recycled by UE.
     size_t PurgeStaleCaches();
@@ -56,23 +59,30 @@ public:
         std::string opacity_param,
         std::string opacity_masked_param,
         std::vector<std::pair<std::string, float>> translucent_reset_scalars,
-        std::vector<std::string> dissolve_parents) {
+        std::vector<std::string> dissolve_parents,
+        uint32_t morph_usage_bit_override = 0) {
         std::lock_guard<std::mutex> lk(cache_mu_);
         profile_translucent_parents_ = std::move(translucent_parents);
         profile_opacity_param_ = std::move(opacity_param);
         profile_opacity_masked_param_ = std::move(opacity_masked_param);
         profile_translucent_reset_scalars_ = std::move(translucent_reset_scalars);
         profile_dissolve_parents_ = std::move(dissolve_parents);
+        profile_morph_usage_bit_override_ = morph_usage_bit_override;
     }
+    void SetAntiFadeProfile(const AntiFadeProfileConfig& prof);
+    void SetHideUidProfile(const HideUidProfileConfig& prof);
+    std::string BuildUpdateResilienceDiagnostics() const;
 
     // Clear negative asset-load cache (called on F10 hot-reload so newly mounted Pak assets resolve immediately).
     void ClearNegativeAssetCache();
     void SetPlayerControllerClass(const void* pc_class) { player_controller_class_ = pc_class; }
+    void SetUserWidgetClass(const void* uw_class) { user_widget_class_ = uw_class; }
     void CacheLiveGameEngine(void* engine);
     void NotifyLivePlayerController(void* pc);
     void CacheWidgetLibrary(void* cdo) { cached_wbl_cdo_weak_ = refl_.MakeWeak(cdo); }
     void CacheKismetLibrary(void* cdo) { cached_ksl_cdo_weak_ = refl_.MakeWeak(cdo); }
     void CacheMaterialLibrary(void* cdo) { cached_kml_cdo_weak_ = refl_.MakeWeak(cdo); }
+    void CacheGameplayStatics(void* cdo) { cached_gps_cdo_weak_ = refl_.MakeWeak(cdo); }
     void SetWorldClass(const void* world_class) { world_class_ = world_class; }
     // O(1) event-driven cleanup called directly from OnUnregister() — replaces 30s periodic cache sweeps!
     void EvictComponentCaches(UeComponentHandle comp);
@@ -163,8 +173,10 @@ public:
     bool HasSavedNeedInitForCompFast(const void* comp) const {
         if (!comp || saved_need_init_count_.load(std::memory_order_acquire) == 0) return false;
         const uintptr_t p = reinterpret_cast<uintptr_t>(comp);
-        const uint64_t bit = 1ULL << static_cast<unsigned>(((p >> 4) ^ (p >> 13)) & 63u);
-        return (saved_need_init_bloom_.load(std::memory_order_acquire) & bit) != 0;
+        const size_t h0 = static_cast<size_t>(((p >> 4) ^ (p >> 17)) & 4095u);
+        const size_t h1 = static_cast<size_t>((((p >> 7) * 2654435761ULL) >> 20) & 4095u);
+        return (saved_need_init_bloom_[h0 >> 6].load(std::memory_order_relaxed) & (1ULL << (h0 & 63u))) != 0 &&
+               (saved_need_init_bloom_[h1 >> 6].load(std::memory_order_relaxed) & (1ULL << (h1 & 63u))) != 0;
     }
     // Ultra-fast pre-lock gate for HookedOnRegister / HookedSetSkinnedAssetAndUpdate / HookedSetSkeletalMesh:
     // skips 98%+ of components (need_init==true, follower meshes, meshes without baked PPABP) WITHOUT taking
@@ -274,12 +286,23 @@ public:
         const std::string& param_name,
         float r, float g, float b, float a) override;
     bool ApplyNativeCameraAntiFade(bool disable_fade) override;
+    void InvalidateAntiFadeMpcCache() override;
     void RestoreAntiFadeMemoryOnly();
+    bool ApplyNativeHideUid(bool hide_uid, bool force_rescan = false) override;
+    bool InspectWidgetTreeForHideUid(void* root_widget);
+    bool IsHideUidActiveFast() const { return hide_uid_active_.load(std::memory_order_acquire); }
+    bool IsNonUidWidgetClassFast(const void* widget) const noexcept;
+    bool HasPendingHideUidSweep() const noexcept { return uid_sweep_pending_.load(std::memory_order_acquire); }
+    void RestoreHideUidMemoryOnly();
 
     void SetAnimInstanceScalarProperty(
         UeComponentHandle comp, const std::string& prop_name, double value) override;
     void SetAnimInstanceVectorProperty(
         UeComponentHandle comp, const std::string& prop_name, float x, float y, float z) override;
+    void SetAnimInstancePropsBatch(
+        UeComponentHandle comp,
+        const std::vector<AnimScalarWrite>& scalars,
+        const std::vector<AnimVectorWrite>& vectors) override;
 
     UeComponentHandle SpawnAndAttachMesh(
         UeComponentHandle parent_comp,
@@ -303,6 +326,10 @@ public:
         const std::string& niagara_ue_path,
         const std::string& mount_bone,
         const std::array<float, 9>& offset) override;
+    UeComponentHandle SpawnAndAttachNiagaraEx(
+        UeComponentHandle parent_comp,
+        const std::string& mod_id,
+        const AttachmentDecl& decl) override;
     void SetNiagaraVisible(UeComponentHandle niagara_comp, bool visible) override;
     void SetNiagaraScalarParam(
         UeComponentHandle niagara_comp, const std::string& param_name, float value) override;
@@ -311,7 +338,21 @@ public:
     void SetNiagaraColorParam(
         UeComponentHandle niagara_comp, const std::string& param_name,
         float r, float g, float b, float a) override;
+    void SetNiagaraMaterialParam(
+        UeComponentHandle niagara_comp, const std::string& param_name, const std::string& material_ue_path) override;
+    void SetNiagaraMidScalarParam(
+        UeComponentHandle niagara_comp, const std::string& param_name, float value) override;
+    void SetNiagaraMidColorParam(
+        UeComponentHandle niagara_comp, const std::string& param_name,
+        float r, float g, float b, float a) override;
+    void ClearNiagaraTemplateCache(bool allow_ue_calls = true) override;
     void DestroyNiagara(UeComponentHandle niagara_comp) override;
+    bool TraceNiagaraGround(
+        UeComponentHandle parent_comp,
+        UeComponentHandle niagara_comp,
+        const std::array<float, 3>& local_offset,
+        float max_dist,
+        NiagaraGroundTraceResult& out_result) override;
 
     void PlayAnimationAsset(
         UeComponentHandle comp,
@@ -365,6 +406,13 @@ public:
         const std::string& bone_name,
         const Vec3f& local_offset,
         std::string_view drag_space,
+        BoneScreenProjection& out_proj) override;
+    bool ProjectBoneToScreenEx(
+        UeComponentHandle comp,
+        const std::string& bone_name,
+        const Vec3f& local_offset,
+        std::string_view drag_space,
+        BoneProjectionMode mode,
         BoneScreenProjection& out_proj) override;
     bool DeprojectScreenToWorldRay(
         float screen_x,
@@ -466,10 +514,11 @@ private:
         SetAnimInstanceClass = 13,
     };
 
-    struct FastFnSlot {
-        int32_t name_index = -1;
-        PeFastTag tag = PeFastTag::Unknown;
-    };
+    // Single packed 64-bit atomic slot: [bits 39..8 = uint32_t(name_index)] | [bits 7..0 = PeFastTag].
+    // Zero torn reads/writes even if UE ParallelEvaluateAnimation / AsyncLoadingThread enters concurrently!
+    static constexpr uint64_t PackFastFnSlot(int32_t name_index, PeFastTag tag) noexcept {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(name_index)) << 8) | static_cast<uint64_t>(tag);
+    }
 
     struct BoundChildEntry {
         UeWidgetHandle parent_widget = 0;
@@ -479,8 +528,53 @@ private:
 
     struct MidOwnerEntry {
         UeWeakObjectHandle comp_weak;
+        UeWeakObjectHandle mid_weak;
         int slot_index = 0;
         std::string source_mat_path;
+    };
+
+    struct MidCacheEntry {
+        UeWeakObjectHandle comp_weak;
+        UeWeakObjectHandle mid_weak;
+    };
+
+    struct MorphCompatReadyEntry {
+        UeWeakObjectHandle comp_weak;
+        UeWeakObjectHandle key_weak;
+    };
+
+    struct NiagaraCompMidEntry {
+        UeWeakObjectHandle comp_weak;
+        UeWeakObjectHandle mid_weak;
+    };
+
+    struct CachedPhysNodeStructLayout {
+        UeWeakObjectHandle struct_weak;
+        uint32_t ps_off = UINT32_MAX;
+        uint32_t off_damping = UINT32_MAX;
+        uint32_t off_world_damping_loc = UINT32_MAX;
+        uint32_t off_world_damping_rot = UINT32_MAX;
+        uint32_t off_stiffness = UINT32_MAX;
+        uint32_t off_radius = UINT32_MAX;
+        uint32_t off_limit_angle = UINT32_MAX;
+        bool limit_angle_in_settings = true;
+        uint32_t off_alpha = UINT32_MAX;
+        uint32_t off_alpha_input_type = UINT32_MAX;
+        uint32_t off_alpha_scale = UINT32_MAX;
+        uint32_t off_alpha_bias = UINT32_MAX;
+        uint32_t off_update_in_game = UINT32_MAX;
+        uint8_t update_in_game_boff = 0;
+        uint8_t update_in_game_bmask = 0;
+        uint8_t update_in_game_fmask = 0;
+        uint32_t off_gravity = UINT32_MAX;
+        bool gravity_is_double = false;
+        uint32_t off_dummy_bone_length = UINT32_MAX;
+        uint32_t off_wind_scale = UINT32_MAX;
+        uint32_t off_enable_wind = UINT32_MAX;
+        uint8_t enable_wind_boff = 0;
+        uint8_t enable_wind_bmask = 0;
+        uint8_t enable_wind_fmask = 0;
+        uint32_t off_teleport_distance = UINT32_MAX;
     };
 
     struct CachedUFunction {
@@ -521,7 +615,7 @@ private:
 
     struct CachedClassAnimProps {
         UeWeakObjectHandle cls_weak;
-        std::vector<std::pair<std::string, CachedAnimProp>> entries;
+        std::unordered_map<uint64_t, CachedAnimProp> by_hash; // 1-pass full FNV-1a lower hash index
     };
 
     struct CachedCompAnimInstances {
@@ -530,6 +624,15 @@ private:
         UeWeakObjectHandle pp_weak;
         bool has_main = false;
         bool has_pp = false;
+        bool diag_logged = false;
+        bool matched_logged = false;
+    };
+
+    struct AnimInstPair {
+        void* ptrs[2]{nullptr, nullptr};
+        int count = 0;
+        bool diag_logged = false;
+        bool matched_logged = false;
     };
 
     PeFastTag ClassifyFunctionFast(const void* uobj, const void* ufunc);
@@ -537,19 +640,24 @@ private:
     int32_t GetComponentNumLods(void* comp);
     std::shared_ptr<const CachedUFunction> LookupCachedFunction(const void* uclass, std::string_view func_name);
     std::shared_ptr<const std::vector<ReflectedParamInfo>> LookupCachedFuncParams(const void* ufunc);
+    std::shared_ptr<const CachedClassAnimProps> GetOrBuildAnimClassProps(const void* uclass);
     CachedAnimProp LookupCachedAnimProp(const void* uclass, std::string_view prop_name);
     void InvalidateComponentAnimCache(UeComponentHandle comp);
     void* FindKismetSystemLibraryCdo();
     void* FindKismetMaterialLibraryCdo();
     void* FindWidgetBlueprintLibraryCdo();
+    void* FindGameplayStaticsCdo();
     void RememberMpcParameterFNames(void* mpc_obj);
     bool ExecuteConsoleCommand(const std::string& cmd);
-    void DiscoverSpGameSystemsFast(
-        void*& out_camera_sys,
-        void*& out_role_mgr,
-        void*& out_npc_flow_mgr,
-        void*& out_npc_crowd_mgr,
-        void*& out_scenario_mgr);
+    void EnsureAntiFadeProfileCompiled();
+    void DiscoverSpGameSystemsFast(std::vector<void*>& out_systems);
+    void EnsureHideUidProfileCompiled();
+    bool MatchHideUidClassGroup(const void* uclass, int32_t& out_group_idx, bool& out_is_user_widget);
+    bool ReadWidgetVisibilityFast(void* widget, uint8_t& out_vis);
+    bool WriteWidgetVisibilityViaUe(void* widget, uint8_t vis);
+    void* ResolveChildWidgetPtrSafe(void* parent_widget, const std::string& child_name) const;
+    bool SuppressSingleUidTarget(void* target_widget, uint8_t target_vis, const char* log_label, size_t group_idx);
+    bool SuppressMatchingRootWidget(void* root_widget, size_t group_idx);
     void* CreateClonedMidFromParent(
         UeComponentHandle comp,
         int slot_index,
@@ -567,7 +675,7 @@ private:
     void* ResolvePlayerControllerFromWorldFast(void* world) const;
     UeWidgetHandle CreateWidgetForPlayer(void* uclass, void* world, void* owning_pc);
     bool ReadWritePlayerShowMouseCursor(void* pc, bool write, bool new_val, bool& out_cur);
-    void* LoadAssetViaKismet(std::string_view ue_path, bool require_class);
+    void* LoadAssetViaKismet(std::string_view ue_path, bool require_class, bool* out_load_invoked = nullptr);
     void* ResolveChildWidgetPtr(UeWidgetHandle parent_widget, const std::string& child_name) const;
     void* GetOrCreateMid(UeComponentHandle comp, int slot_index);
     std::string ResolveMidParentMaterialPath(void* mid);
@@ -595,9 +703,9 @@ private:
     std::atomic<bool> physics_tripped_{false};
     UiInputMode applied_input_mode_ = UiInputMode::None;
 
-    // O(1) direct-mapped ProcessEvent function-name classifier (zero alloc, zero lock on GameThread)
+    // O(1) direct-mapped ProcessEvent function-name classifier (single-word atomic, zero alloc, zero lock)
     static constexpr size_t kFastCacheSize = 2048;
-    std::array<FastFnSlot, kFastCacheSize> pe_fast_cache_{};
+    std::array<std::atomic<uint64_t>, kFastCacheSize> pe_fast_cache_{};
     std::array<std::atomic<uint64_t>, 64> tracked_comps_bloom_{}; // Lock-free 4096-bit mirror of component_weaks_
     void RebuildTrackedCompsBloomLocked();
     std::array<std::atomic<uint64_t>, 64> saved_slot_comps_bloom_{}; // Lock-free 4096-bit mirror of saved_slot_materials_ owners
@@ -753,11 +861,23 @@ private:
 
     void* GetMainAnimInstance(UeComponentHandle comp);
     void* GetPostProcessAnimInstance(UeComponentHandle comp);
-    std::vector<void*> CollectComponentAnimInstances(UeComponentHandle comp);
+    AnimInstPair CollectComponentAnimInstancesFast(UeComponentHandle comp);
     void PlayChildSingleNodeAnimation(void* child_comp, const std::string& ue_asset_path, bool loop, float rate);
     void* ResolveObjectByPath(std::string_view ue_path, bool require_class = false);
     void* FindPrimaryPlayerController();
     void ApplyRelativeTransformOffset(void* scene_comp, const std::array<float, 9>& offset);
+    void TryAutoDiscoverNiagaraCoreSymbols();
+    struct ResolvedNiagaraTemplate {
+        void* system = nullptr;
+        void* mid = nullptr;
+        std::string fallback_mat_param;
+    };
+    ResolvedNiagaraTemplate ResolveOrBuildNiagaraTemplate(
+        void* owner_actor, const std::string& mod_id, const AttachmentDecl& decl);
+    void* CreateAndConfigureNiagaraMid(
+        void* owner_actor, void* fallback_parent_mat, const AttachmentDecl& decl);
+    void SetNiagaraVariableMaterialPtr(void* niagara_comp_obj, const std::string& param_name, void* mat_obj);
+    void UnpinNiagaraTemplateCacheLocked();
 
     struct CachedBoolBit {
         uint8_t byte_off = 0;
@@ -818,6 +938,7 @@ private:
     struct CachedCompScuLayout {
         UeWeakObjectHandle cls_weak;
         uint32_t scu_arr_off = UINT32_MAX;
+        uint32_t override_mats_arr_off = UINT32_MAX;
         uint32_t disable_morph_off = UINT32_MAX;
         CachedBoolBit disable_morph_bool{};
     };
@@ -838,7 +959,7 @@ private:
         UeWeakObjectHandle mesh_weak;
         bool reflected_ok = false;
         int32_t total_morphs = 0;
-        std::unordered_map<std::string, UeFName> by_low_name;
+        std::unordered_map<uint64_t, UeFName> by_hash;
         std::vector<std::string> sample_names;
     };
     struct CachedMeshBoneFNames {
@@ -850,6 +971,7 @@ private:
         std::vector<uint64_t> mid_keys;
         std::vector<void*> mid_ptrs;
         std::vector<std::string> montage_keys;
+        std::vector<UeNativePhysicsNodeHandle> phys_handles;
     };
     bool GetOrBuildMiClassLayout(const void* mat_obj, CachedMiClassLayout& out_layout);
     void PinMaterialRootLocked(void* mat_obj);
@@ -875,10 +997,11 @@ private:
         int* out_need_init_after = nullptr);
 
     mutable std::mutex cache_mu_;
+    std::atomic<bool> is_ready_{false};
     std::unordered_map<UeComponentHandle, UeWeakObjectHandle> component_weaks_; // GUObjectArray weak registry (0-deref UAF protection!)
     std::unordered_map<UeWidgetHandle, UeWeakObjectHandle> widget_weaks_;       // GC-safe UUserWidget weak registry
-    std::unordered_map<uint64_t, UeWeakObjectHandle> mid_cache_; // key = (comp << 16) ^ slot
-    std::unordered_map<void*, MidOwnerEntry> mid_owner_map_;     // mid_ptr -> (comp_weak, slot_index)
+    std::unordered_map<uint64_t, MidCacheEntry> mid_cache_; // key = (comp << 16) ^ slot (validates BOTH comp & mid!)
+    std::unordered_map<void*, MidOwnerEntry> mid_owner_map_;     // mid_ptr -> (comp_weak, mid_weak, slot_index)
     mutable std::unordered_map<std::string, UeWeakObjectHandle> asset_ptr_cache_; // "o:/c:" + low ue_path -> UObject weak
     std::unordered_map<std::string, uint64_t> failed_asset_cache_; // TTL negative cache (5s retry + F10 clear)
     std::unordered_map<UeComponentHandle, CompCacheIndex> comp_cache_index_; // O(1) reverse-index for EvictComponentCaches
@@ -888,7 +1011,7 @@ private:
     mutable std::unordered_map<const void*, CachedCompAnimLayout> comp_anim_layout_cache_; // O(1) per-UClass USkeletalMeshComponent AnimInstance/Mode cache
     std::unordered_map<const void*, CachedClassFuncs> func_cache_;
     std::unordered_map<const void*, CachedUFuncParams> ufunc_params_cache_;
-    std::unordered_map<const void*, CachedClassAnimProps> anim_prop_cache_;
+    std::unordered_map<const void*, std::shared_ptr<const CachedClassAnimProps>> anim_prop_cache_;
     std::unordered_map<UeComponentHandle, CachedCompAnimInstances> comp_anim_cache_;
     std::unordered_map<void*, BoundChildEntry> child_ptr_to_binding_;
     std::unordered_map<UeWidgetHandle, std::unordered_map<std::string, UeWeakObjectHandle>> widget_child_cache_;
@@ -924,8 +1047,9 @@ private:
     };
 
     std::unordered_map<UeNativePhysicsNodeHandle, SavedNativePhysicsBackup> native_phys_backups_;
+    std::unordered_map<const void*, CachedPhysNodeStructLayout> phys_node_struct_layout_cache_;
     std::vector<UnlockedExcludedBoneBackup> unlocked_excluded_bones_;
-    std::unordered_map<UeComponentHandle, UeWeakObjectHandle> morph_compat_ready_comps_;
+    std::unordered_map<UeComponentHandle, MorphCompatReadyEntry> morph_compat_ready_comps_;
     std::unordered_map<void*, UeWeakObjectHandle> morph_compat_patched_mats_;
     std::atomic<uint32_t> morph_compat_comp_count_{0};
     uint32_t mi_cached_usage_flags_off_ = UINT32_MAX;
@@ -954,7 +1078,7 @@ private:
     std::unordered_map<UeComponentHandle, SavedDisablePpabp> saved_disable_ppabp_;
     std::unordered_map<UeComponentHandle, SavedNeedInitPpabp> saved_need_init_pp_;
     std::atomic<uint32_t> saved_need_init_count_{0};
-    std::atomic<uint64_t> saved_need_init_bloom_{0};
+    std::array<std::atomic<uint64_t>, 64> saved_need_init_bloom_{}; // Lock-free 4096-bit 2-hash bloom
     std::unordered_map<UeComponentHandle, UeWeakObjectHandle> need_init_reinit_attempted_;
     std::unordered_set<UeComponentHandle> prehook_need_init_logged_;
     struct CachedPreHookBoneMatch {
@@ -992,11 +1116,13 @@ private:
     mutable std::unordered_map<const void*, CachedAnimClassCdo> anim_cdo_cache_;
     const void* player_controller_class_ = nullptr;
     const void* world_class_ = nullptr;
+    const void* user_widget_class_ = nullptr;
     UeWeakObjectHandle cached_pc_weak_{};
     UeWeakObjectHandle cached_engine_weak_{};
     UeWeakObjectHandle cached_ksl_cdo_weak_{};
     UeWeakObjectHandle cached_kml_cdo_weak_{};
     UeWeakObjectHandle cached_wbl_cdo_weak_{};
+    UeWeakObjectHandle cached_gps_cdo_weak_{};
     UeWeakObjectHandle cached_player_pawn_weak_{};
     mutable uint32_t off_engine_game_viewport_ = UINT32_MAX;
     mutable uint32_t off_viewport_world_ = UINT32_MAX;
@@ -1030,12 +1156,22 @@ private:
     uint8_t pc_cursor_field_mask_ = 0;
     bool cursor_forced_by_spf_ = false;
     bool prev_pc_show_cursor_ = false;
-    void* last_observed_pc_ = nullptr;
-    void* last_observed_pawn_ = nullptr;
+    UeWeakObjectHandle last_observed_pc_weak_{};
+    UeWeakObjectHandle last_observed_pawn_weak_{};
     bool last_observed_cutscene_ = false;
     bool has_logged_context_ = false;
     bool map_context_changed_ = false;
     bool player_pawn_changed_ = false;
+    bool comp_vis_props_probed_ = false;
+    uint32_t off_scene_comp_visible_ = UINT32_MAX;
+    uint8_t scene_comp_visible_boff_ = 0;
+    uint8_t scene_comp_visible_bmask_ = 0;
+    uint8_t scene_comp_visible_fmask_ = 0;
+    bool actor_hidden_prop_probed_ = false;
+    uint32_t off_actor_hidden_ = UINT32_MAX;
+    uint8_t actor_hidden_boff_ = 0;
+    uint8_t actor_hidden_bmask_ = 0;
+    uint8_t actor_hidden_fmask_ = 0;
     uint64_t last_context_query_tick_ms_ = 0;
     uint64_t last_pc_scan_tick_ms_ = 0;
     bool cached_in_cutscene_ = false;
@@ -1074,19 +1210,92 @@ private:
         UeWeakObjectHandle obj_weak;
         uint32_t offset = 0;
         float orig_value = 0.0f;
+        float target_value = 0.0f;
     };
+    struct CompiledAntiFadeGroup {
+        size_t sys_idx = SIZE_MAX;
+        std::string config_prop;
+        uint32_t cached_cfg_prop_off = UINT32_MAX;
+        std::vector<size_t> rule_indices;
+    };
+    AntiFadeProfileConfig anti_fade_profile_ = AntiFadeProfileConfig::Defaults();
+    bool anti_fade_profile_compiled_ = false;
+    size_t anti_fade_ignore_dither_sys_idx_ = SIZE_MAX;
+    std::vector<std::string> anti_fade_system_names_;
+    std::vector<UeWeakObjectHandle> cached_sp_systems_;
+    std::vector<CompiledAntiFadeGroup> anti_fade_groups_;
     std::vector<AntiFadeFloatBackup> anti_fade_float_backups_;
-    UeWeakObjectHandle cached_sp_camera_sys_weak_{};
-    UeWeakObjectHandle cached_sp_role_mgr_weak_{};
-    UeWeakObjectHandle cached_sp_npc_flow_mgr_weak_{};
-    UeWeakObjectHandle cached_sp_npc_crowd_mgr_weak_{};
-    UeWeakObjectHandle cached_sp_scenario_mgr_weak_{};
+    std::unordered_map<void*, UeWeakObjectHandle> anti_fade_patched_configs_;
+    UeWeakObjectHandle cached_gsm_weak_{};
+    uint64_t cached_gsm_map_sig_ = 0;
+    uint64_t cached_gsm_collected_sig_ = 0;
+    bool cached_gsm_sig_valid_ = false;
     uint32_t off_gi_gsm_ = UINT32_MAX;
     uint32_t off_gsm_map_ = UINT32_MAX;
     uint32_t off_gsm_collected_map_ = UINT32_MAX;
     bool sp_camera_ignore_dither_applied_ = false;
-    int anti_fade_cvar_state_ = -1;
+    int anti_fade_cvar_state_ = 0; // 0=inactive/restored, 1=applied in current world, 2=applied before map transition (needs re-apply or restore)
     uint32_t anti_fade_diag_mask_ = 0;
+
+    struct CompiledHideUidChildRule {
+        std::string child_widget;
+        uint8_t target_vis = 1;
+        uint32_t cached_prop_off = UINT32_MAX;
+        bool prop_probed = false;
+    };
+    struct CompiledHideUidGroup {
+        std::string widget_class;
+        std::string widget_class_lower;
+        UeWeakObjectHandle cached_cls_weak{};
+        std::vector<CompiledHideUidChildRule> children;
+    };
+    struct HiddenUidWidgetBackup {
+        UeWeakObjectHandle widget_weak{};
+        uint8_t orig_vis = 0;
+        uint8_t target_vis = 1;
+        bool suppressed = true; // false = initially Collapsed/Hidden matched widget watched for late Blueprint reveal
+        size_t group_idx = 0;
+        std::string diag_label;
+    };
+    struct CachedUidClassVerdict {
+        UeWeakObjectHandle cls_weak{};
+        int32_t group_idx = -1;
+        bool is_user_widget = false;
+        uint8_t tree_verdict = 0; // 0=unknown, 1=known_no_uid_in_static_tree, 2=contains_uid_in_tree
+    };
+    HideUidProfileConfig hide_uid_profile_ = HideUidProfileConfig::Defaults();
+    bool hide_uid_profile_compiled_ = false;
+    std::atomic<bool> hide_uid_active_{false};
+    std::vector<CompiledHideUidGroup> hide_uid_groups_;
+    std::vector<HiddenUidWidgetBackup> hidden_uid_targets_;
+    std::unordered_map<const void*, CachedUidClassVerdict> uid_class_verdicts_;
+    static constexpr size_t kUidFastSkipCacheSize = 1024u;
+    mutable std::array<std::atomic<uint64_t>, kUidFastSkipCacheSize> uid_non_uid_cls_cache_{};
+    std::atomic<uint32_t> uid_verdict_epoch_{1u};
+    std::atomic<bool> uid_sweep_pending_{false};
+    void RecordNonUidWidgetClassFast(const void* uclass) noexcept;
+    void InvalidateNonUidWidgetClassCache() noexcept {
+        uid_verdict_epoch_.fetch_add(1u, std::memory_order_release);
+    }
+    uint32_t off_uwidget_visibility_ = UINT32_MAX;
+    bool uwidget_vis_probed_ = false;
+    int32_t uid_gobj_watermark_ = 0;
+    uint64_t hide_uid_diag_logged_mask_ = 0;
+
+    struct NiagaraTemplateCacheEntry {
+        UeWeakObjectHandle pkg_weak{};
+        UeWeakObjectHandle sys_weak{};
+        UeWeakObjectHandle mid_weak{};
+        bool pkg_was_root = false;
+        bool sys_was_root = false;
+        bool mid_was_root = false;
+        bool used_scheme2_fallback = false;
+        std::string fallback_mat_param;
+    };
+    std::unordered_map<std::string, NiagaraTemplateCacheEntry> niagara_template_cache_;
+    std::unordered_map<UeComponentHandle, NiagaraCompMidEntry> niagara_comp_mid_map_;
+    uint64_t niagara_clone_epoch_ = 1;
+    bool niagara_core_syms_probed_ = false;
 
     std::unordered_map<void*, CachedMeshAssetPath> obs_mesh_path_cache_;
     std::unordered_map<std::string, ObservedExternalMeshState> observed_external_presets_;
@@ -1095,6 +1304,7 @@ private:
     std::string profile_opacity_masked_param_;
     std::vector<std::pair<std::string, float>> profile_translucent_reset_scalars_;
     std::vector<std::string> profile_dissolve_parents_;
+    uint32_t profile_morph_usage_bit_override_ = 0;
     std::function<bool(void* comp)> on_demand_bind_cb_;
     std::function<void()> on_widget_created_cb_;
     std::function<void()> on_umg_mutated_cb_;

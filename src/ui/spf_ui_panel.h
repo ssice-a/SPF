@@ -72,6 +72,7 @@ struct SpfPerfSnapshot {
     uint64_t ctx_max_us = 0;
     uint64_t show_detour_max_us = 0;
     uint64_t ufunc_max_us = 0;
+    uint64_t total_hook_us = 0;
     size_t tracked_meshes = 0;
     int32_t gobjects_count = 0;
     bool morph_compat_tripped = false;

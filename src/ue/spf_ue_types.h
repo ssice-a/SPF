@@ -84,6 +84,13 @@ struct UeRegisteredComponent {
     }
 };
 
+struct NiagaraGroundTraceResult {
+    bool traced = false;
+    bool has_ground = false;
+    float ground_offset_z = 0.0f;
+    std::array<float, 3> ground_normal = {0.0f, 0.0f, 1.0f};
+};
+
 struct UeAttachmentRuntimeRecord {
     std::string mod_id;
     std::string attachment_id;
@@ -93,6 +100,15 @@ struct UeAttachmentRuntimeRecord {
     bool is_global = false;
     bool visible = true;
     float last_play_rate = 1.0f;
+    bool ground_trace_enabled = false;
+    std::array<float, 3> ground_trace_offset = {0.0f, 0.0f, 0.0f};
+    float ground_trace_dist = 500.0f;
+    float ground_trace_interval = 0.05f;
+    double ground_trace_accum = 0.0;
+    bool ground_trace_initialized = false;
+    bool last_has_ground = false;
+    float last_ground_offset_z = 0.0f;
+    std::array<float, 3> last_ground_normal = {0.0f, 0.0f, 1.0f};
 };
 
 struct BoneScreenProjection {
@@ -121,6 +137,13 @@ struct BoneScreenProjection {
     Vec3f comp_axis_x{1.0f, 0.0f, 0.0f};
     Vec3f comp_axis_y{0.0f, 1.0f, 0.0f};
     Vec3f comp_axis_z{0.0f, 0.0f, 1.0f};
+    bool is_partial = false; // True when queried via ScreenAndScale / ScreenPointOnly (upgrade to Full on actual hit)
+};
+
+enum class BoneProjectionMode : uint8_t {
+    Full = 0,            // Bone transform + comp transform + 3-axis drag Jacobian (6 ProcessEvents)
+    ScreenAndScale = 1,  // Bone transform + screen pos + 2-axis pixels_per_cm estimate (4 ProcessEvents)
+    ScreenPointOnly = 2, // Bone transform + screen pos only, ideal for capsule bone_b endpoint (2 ProcessEvents)
 };
 
 // Runtime parameter payload passed directly into UE's native FAnimNode_KawaiiPhysics /
@@ -306,12 +329,39 @@ public:
     virtual bool ApplyNativeCameraAntiFade(bool /*disable_fade*/) {
         return false;
     }
+    // Invalidate cached anti-fade MPC/CVar state before a forced re-assert (e.g. cutscene exit / map load).
+    virtual void InvalidateAntiFadeMpcCache() {}
+
+    // Native engine-level visible UID widget suppression (lossless ESlateVisibility backup/restore).
+    // Returns true if any target UID widget was suppressed or restored.
+    virtual bool ApplyNativeHideUid(bool /*hide_uid*/, bool /*force_rescan*/ = false) {
+        return false;
+    }
 
     // Native UE AnimInstance / PostProcessAnimInstance FProperty data bus ([AnimVar*])
+    struct AnimScalarWrite {
+        const std::string* name = nullptr;
+        double value = 0.0;
+    };
+    struct AnimVectorWrite {
+        const std::string* name = nullptr;
+        std::array<float, 3> value{0.0f, 0.0f, 0.0f};
+    };
     virtual void SetAnimInstanceScalarProperty(
         UeComponentHandle /*comp*/, const std::string& /*prop_name*/, double /*value*/) {}
     virtual void SetAnimInstanceVectorProperty(
         UeComponentHandle /*comp*/, const std::string& /*prop_name*/, float /*x*/, float /*y*/, float /*z*/) {}
+    virtual void SetAnimInstancePropsBatch(
+        UeComponentHandle comp,
+        const std::vector<AnimScalarWrite>& scalars,
+        const std::vector<AnimVectorWrite>& vectors) {
+        for (const auto& s : scalars) {
+            if (s.name) SetAnimInstanceScalarProperty(comp, *s.name, s.value);
+        }
+        for (const auto& v : vectors) {
+            if (v.name) SetAnimInstanceVectorProperty(comp, *v.name, v.value[0], v.value[1], v.value[2]);
+        }
+    }
 
     // Independent SkeletalMesh attachment lifecycle (GameThread only)
     virtual UeComponentHandle SpawnAndAttachMesh(
@@ -341,6 +391,12 @@ public:
         const std::array<float, 9>& /*offset*/) {
         return 0;
     }
+    virtual UeComponentHandle SpawnAndAttachNiagaraEx(
+        UeComponentHandle parent_comp,
+        const std::string& /*mod_id*/,
+        const AttachmentDecl& decl) {
+        return SpawnAndAttachNiagara(parent_comp, decl.niagara_path, decl.mount_bone, decl.offset);
+    }
     virtual void SetNiagaraVisible(UeComponentHandle /*niagara_comp*/, bool /*visible*/) {}
     virtual void SetNiagaraScalarParam(
         UeComponentHandle /*niagara_comp*/, const std::string& /*param_name*/, float /*value*/) {}
@@ -349,7 +405,24 @@ public:
     virtual void SetNiagaraColorParam(
         UeComponentHandle /*niagara_comp*/, const std::string& /*param_name*/,
         float /*r*/, float /*g*/, float /*b*/, float /*a*/) {}
+    virtual void SetNiagaraMaterialParam(
+        UeComponentHandle /*niagara_comp*/, const std::string& /*param_name*/, const std::string& /*material_ue_path*/) {}
+    virtual void SetNiagaraMidScalarParam(
+        UeComponentHandle /*niagara_comp*/, const std::string& /*param_name*/, float /*value*/) {}
+    virtual void SetNiagaraMidColorParam(
+        UeComponentHandle /*niagara_comp*/, const std::string& /*param_name*/,
+        float /*r*/, float /*g*/, float /*b*/, float /*a*/) {}
+    virtual void ClearNiagaraTemplateCache(bool /*allow_ue_calls*/ = true) {}
     virtual void DestroyNiagara(UeComponentHandle /*niagara_comp*/) {}
+    // Pure Blueprint ProcessEvent ground trace (K2_GetComponentToWorld + LineTraceSingle + BreakHitResult).
+    virtual bool TraceNiagaraGround(
+        UeComponentHandle /*parent_comp*/,
+        UeComponentHandle /*niagara_comp*/,
+        const std::array<float, 3>& /*local_offset*/,
+        float /*max_dist*/,
+        NiagaraGroundTraceResult& /*out_result*/) {
+        return false;
+    }
 
     // Action / animation playback (GameThread only; 100% UE native UAnimMontage / PlaySlotAnimationAsDynamicMontage)
     virtual void PlayAnimationAsset(UeComponentHandle comp, const std::string& ue_asset_path, AnimPlayMode mode, bool loop, float rate) = 0;
@@ -417,6 +490,16 @@ public:
         std::string_view /*drag_space*/,
         BoneScreenProjection& out_proj) {
         return ProjectBoneToScreen(comp, bone_name, local_offset, out_proj);
+    }
+    // Tiered bone projection allowing hover hit-test / capsule bone_b to skip unused Jacobian probes.
+    virtual bool ProjectBoneToScreenEx(
+        UeComponentHandle comp,
+        const std::string& bone_name,
+        const Vec3f& local_offset,
+        std::string_view drag_space,
+        BoneProjectionMode /*mode*/,
+        BoneScreenProjection& out_proj) {
+        return ProjectBoneToScreenInSpace(comp, bone_name, local_offset, drag_space, out_proj);
     }
     // Optional 3D camera ray deprojection via APlayerController::DeprojectScreenPositionToWorld.
     // Enables exact front-surface ray-capsule/sphere hit points (local_x/y/z, bone_x/y/z, cylindrical hit_u/hit_angle).

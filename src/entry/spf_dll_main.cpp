@@ -50,10 +50,11 @@ size_t QueryModuleImageSize(HMODULE mod) {
     return static_cast<size_t>(nt->OptionalHeader.SizeOfImage);
 }
 
-SpfRuntimeHost* g_host = nullptr;
+std::atomic<SpfRuntimeHost*> g_host{nullptr};
 HANDLE g_bootstrap_thread = nullptr;
 std::atomic<bool> g_shutdown_requested{false};
-std::string g_plugin_dir_utf8;
+std::atomic<bool> g_explicit_shutdown_done{false};
+wchar_t g_plugin_dir_wide[MAX_PATH]{};
 
 HWND FindProcessGameWindow() {
     struct SearchCtx {
@@ -87,43 +88,51 @@ HWND FindProcessGameWindow() {
 }
 
 DWORD WINAPI BootstrapWorkerThread(LPVOID /*param*/) {
-    if (g_shutdown_requested.load(std::memory_order_acquire)) return 0;
-    auto* host = new SpfRuntimeHost();
-    if (!host->Initialize(g_plugin_dir_utf8)) {
-        delete host;
-        return 0;
-    }
-    g_host = host;
-
-    // Wait cleanly (up to 60s) for UE's UnrealWindow HWND to appear, then attach Win32 raw key hook
-    // + EFF-style zero-DX12-hook offscreen D3D11 layered overlay window thread!
-    for (int attempt = 0; attempt < 300 && !g_shutdown_requested.load(std::memory_order_acquire); ++attempt) {
-        if (host->Win32Input().IsAttached()) break;
-        if (HWND hwnd = FindProcessGameWindow()) {
-            host->AttachGameWindow(hwnd);
-            host->StartOverlayWindow(hwnd);
-            break;
+    try {
+        if (g_shutdown_requested.load(std::memory_order_acquire)) return 0;
+        const std::string plugin_dir_utf8 = WideToUtf8(g_plugin_dir_wide);
+        auto* host = new SpfRuntimeHost();
+        if (!host->Initialize(plugin_dir_utf8)) {
+            delete host;
+            return 0;
         }
-        Sleep(200);
-    }
+        g_host.store(host, std::memory_order_release);
 
-    // DoEarlyScan=0 deferred retry loop (mirrors Aurora SP UE4SS strategy):
-    // Wait 2s after UnrealWindow appears for engine unpack & GUObjectArray CDO population, then auto-discover symbols!
-    for (int retry = 0; retry < 30 && !g_shutdown_requested.load(std::memory_order_acquire); ++retry) {
-        {
-            std::lock_guard<std::recursive_mutex> lk(host->RuntimeMutex());
+        // Wait cleanly (up to 60s) for UE's UnrealWindow HWND to appear, then attach Win32 raw key hook
+        // + EFF-style zero-DX12-hook offscreen D3D11 layered overlay window thread!
+        for (int attempt = 0; attempt < 300 && !g_shutdown_requested.load(std::memory_order_acquire); ++attempt) {
+            if (host->Win32Input().IsAttached()) break;
+            if (HWND hwnd = FindProcessGameWindow()) {
+                host->AttachGameWindow(hwnd);
+                host->StartOverlayWindow(hwnd);
+                break;
+            }
+            Sleep(200);
+        }
+
+        // DoEarlyScan=0 deferred retry loop (mirrors Aurora SP UE4SS strategy):
+        // Wait 2s after UnrealWindow appears for engine unpack & GUObjectArray CDO population, then auto-discover symbols!
+        for (int retry = 0; retry < 30 && !g_shutdown_requested.load(std::memory_order_acquire); ++retry) {
             if (host->UeBridge().IsReady()) break;
+            for (int s = 0; s < 20 && !g_shutdown_requested.load(std::memory_order_acquire); ++s) {
+                Sleep(100);
+            }
+            if (g_shutdown_requested.load(std::memory_order_acquire)) break;
+            if (host->TryAutoDiscoverLiveUeSymbols()) break;
         }
-        for (int s = 0; s < 20 && !g_shutdown_requested.load(std::memory_order_acquire); ++s) {
-            Sleep(100);
-        }
-        if (g_shutdown_requested.load(std::memory_order_acquire)) break;
-        if (host->TryAutoDiscoverLiveUeSymbols()) break;
-    }
 
-    // Pure event-driven worker loop: kernel FindFirstChangeNotificationW directory watch + debounced
-    // async state.ini persistence + on-demand animation/reload timers (INFINITE idle kernel sleep = 0.00% CPU!).
-    host->RunEventDrivenWorkerLoop();
+        // Pure event-driven worker loop: kernel FindFirstChangeNotificationW directory watch + debounced
+        // async state.ini persistence + on-demand animation/reload timers (INFINITE idle kernel sleep = 0.00% CPU!).
+        host->RunEventDrivenWorkerLoop();
+    } catch (const std::exception& e) {
+        SpfLogger::Instance().Log(
+            LogLevel::Error, "HOST",
+            "Caught C++ exception in BootstrapWorkerThread: %s", e.what());
+    } catch (...) {
+        SpfLogger::Instance().Log(
+            LogLevel::Error, "HOST",
+            "Caught unknown C++ exception in BootstrapWorkerThread");
+    }
     return 0;
 }
 
@@ -188,10 +197,61 @@ void SpfRuntimeHost::ReassertCameraAntiFadeIfEnabled(bool force) {
         return;
     }
     last_antifade_reassert_ms_ = now_ms;
-    ue_runtime_.ApplyCameraAntiFade(true);
+    if (force) {
+        ue_runtime_.ApplyCameraAntiFade(true, true);
+    } else {
+        ue_runtime_.ReassertCameraAntiFade();
+    }
+}
+
+void SpfRuntimeHost::ReassertHideUidIfEnabled(bool force_rescan, bool bypass_throttle) {
+    if (!ue_bridge_.IsReady()) return;
+    // Privacy protection: Hide UID intentionally remains active during F11 Global Pause!
+    if (!config_.hide_uid) return;
+    const uint64_t now_ms = GetTickCount64();
+    if (!force_rescan && !bypass_throttle &&
+        last_hide_uid_reassert_ms_ != 0 && (now_ms - last_hide_uid_reassert_ms_) < 1500u) {
+        return;
+    }
+    last_hide_uid_reassert_ms_ = now_ms;
+    if (force_rescan) {
+        ue_runtime_.ApplyHideUid(true, true);
+    } else {
+        ue_runtime_.ReassertHideUid(false);
+    }
+}
+
+void SpfRuntimeHost::RefreshRuntimeWakeAndPointerStateLocked() {
+    const bool active_unpaused = !store_.IsGlobalPaused();
+    const bool has_bound_ptr = active_unpaused && ue_runtime_.HasBoundPointerConsumer(store_);
+    win32_input_.SetPointerTrackingEnabled(has_bound_ptr);
+    win32_input_.SetPointerCursorRequirement(
+        ue_runtime_.AllBoundPointersRequireCursor(store_), ue_runtime_.IsPointerDragging());
+    ExprEvalContext wake_env;
+    wake_env.game_in_cutscene = ue_bridge_.IsReady() && ue_bridge_.IsInCutsceneCached();
+    const auto* bound_mods_ptr = ue_bridge_.IsReady() ? &ue_runtime_.BoundModIdsFast() : nullptr;
+    const bool want_60hz = store_.AnyActiveCurveAnimation(bound_mods_ptr, &wake_env) ||
+                           store_.AnyActiveSpringOrInteract(bound_mods_ptr) ||
+                           ue_runtime_.Transitions().ActiveCount() > 0 ||
+                           ue_runtime_.IsPointerDragging() ||
+                           (active_unpaused && store_.HasActiveContinuousMpcOverrides(wake_env)) ||
+                           (config_.hide_uid && ue_bridge_.HasPendingHideUidSweep());
+    const bool want_gt = active_unpaused && ue_runtime_.HasActiveNiagaraGroundTraces();
+    const uint32_t next_iv = want_60hz ? 16u : (want_gt ? ue_runtime_.MinGroundTraceIntervalMs() : 0u);
+    const bool want_hf = (next_iv != 0u);
+    const uint32_t prev_iv = high_freq_interval_ms_.exchange(next_iv, std::memory_order_acq_rel);
+    const bool prev_hf = high_freq_tick_.exchange(want_hf, std::memory_order_acq_rel);
+    if (want_hf && (!prev_hf || next_iv < prev_iv)) {
+        WakeWorker();
+    }
+    if (ue_runtime_.HasDeferredLifecycleCleanups()) {
+        win32_input_.RequestGameThreadPump();
+    }
 }
 
 bool SpfRuntimeHost::SaveGlobalConfigAndSuppressWatchLocked() {
+    // Suppress self-write watcher notifications BEFORE atomic MoveFileExW so WorkerThread never races ahead!
+    self_cfg_suppress_until_ms_.store(GetTickCount64() + 1500u, std::memory_order_release);
     if (!SaveGlobalConfig(config_ini_path_, config_)) return false;
     std::error_code ec;
     const std::filesystem::path p(Utf8ToWideLocal(config_ini_path_));
@@ -232,63 +292,53 @@ void SpfRuntimeHost::ActivateVerifiedBridge(const Ue54SymbolVerificationReport& 
             ue_vtable_hooker_.EnsureBflSpfApiHooked(ue_bridge_);
         });
         ue_bridge_.SetOnUmgMutatedCallback([this]() {
+            // Keep SpfInputRouter panel-open flag synchronized if a native UMG Shell closed itself via Blueprint [X]!
+            input_router_.SetPanelOpen(ui_orchestrator_.IsShellOpen() || panel_.IsOpen());
             MarkStateDirty(1000u);
             BumpUiRevision();
             if (panel_.IsOpen()) {
                 PublishPanelSnapshotLocked();
                 overlay_window_.Wake();
             }
-            const bool post_hf = store_.AnyActiveCurveAnimation() ||
-                                 store_.AnyActiveSpringOrInteract() ||
-                                 ue_runtime_.Transitions().ActiveCount() > 0 ||
-                                 ue_runtime_.IsPointerDragging() ||
-                                 (!store_.IsGlobalPaused() && store_.HasContinuousMpcOverrides());
-            const bool prev_post_hf = high_freq_tick_.exchange(post_hf, std::memory_order_acq_rel);
-            if (post_hf && !prev_post_hf) {
-                WakeWorker();
-            }
+            RefreshRuntimeWakeAndPointerStateLocked();
         });
         ue_vtable_hooker_.SetCalibrationWake([this]() { SchedulePostBindVerify(32u, 1); });
         ue_vtable_hooker_.SetLifecycleChangeCallback([this]() {
-            win32_input_.SetPointerTrackingEnabled(ue_runtime_.HasBoundPointerConsumer(store_));
-            win32_input_.SetPointerCursorRequirement(
-                ue_runtime_.AllBoundPointersRequireCursor(store_), ue_runtime_.IsPointerDragging());
+            RefreshRuntimeWakeAndPointerStateLocked();
             const bool need_phys_retry = ue_runtime_.HasPendingPhysicsRetry();
             const bool need_verify = ue_vtable_hooker_.HasPendingNativeDetourCalibration() ||
                                      need_phys_retry;
+            // NEVER run synchronous GUObjectArray HideUid sweeps or AntiFade ProcessEvents inside OnRegister/OnUnregister!
+            pending_reassert_antifade_uid_.store(true, std::memory_order_release);
             if (need_verify) {
                 SchedulePostBindVerify(need_phys_retry ? 50u : 250u, need_phys_retry ? 3 : 1);
+            } else {
+                SchedulePostBindVerify(200u, 1);
             }
-            ReassertCameraAntiFadeIfEnabled(false);
             BumpUiRevision();
             if (panel_.IsOpen()) {
                 overlay_window_.Wake();
             }
         });
+        ue_vtable_hooker_.SetUidWidgetMatchedCallback([this]() {
+            uid_post_bind_bypass_throttle_.store(true, std::memory_order_release);
+            SchedulePostBindVerify(150u, 1);
+        });
         ue_vtable_hooker_.SetContextChangeCallback([this](bool in_cutscene) {
-            ExprEvalContext cut_env;
-            cut_env.game_in_cutscene = in_cutscene;
+            // Defer heavy map-transition (PurgeStaleCaches, AntiFade, time-sliced HideUid, OnMapTransition)
+            // and cutscene resync OFF UE's ClientRestart/SetViewTarget hook stack onto the next GameThread pump!
+            bool wake_pump = false;
             if (ue_bridge_.ConsumeMapContextChanged()) {
-                ue_bridge_.PurgeStaleCaches();
-                last_antifade_reassert_ms_ = 0;
-                ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
-                ui_orchestrator_.OnMapTransition(store_, config_, ue_runtime_.CollectEntityCounts(), cut_env);
+                pending_map_transition_.store(true, std::memory_order_release);
+                wake_pump = true;
             }
             if (in_cutscene != prev_in_cutscene_) {
-                prev_in_cutscene_ = in_cutscene;
-                ue_runtime_.ResyncAllComponents(store_, cut_env);
-                if (!in_cutscene) {
-                    ReassertCameraAntiFadeIfEnabled(true);
-                }
-                if (ui_orchestrator_.HasAnyActiveOverlay()) {
-                    ui_orchestrator_.TickDynamicVisibility(store_, cut_env);
-                }
-                BumpUiRevision();
-                if (panel_.IsOpen()) overlay_window_.Wake();
-                SpfLogger::Instance().Log(
-                    LogLevel::Info, "UE54",
-                    "Event-driven cutscene state changed: in_cutscene=%d (resynced %zu components)",
-                    in_cutscene ? 1 : 0, ue_runtime_.RegisteredComponentCount());
+                pending_cutscene_val_.store(in_cutscene, std::memory_order_release);
+                pending_cutscene_resync_.store(true, std::memory_order_release);
+                wake_pump = true;
+            }
+            if (wake_pump) {
+                win32_input_.RequestGameThreadPump();
             }
         });
         live_bridge_ctx_.runtime_mutex = &runtime_mutex_;
@@ -392,11 +442,14 @@ bool SpfRuntimeHost::Initialize(const std::string& plugin_root_dir) {
 }
 
 bool SpfRuntimeHost::BindUeSymbols(const Ue54SymbolTable& symbols) {
+    // Uninstall any live hooks BEFORE acquiring runtime_mutex_ to prevent AB-BA drain stall!
+    ue_vtable_hooker_.UninstallAll();
     std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
     publish_on_bind_ = false;
     ue_bridge_.Configure(ue_bridge_.Reflection().Profile(), symbols);
-    SyncLiveBridgeBindings();
-    if (initialized_) {
+    discovery_interval_ms_.store(0, std::memory_order_release);
+    ActivateVerifiedBridge(ue_vtable_hooker_.VerifyAndDiscover(ue_bridge_, discovered_cdos_));
+    if (initialized_.load(std::memory_order_acquire)) {
         ExprEvalContext env;
         ue_runtime_.ResyncAllComponents(store_, env);
         ui_orchestrator_.OnGenerationPublished(store_, config_, ue_runtime_.CollectEntityCounts(), env);
@@ -417,7 +470,7 @@ bool SpfRuntimeHost::TryAutoDiscoverLiveUeSymbols() {
     std::string symbol_cache_path;
     {
         std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
-        if (!initialized_ || ue_bridge_.IsReady()) return ue_bridge_.IsReady();
+        if (!initialized_.load(std::memory_order_acquire) || ue_bridge_.IsReady()) return ue_bridge_.IsReady();
         revision = binding_revision_;
         symbol_cache_path = ResolveDataPath("symbol_cache.ini");
         probe->Configure(ue_bridge_.Reflection().Profile(), ue_bridge_.Reflection().Symbols());
@@ -429,11 +482,13 @@ bool SpfRuntimeHost::TryAutoDiscoverLiveUeSymbols() {
     const auto report = discovery->VerifyAndDiscover(*probe, cdos);
     if (!report.gnames_valid || !report.gobjects_valid || !probe->IsReady()) return false;
 
+    // Drain any prior hooks OFF runtime_mutex_ (no-op on initial cold bind).
+    ue_vtable_hooker_.UninstallAll();
+
     std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
     // An explicit host binding made during discovery takes precedence.
-    if (!initialized_ || g_shutdown_requested.load(std::memory_order_acquire)) return false;
+    if (!initialized_.load(std::memory_order_acquire) || g_shutdown_requested.load(std::memory_order_acquire)) return false;
     if (revision != binding_revision_ || ue_bridge_.IsReady()) return ue_bridge_.IsReady();
-    ue_vtable_hooker_.UninstallAll();
     const auto& refl = probe->Reflection();
     ue_bridge_.Configure(refl.Profile(), refl.Symbols());
     if (cdos.player_controller_cdo) ue_bridge_.SetPlayerControllerClass(refl.GetObjectClass(cdos.player_controller_cdo));
@@ -442,6 +497,7 @@ bool SpfRuntimeHost::TryAutoDiscoverLiveUeSymbols() {
     if (cdos.widget_bp_lib_cdo) ue_bridge_.CacheWidgetLibrary(cdos.widget_bp_lib_cdo);
     if (cdos.kismet_sys_lib_cdo) ue_bridge_.CacheKismetLibrary(cdos.kismet_sys_lib_cdo);
     if (cdos.kismet_mat_lib_cdo) ue_bridge_.CacheMaterialLibrary(cdos.kismet_mat_lib_cdo);
+    if (cdos.gameplay_statics_cdo) ue_bridge_.CacheGameplayStatics(cdos.gameplay_statics_cdo);
     discovered_cdos_ = std::move(cdos);
     publish_on_bind_ = true;
     if (win32_input_.IsAttached()) {
@@ -457,12 +513,12 @@ bool SpfRuntimeHost::TryAutoDiscoverLiveUeSymbols() {
 }
 
 void SpfRuntimeHost::Shutdown(bool allow_ue_calls) {
-    if (!initialized_) return;
+    if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
     SignalShutdown();
     const SpfPerfSnapshot perf = BuildPerfSnapshot();
     SpfLogger::Instance().Log(
         LogLevel::Info, "PERF",
-        "Session summary: mode=%s whitelist=%d event_ticks=%llu avg=%lluus max=%lluus on_reg=%llu on_unreg=%llu set_mesh=%llu "
+        "Session summary: mode=%s whitelist=%d event_ticks=%llu avg=%lluus max=%lluus total_hook=%lluus on_reg=%llu on_unreg=%llu set_mesh=%llu "
         "hook_skip=%llu key_skip=%llu ufunc_exec=%llu ufunc_skip=%llu cpp_guard=%llu bone_q=%llu "
         "hook_max_us=(bind=%llu ctx=%llu show=%llu ufunc=%llu) pe_hook=%llu(hit=%llu skip=%llu) tracked=%zu evictions=%llu",
         perf.lifecycle_hooks_active ? "event_driven" : "fallback",
@@ -470,6 +526,7 @@ void SpfRuntimeHost::Shutdown(bool allow_ue_calls) {
         static_cast<unsigned long long>(perf.event_ticks),
         static_cast<unsigned long long>(perf.avg_tick_us),
         static_cast<unsigned long long>(perf.max_tick_us),
+        static_cast<unsigned long long>(perf.total_hook_us),
         static_cast<unsigned long long>(perf.on_register_events),
         static_cast<unsigned long long>(perf.on_unregister_events),
         static_cast<unsigned long long>(perf.set_skinned_events),
@@ -489,28 +546,39 @@ void SpfRuntimeHost::Shutdown(bool allow_ue_calls) {
         perf.tracked_meshes,
         static_cast<unsigned long long>(ue_bridge_.StaleGcEvictions()));
     SpfLogger::Instance().Log(LogLevel::Info, "HOST", "SPF shutting down (allow_ue_calls=%d)...", allow_ue_calls ? 1 : 0);
-    overlay_window_.Stop();
-    ue_vtable_hooker_.UninstallAll();
-    if (allow_ue_calls && ue_bridge_.IsReady()) {
-        ue_runtime_.ApplyCameraAntiFade(false);
-    } else {
-        ue_bridge_.RestoreAntiFadeMemoryOnly();
-    }
-    ue_bridge_.RestoreUnlockedExcludedPhysicsBonesMemoryOnly();
-    ue_bridge_.RestoreMorphTargetCompatMemoryOnly();
-    ue_bridge_.RestoreSavedNeedInitPpabpMemoryOnly();
-    ue_bridge_.UnpinAllRootMaterialsMemoryOnly();
+
+    // Strict race-free teardown order:
+    //   1) Detach WndProc pump FIRST so no new OnGameThreadTick enters while tearing down hooks/overlay!
+    //   2) Uninstall & drain all UE hooks OFF runtime_mutex_ (zero AB-BA stall!).
+    //   3) Stop dedicated overlay UI thread cleanly.
+    //   4) Under runtime_mutex_, restore memory/UE state, save persisted state, release UI & GPU resources.
+    //   5) Shut down logger BEFORE closing worker_wake_event_!
     win32_input_.Detach();
+    ue_vtable_hooker_.UninstallAll();
+    overlay_window_.Stop();
     {
         std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
+        if (allow_ue_calls && ue_bridge_.IsReady()) {
+            ue_runtime_.ApplyCameraAntiFade(false);
+            ue_runtime_.ApplyHideUid(false);
+        } else {
+            ue_bridge_.RestoreAntiFadeMemoryOnly();
+            ue_bridge_.RestoreHideUidMemoryOnly();
+        }
+        ue_bridge_.RestoreUnlockedExcludedPhysicsBonesMemoryOnly();
+        ue_bridge_.RestoreMorphTargetCompatMemoryOnly();
+        ue_bridge_.RestoreSavedNeedInitPpabpMemoryOnly();
+        ue_bridge_.UnpinAllRootMaterialsMemoryOnly();
+        ue_bridge_.ClearNiagaraTemplateCache(allow_ue_calls);
         PanelPersistedMemory mem = store_.PanelMemory();
         panel_.CapturePanelMemory(mem);
         store_.SetPanelMemory(mem);
+        ui_orchestrator_.Shutdown(allow_ue_calls);
     }
     state_dirty_.store(true, std::memory_order_release);
     FlushStateSaveIfDue(0, true);
-    ui_orchestrator_.Shutdown(allow_ue_calls);
     resources_.ReleaseAll();
+    SpfLogger::Instance().Shutdown();
     if (worker_wake_event_) {
         CloseHandle(worker_wake_event_);
         worker_wake_event_ = nullptr;
@@ -519,14 +587,14 @@ void SpfRuntimeHost::Shutdown(bool allow_ue_calls) {
         CloseHandle(shutdown_event_);
         shutdown_event_ = nullptr;
     }
-    SpfLogger::Instance().Shutdown();
-    initialized_ = false;
 }
 
 void SpfRuntimeHost::ReloadGameProfile() {
     game_profile_ini_path_ = ResolveDataPath(config_.game_profile_file);
     std::string prof_err;
-    const bool loaded = LoadGameProfileConfig(game_profile_ini_path_, game_profile_, &prof_err);
+    bool user_overlay_loaded = false;
+    const bool loaded = LoadGameProfileWithUserOverlay(
+        game_profile_ini_path_, game_profile_, &prof_err, &user_overlay_loaded);
     const std::string primary_trans =
         !game_profile_.translucent_parents.empty() ? game_profile_.translucent_parents.front() : std::string{};
     store_.SetMaterialDefaults(primary_trans, game_profile_.opacity_param);
@@ -542,22 +610,33 @@ void SpfRuntimeHost::ReloadGameProfile() {
         game_profile_.opacity_param,
         game_profile_.opacity_masked_param,
         game_profile_.translucent_reset_scalars,
-        std::move(dissolve_parents));
+        std::move(dissolve_parents),
+        game_profile_.morph_usage_bit_override);
+    ue_runtime_.SetAntiFadeProfile(game_profile_.anti_fade);
+    ue_bridge_.SetAntiFadeProfile(game_profile_.anti_fade);
+    ue_runtime_.SetHideUidProfile(game_profile_.hide_uid);
+    ue_bridge_.SetHideUidProfile(game_profile_.hide_uid);
     cached_game_profile_snap_.reset();
     SpfLogger::Instance().Log(
         LogLevel::Info, "HOST",
-        "Game profile %s: %s (char_names=%zu translucent_parents=%zu)",
-        loaded ? "loaded" : "not found (using generic UE reflection)",
+        "Game profile %s: %s (v%d user_overlay=%d char_aliases=%zu translucent_parents=%zu anti_fade_fields=%zu anti_fade_mpcs=%zu hide_uid_rules=%zu)",
+        loaded ? "loaded" : "not found (using built-in defaults)",
         game_profile_ini_path_.c_str(),
+        game_profile_.profile_version,
+        user_overlay_loaded ? 1 : 0,
         game_profile_.character_names.size(),
-        game_profile_.translucent_parents.size());
+        game_profile_.translucent_parents.size(),
+        game_profile_.anti_fade.field_rules.size(),
+        game_profile_.anti_fade.mpc_scalars.size(),
+        game_profile_.hide_uid.widget_rules.size());
 }
 
 std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
     const std::string& mods_dir,
     const std::string& custom_dir,
     const std::string& logic_dir,
-    std::unordered_map<std::string, std::string>& io_dir_to_mod_id) const {
+    std::unordered_map<std::string, std::string>& io_dir_to_mod_id,
+    const GameProfileConfig* game_profile) const {
     std::vector<ModProgram> candidates;
 
     auto scan_dir = [&](const std::string& dir_utf8) {
@@ -597,7 +676,7 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
             ModProgram prog;
             const std::string ini_utf8 = WideToUtf8(ini_p.wstring());
             if (ParseIniFile(ini_utf8, doc)) {
-                CompileModProgramFromIni(doc, dir_str, prog);
+                CompileModProgramFromIni(doc, dir_str, prog, game_profile);
             } else {
                 prog.mod_dir = dir_str;
                 prog.source_path = ini_utf8;
@@ -652,18 +731,25 @@ ReloadReport SpfRuntimeHost::CommitCompiledCandidatesLocked(
     if (!overlay_window_.IsRunning()) {
         resources_.RefreshOnGeneration(report.generation);
     }
+    ue_runtime_.DestroyAllNiagaraAttachments();
     ue_bridge_.ClearNegativeAssetCache();
+    ue_bridge_.ClearNiagaraTemplateCache(true);
     ue_bridge_.PurgeStaleCaches();
     ue_vtable_hooker_.ResetComponentDiscovery();
     ue_vtable_hooker_.RebuildModTargetWhitelist(store_, ue_runtime_);
     mat_inspector_snap_ = {};
+    cached_materials_snap_.reset();
+    live_mesh_drafts_.clear();
     initial_bind_pending_.store(true, std::memory_order_release);
 
     ExprEvalContext env;
     env.game_in_cutscene = ue_bridge_.IsInCutsceneCached();
     ue_runtime_.ResyncAllComponents(store_, env);
     ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
+    ue_runtime_.ApplyHideUid(config_.hide_uid, false);
     ui_orchestrator_.OnGenerationPublished(store_, config_, ue_runtime_.CollectEntityCounts(), env);
+    RefreshRuntimeWakeAndPointerStateLocked();
+    win32_input_.RequestGameThreadPump();
     BumpUiRevision();
     overlay_window_.Wake();
     return report;
@@ -675,7 +761,7 @@ ReloadReport SpfRuntimeHost::ReloadAllMods() {
                                      ? ResolvePluginPath(config_.mods_dir)
                                      : AutoDetectAuroraModsDir();
     auto candidates = ScanAndCompileModCandidates(
-        mods_dir, ResolveDataPath("custom"), ResolveDataPath("logic"), dir_to_mod_id_);
+        mods_dir, ResolveDataPath("custom"), ResolveDataPath("logic"), dir_to_mod_id_, &game_profile_);
     return CommitCompiledCandidatesLocked(std::move(candidates));
 }
 
@@ -701,12 +787,13 @@ void SpfRuntimeHost::PrepareBackgroundReload() {
 
     const std::string prof_path = ResolveDataPath(batch->config.game_profile_file);
     std::string prof_err;
-    batch->has_game_profile = LoadGameProfileConfig(prof_path, batch->game_profile, &prof_err);
+    batch->has_game_profile = LoadGameProfileWithUserOverlay(prof_path, batch->game_profile, &prof_err);
 
     const std::string mods_dir = !batch->config.mods_dir.empty()
                                      ? ResolvePluginPath(batch->config.mods_dir)
                                      : AutoDetectAuroraModsDir();
-    batch->candidates = ScanAndCompileModCandidates(mods_dir, custom_dir, logic_dir, dir_map_copy);
+    batch->candidates = ScanAndCompileModCandidates(
+        mods_dir, custom_dir, logic_dir, dir_map_copy, &batch->game_profile);
     batch->dir_to_mod_id = std::move(dir_map_copy);
 
     {
@@ -745,7 +832,12 @@ ReloadReport SpfRuntimeHost::CommitStagedReloadOnGameThreadLocked() {
         game_profile_.opacity_param,
         game_profile_.opacity_masked_param,
         game_profile_.translucent_reset_scalars,
-        std::move(dissolve_parents));
+        std::move(dissolve_parents),
+        game_profile_.morph_usage_bit_override);
+    ue_runtime_.SetAntiFadeProfile(game_profile_.anti_fade);
+    ue_bridge_.SetAntiFadeProfile(game_profile_.anti_fade);
+    ue_runtime_.SetHideUidProfile(game_profile_.hide_uid);
+    ue_bridge_.SetHideUidProfile(game_profile_.hide_uid);
     cached_game_profile_snap_.reset();
 
     const auto rep = CommitCompiledCandidatesLocked(std::move(batch->candidates), &batch->dir_to_mod_id);
@@ -798,7 +890,7 @@ void SpfRuntimeHost::MarkStateDirty(uint32_t debounce_ms) {
 }
 
 void SpfRuntimeHost::FlushStateSaveIfDue(uint64_t now_ms, bool force_sync) {
-    if (!initialized_ || state_file_path_.empty()) return;
+    if ((!force_sync && !initialized_.load(std::memory_order_acquire)) || state_file_path_.empty()) return;
     if (!force_sync) {
         if (!state_dirty_.load(std::memory_order_acquire)) return;
         const uint64_t due = state_save_due_ms_.load(std::memory_order_acquire);
@@ -831,6 +923,14 @@ void SpfRuntimeHost::RebuildWatchedVkTable() {
     for (size_t vk = 0; vk < 256; ++vk) {
         watched_vks_[vk].store(mask[vk], std::memory_order_release);
     }
+    {
+        std::lock_guard<std::mutex> ev_lk(event_mutex_);
+        fast_global_keys_.toggle_panel_key = config_.toggle_panel_key;
+        fast_global_keys_.force_asi_panel_key = config_.force_asi_panel_key;
+        fast_global_keys_.toggle_global_pause_key = config_.toggle_global_pause_key;
+        fast_global_keys_.reload_controls_key = config_.reload_controls_key;
+        fast_global_keys_.swallow_reload_key = config_.swallow_reload_key;
+    }
 }
 
 SpfPerfSnapshot SpfRuntimeHost::BuildPerfSnapshot() const {
@@ -862,6 +962,7 @@ SpfPerfSnapshot SpfRuntimeHost::BuildPerfSnapshot() const {
     snap.ctx_max_us = ue_vtable_hooker_.ContextNotifyMaxUs();
     snap.show_detour_max_us = ue_vtable_hooker_.ShowDetourMaxUs();
     snap.ufunc_max_us = ue_vtable_hooker_.UFuncExecMaxUs();
+    snap.total_hook_us = ue_vtable_hooker_.TotalHookUs();
     snap.tracked_meshes = ue_vtable_hooker_.TrackedLiveComponentCount();
     snap.gobjects_count = ue_bridge_.IsReady() ? ue_bridge_.CurrentGObjectsCount() : 0;
     snap.morph_compat_tripped = ue_bridge_.IsMorphCompatTripped();
@@ -952,8 +1053,12 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
         }
     };
 
+    const std::string user_prof_ini_path = ComputeUserGameProfilePath(game_profile_ini_path_);
+    const std::string user_prof_rel_lower =
+        ToLowerAscii(WideToUtf8(std::filesystem::path(Utf8ToWideLocal(user_prof_ini_path)).filename().wstring()));
     auto last_cfg_stamp = read_file_stamp(config_ini_path_);
     auto last_prof_stamp = read_file_stamp(game_profile_ini_path_);
+    auto last_user_prof_stamp = read_file_stamp(user_prof_ini_path);
     const GlobalConfig init_cfg = GetConfigSnapshot();
     auto_hot_reload_cached_.store(init_cfg.auto_hot_reload, std::memory_order_release);
     if (init_cfg.auto_hot_reload) {
@@ -978,7 +1083,8 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
             const std::wstring wrel(fni->FileName, wlen);
             const std::string rel = ToLowerAscii(WideToUtf8(wrel));
             if (kind == WatchKind::ConfigDir) {
-                if (rel == "spf.ini" || rel == "game_profile.ini") return true;
+                if (rel == "spf.ini" || rel == "game_profile.ini" ||
+                    (!user_prof_rel_lower.empty() && rel == user_prof_rel_lower)) return true;
             } else {
                 // Strictly ignore _SPF\ and any internal _* directory (spf.log / state.ini / .tmp)!
                 if (!rel.empty() && rel[0] != '_') {
@@ -1024,7 +1130,8 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
         const uint64_t now_ms = GetTickCount64();
         SpfLogger::Instance().FlushPendingToDisk(false);
 
-        if (ue_bridge_.IsReady() && ue_vtable_hooker_.HasFullLifecycleHooks()) {
+        // Report 10s telemetry window in BOTH event-driven AND fallback lifecycle modes!
+        if (ue_bridge_.IsReady()) {
             if (last_perf_report_ms == 0) {
                 last_perf_report_ms = now_ms;
                 prev_rep_hook_us = ue_vtable_hooker_.TotalHookUs();
@@ -1123,11 +1230,14 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
 
         // 3) Compute exact sleep timeout: INFINITE when idle (0% CPU, 0 wakes/sec, 0 GameThread heartbeats!)
         DWORD wait_ms = INFINITE;
-        const bool need_hf = NeedsHighFreqTick();
+        const uint32_t hf_iv = HighFreqIntervalMs();
+        const bool need_hf = (hf_iv != 0u) || NeedsHighFreqTick();
         const auto discovery_ms = discovery_interval_ms_.load(std::memory_order_acquire);
         if (need_hf) {
-            const uint32_t rem_ms = win32_input_.RequestGameThreadPumpThrottled(12u);
-            wait_ms = rem_ms > 0 ? rem_ms : 16u;
+            const uint32_t target_iv = (hf_iv != 0u) ? hf_iv : 16u;
+            const uint32_t throttle_iv = (target_iv <= 20u) ? 12u : (target_iv - 4u);
+            const uint32_t rem_ms = win32_input_.RequestGameThreadPumpThrottled(throttle_iv);
+            wait_ms = rem_ms > 0 ? rem_ms : target_iv;
         } else if (discovery_ms) {
             win32_input_.RequestGameThreadPump();
             wait_ms = discovery_ms;
@@ -1187,19 +1297,23 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
                 if (w.kind == WatchKind::ConfigDir) {
                     const auto cur_stamp = read_file_stamp(config_ini_path_);
                     const auto cur_prof_stamp = read_file_stamp(game_profile_ini_path_);
+                    const auto cur_user_prof_stamp = read_file_stamp(user_prof_ini_path);
                     std::pair<uint64_t, int64_t> self_stamp{0, 0};
                     {
                         std::lock_guard<std::mutex> slk(self_cfg_stamp_mu_);
                         self_stamp = self_cfg_stamp_;
                     }
                     const bool cfg_changed = (cur_stamp != last_cfg_stamp);
-                    const bool prof_changed = (cur_prof_stamp != last_prof_stamp);
+                    const bool prof_changed = (cur_prof_stamp != last_prof_stamp) ||
+                                              (cur_user_prof_stamp != last_user_prof_stamp);
                     if (cfg_changed || prof_changed) {
                         last_cfg_stamp = cur_stamp;
                         last_prof_stamp = cur_prof_stamp;
+                        last_user_prof_stamp = cur_user_prof_stamp;
                         const bool only_self_cfg_write =
                             cfg_changed && !prof_changed &&
-                            self_stamp.first != 0 && cur_stamp == self_stamp;
+                            ((self_stamp.first != 0 && cur_stamp == self_stamp) ||
+                             GetTickCount64() <= self_cfg_suppress_until_ms_.load(std::memory_order_acquire));
                         if (!only_self_cfg_write) {
                             watch_reload_due_ms = GetTickCount64() + 300u;
                         }
@@ -1511,6 +1625,13 @@ bool SpfRuntimeHost::SaveLiveMaterialEditsToCustomIni(
         in_place_imported ? "in-place imported Pak" : "custom slot/preset",
         ini_path.c_str(), draft.presets.size(), draft.slot_groups.size());
     ReloadAllMods();
+    if (ue_bridge_.IsReady() && initial_bind_pending_.exchange(false, std::memory_order_acq_rel)) {
+        ExprEvalContext bind_env;
+        bind_env.game_in_cutscene = ue_bridge_.IsInCutsceneCached();
+        ue_vtable_hooker_.RunInitialMeshBindOnce(
+            ue_bridge_, discovered_cdos_, ue_runtime_, store_, bind_env, GetTickCount64());
+        RefreshRuntimeWakeAndPointerStateLocked();
+    }
     RefreshMaterialInspectorSnapshotOnGameThread(comp_handle);
     mat_inspector_snap_.status_msg = in_place_imported
         ? ((en ? "Updated imported mod config: " : "已更新导入 Mod 配置: ") + draft.display_name)
@@ -1543,6 +1664,13 @@ bool SpfRuntimeHost::DeleteLiveMeshCustomIni(const std::string& asset_path, cons
         if (WriteTextFileAtomic(imp->source_path, serialized)) {
             live_mesh_drafts_.erase(ToLowerAscii(NormalizeUePath(asset_path)));
             ReloadAllMods();
+            if (ue_bridge_.IsReady() && initial_bind_pending_.exchange(false, std::memory_order_acq_rel)) {
+                ExprEvalContext bind_env;
+                bind_env.game_in_cutscene = ue_bridge_.IsInCutsceneCached();
+                ue_vtable_hooker_.RunInitialMeshBindOnce(
+                    ue_bridge_, discovered_cdos_, ue_runtime_, store_, bind_env, GetTickCount64());
+                RefreshRuntimeWakeAndPointerStateLocked();
+            }
             RefreshMaterialInspectorSnapshotOnGameThread(0);
             mat_inspector_snap_.status_msg = en
                 ? "Cleared slot & preset edits on imported mod"
@@ -1558,6 +1686,13 @@ bool SpfRuntimeHost::DeleteLiveMeshCustomIni(const std::string& asset_path, cons
     if (existed) {
         SpfLogger::Instance().Log(LogLevel::Info, "MAT", "Removed custom profile INI: %s", ini_path.c_str());
         ReloadAllMods();
+        if (ue_bridge_.IsReady() && initial_bind_pending_.exchange(false, std::memory_order_acq_rel)) {
+            ExprEvalContext bind_env;
+            bind_env.game_in_cutscene = ue_bridge_.IsInCutsceneCached();
+            ue_vtable_hooker_.RunInitialMeshBindOnce(
+                ue_bridge_, discovered_cdos_, ue_runtime_, store_, bind_env, GetTickCount64());
+            RefreshRuntimeWakeAndPointerStateLocked();
+        }
         RefreshMaterialInspectorSnapshotOnGameThread(0);
         mat_inspector_snap_.status_msg = (en ? "Removed custom slot config: " : "已移除自定义槽位配置: ") + mod_id;
         return true;
@@ -1826,6 +1961,22 @@ bool SpfRuntimeHost::ExportDiagnosticsSnapshotLocked() {
                   static_cast<unsigned long long>(ue_runtime_.TotalSectionHeals()));
     out += buf;
 
+    out += "\n[Game Profile]\n";
+    std::snprintf(buf, sizeof(buf),
+                  "  profile_version=%d file='%s' user_aliases=%zu translucent_parents=%zu morph_usage_bit_override=%u anti_fade_fields=%zu anti_fade_cvars=%zu anti_fade_mpcs=%zu hide_uid=%d hide_uid_rules=%zu\n",
+                  game_profile_.profile_version,
+                  game_profile_ini_path_.c_str(),
+                  game_profile_.character_names.size(),
+                  game_profile_.translucent_parents.size(),
+                  game_profile_.morph_usage_bit_override,
+                  game_profile_.anti_fade.field_rules.size(),
+                  game_profile_.anti_fade.cvars.size(),
+                  game_profile_.anti_fade.mpc_scalars.size(),
+                  config_.hide_uid ? 1 : 0,
+                  game_profile_.hide_uid.widget_rules.size());
+    out += buf;
+    out += ue_bridge_.BuildUpdateResilienceDiagnostics();
+
     const bool ok = WriteTextFileAtomic(dump_path, out);
     SpfLogger::Instance().Log(
         ok ? LogLevel::Info : LogLevel::Error, "DIAG",
@@ -1940,6 +2091,7 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
     const float scale = view.config.ui_scale;
     const float opacity = view.config.background_opacity;
     const bool prev_fade = view.config.disable_camera_fade;
+    const bool prev_hide_uid = view.config.hide_uid;
     const bool prev_mat_only = view.config.material_mods_only;
     const bool prev_sync_ui = view.config.sync_ui_preview_with_world;
     const std::string prev_lang = view.config.language;
@@ -1963,6 +2115,7 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
     const bool non_opacity_cfg_changed =
         (scale != view.config.ui_scale) ||
         (prev_fade != view.config.disable_camera_fade) ||
+        (prev_hide_uid != view.config.hide_uid) ||
         (prev_mat_only != view.config.material_mods_only) ||
         (prev_sync_ui != view.config.sync_ui_preview_with_world) ||
         (prev_lang != view.config.language);
@@ -2001,6 +2154,7 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
             config_.background_opacity = view.config.background_opacity;
         }
         if (prev_fade != view.config.disable_camera_fade) config_.disable_camera_fade = view.config.disable_camera_fade;
+        if (prev_hide_uid != view.config.hide_uid) config_.hide_uid = view.config.hide_uid;
         if (prev_mat_only != view.config.material_mods_only) config_.material_mods_only = view.config.material_mods_only;
         if (prev_sync_ui != view.config.sync_ui_preview_with_world) {
             config_.sync_ui_preview_with_world = view.config.sync_ui_preview_with_world;
@@ -2035,34 +2189,42 @@ void SpfRuntimeHost::SetPanelOpenFromUi(bool open) {
     SpfLogger::Instance().Log(LogLevel::Info, "UI", "Layered panel visibility set: open=%d", open ? 1 : 0);
 }
 
-bool SpfRuntimeHost::EnqueueRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers, bool* queued) {
+bool SpfRuntimeHost::EnqueueRawKeyEvent(
+    uint32_t vk, bool pressed, uint8_t modifiers, bool* queued, bool from_overlay) {
     if (queued) *queued = false;
-    if (!initialized_ || vk == 0 || vk >= 256) return false;
-    std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
-    const auto& cfg = config_;
-    const KeyBindingSpec cur{vk, modifiers, {}};
-    const bool is_force_asi = cfg.force_asi_panel_key.IsBound() && cur == cfg.force_asi_panel_key;
-    const bool is_toggle = SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.toggle_panel_key);
-    const bool is_pause = SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.toggle_global_pause_key);
-    const bool is_reload = SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.reload_controls_key);
-    const bool reserved = is_force_asi || is_toggle || is_pause || is_reload;
-    // Keep the matching key-up even if modifiers changed or the binding was edited while held.
-    if (!reserved && !store_.KeyConsumers(vk, pressed, modifiers) &&
-        !(vk == VK_ESCAPE && panel_.IsOpen()) && (pressed || !queued_key_down_[vk])) return false;
-    queued_key_down_[vk] = pressed;
-    queued_key_down_fast_[vk].store(pressed ? 1u : 0u, std::memory_order_relaxed);
+    if (!initialized_.load(std::memory_order_acquire) || vk == 0 || vk >= 256) return false;
+    // ZERO runtime_mutex_ acquisition inside Win32 SubclassWndProc / OverlayWndProc!
+    // Uses only the tiny leaf event_mutex_ so UE PumpMessages NEVER blocks on WorkerThread/GameThread work.
+    bool reserved = false;
+    bool swallow = false;
     {
         std::lock_guard<std::mutex> ev_lk(event_mutex_);
-        pending_raw_keys_.push_back({vk, pressed, modifiers});
+        const auto& fg = fast_global_keys_;
+        const KeyBindingSpec cur{vk, modifiers, {}};
+        const bool is_force_asi = fg.force_asi_panel_key.IsBound() && cur == fg.force_asi_panel_key;
+        const bool is_toggle = SpfInputRouter::OverlapsGlobalShortcut(cur, fg.toggle_panel_key);
+        const bool is_pause = SpfInputRouter::OverlapsGlobalShortcut(cur, fg.toggle_global_pause_key);
+        const bool is_reload = SpfInputRouter::OverlapsGlobalShortcut(cur, fg.reload_controls_key);
+        reserved = is_force_asi || is_toggle || is_pause || is_reload;
+        swallow = is_force_asi || is_toggle || is_pause || (is_reload && fg.swallow_reload_key);
+        const bool watched_mod_vk = (watched_vks_[vk].load(std::memory_order_relaxed) != 0);
+        // Keep the matching key-up even if modifiers changed or the binding was edited while held.
+        if (!reserved && !watched_mod_vk &&
+            !(vk == VK_ESCAPE && panel_.IsOpen()) && (pressed || !queued_key_down_[vk])) {
+            return false;
+        }
+        queued_key_down_[vk] = pressed;
+        queued_key_down_fast_[vk].store(pressed ? 1u : 0u, std::memory_order_relaxed);
+        pending_raw_keys_.push_back({vk, pressed, modifiers, from_overlay});
     }
     if (queued) *queued = true;
     if (pressed && reserved) {
         SpfLogger::Instance().Log(
             LogLevel::Info, "INPUT",
             "Global hotkey pressed: vk=0x%02X mods=0x%02X (swallow=%d)",
-            vk, modifiers, (is_force_asi || is_toggle || is_pause || (is_reload && cfg.swallow_reload_key)) ? 1 : 0);
+            vk, modifiers, swallow ? 1 : 0);
     }
-    return is_force_asi || is_toggle || is_pause || (is_reload && cfg.swallow_reload_key);
+    return swallow;
 }
 
 void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
@@ -2100,7 +2262,55 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
     bool did_initial_bind = false;
     ExprEvalContext live_env = env_ctx;
     if (ue_bridge_.IsReady()) {
+        // Drain any child attachment destructions / PPABP restores deferred from inside OnRegister/SetSkinnedAssetAndUpdate.
+        ue_runtime_.DrainDeferredLifecycleCleanups();
         live_env.game_in_cutscene = live_env.game_in_cutscene || ue_bridge_.IsInCutsceneCached();
+
+        // Drain deferred map-transition & cutscene context work OUTSIDE UE's ClientRestart/SetViewTarget hooks!
+        const bool did_deferred_map = pending_map_transition_.exchange(false, std::memory_order_acq_rel);
+        if (did_deferred_map) {
+            ue_bridge_.PurgeStaleCaches();
+            last_periodic_purge_ms_ = now_ms;
+            last_antifade_reassert_ms_ = 0;
+            last_hide_uid_reassert_ms_ = 0;
+            ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused(), true);
+            ue_runtime_.ApplyHideUid(config_.hide_uid, true);
+            ui_orchestrator_.OnMapTransition(store_, config_, ue_runtime_.CollectEntityCounts(), live_env);
+        }
+        if (pending_cutscene_resync_.exchange(false, std::memory_order_acq_rel)) {
+            const bool new_cut = pending_cutscene_val_.load(std::memory_order_acquire);
+            if (new_cut != prev_in_cutscene_) {
+                prev_in_cutscene_ = new_cut;
+                live_env.game_in_cutscene = new_cut;
+                ue_runtime_.ResyncAllComponents(store_, live_env, true);
+                if (!new_cut && !did_deferred_map) {
+                    ReassertCameraAntiFadeIfEnabled(true);
+                    ReassertHideUidIfEnabled(false, true);
+                }
+                if (ui_orchestrator_.HasAnyActiveOverlay()) {
+                    ui_orchestrator_.TickDynamicVisibility(store_, live_env);
+                }
+                BumpUiRevision();
+                if (panel_.IsOpen()) overlay_window_.Wake();
+                SpfLogger::Instance().Log(
+                    LogLevel::Info, "UE54",
+                    "Event-driven cutscene state changed: in_cutscene=%d (resynced %zu components)",
+                    new_cut ? 1 : 0, ue_runtime_.RegisteredComponentCount());
+            }
+        }
+        // Advance time-sliced Hide UID GUObjectArray sweep smoothly (<= 500us/tick -> ZERO map-load frame drops!)
+        if (!did_deferred_map && config_.hide_uid && ue_bridge_.HasPendingHideUidSweep()) {
+            ue_runtime_.ReassertHideUid(false);
+        }
+        // Periodic lightweight open-world cache hygiene (every 90s when cache entries grow without map changes)
+        if (last_periodic_purge_ms_ == 0) {
+            last_periodic_purge_ms_ = now_ms;
+        } else if (now_ms >= last_periodic_purge_ms_ + 90000u) {
+            last_periodic_purge_ms_ = now_ms;
+            if (ue_bridge_.TrackedCacheEntryCount() > 512u) {
+                ue_bridge_.PurgeStaleCaches();
+            }
+        }
 
         // Lifecycle callbacks bind synchronously. Startup, reload and missed events
         // use a bounded pass driven by the worker only until the cursor catches up.
@@ -2112,6 +2322,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 ui_orchestrator_.OnGenerationPublished(store_, config_, ue_runtime_.CollectEntityCounts(), live_env);
             }
             ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
+            ue_runtime_.ApplyHideUid(config_.hide_uid, true);
             bool in_cutscene = false;
             void* player_pawn = nullptr;
             ue_bridge_.QueryLiveGameContext(in_cutscene, player_pawn, true);
@@ -2144,7 +2355,9 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
             if (map_changed) {
                 ue_bridge_.PurgeStaleCaches();
                 last_antifade_reassert_ms_ = 0;
-                ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
+                last_hide_uid_reassert_ms_ = 0;
+                ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused(), true);
+                ue_runtime_.ApplyHideUid(config_.hide_uid, true);
                 ui_orchestrator_.OnMapTransition(store_, config_, ue_runtime_.CollectEntityCounts(), live_env);
             }
             if (live_env.game_in_cutscene != prev_in_cutscene_) {
@@ -2152,6 +2365,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 ue_runtime_.ResyncAllComponents(store_, live_env);
                 if (!live_env.game_in_cutscene) {
                     ReassertCameraAntiFadeIfEnabled(true);
+                    ReassertHideUidIfEnabled(false, true);
                 }
             }
             const size_t prev_tracked = ue_vtable_hooker_.TrackedLiveComponentCount();
@@ -2202,6 +2416,12 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
         if (post_bind_verify_ready_.exchange(false, std::memory_order_acq_rel)) {
             ue_vtable_hooker_.PruneDeadTrackedComponents(ue_bridge_, ue_runtime_);
             calibrate(false);
+            const bool bypass_uid_throttle = uid_post_bind_bypass_throttle_.exchange(false, std::memory_order_acq_rel);
+            const bool want_reassert = pending_reassert_antifade_uid_.exchange(false, std::memory_order_acq_rel);
+            if (want_reassert) {
+                ReassertCameraAntiFadeIfEnabled(false);
+            }
+            ReassertHideUidIfEnabled(false, bypass_uid_throttle);
             // Skip managed section polling completely once native C++ ShowMaterialSection detour is active!
             if (!ue_vtable_hooker_.HasNativeShowMaterialSectionHook()) {
                 ue_runtime_.VerifyAndHealSectionVisibility(store_, live_env, now_ms);
@@ -2215,9 +2435,10 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
 
     const uint64_t discovery_us = elapsed_us(lock_acquired);
     const auto anim_start = std::chrono::steady_clock::now();
+    const auto* bound_mods_ptr = ue_bridge_.IsReady() ? &ue_runtime_.BoundModIdsFast() : nullptr;
     const bool has_bound_pointer = ue_runtime_.HasBoundPointerConsumer(store_);
-    const bool has_curve_anim = store_.AnyActiveCurveAnimation();
-    const bool has_active_springs = store_.AnyActiveSpringOrInteract();
+    const bool has_curve_anim = store_.AnyActiveCurveAnimation(bound_mods_ptr, &live_env);
+    const bool has_active_springs = store_.AnyActiveSpringOrInteract(bound_mods_ptr);
     const bool has_transitions = ue_runtime_.Transitions().ActiveCount() > 0;
     win32_input_.SetPointerTrackingEnabled(has_bound_pointer);
     win32_input_.SetPointerCursorRequirement(
@@ -2252,40 +2473,49 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
         if (has_transitions) {
             ue_runtime_.StepFrame(live_env.game_dt);
         }
+        if (!store_.IsGlobalPaused() && ue_runtime_.HasActiveNiagaraGroundTraces()) {
+            ue_runtime_.StepNiagaraGroundTraces(live_env.game_dt);
+        }
     }
-    if (!store_.IsGlobalPaused() && store_.HasContinuousMpcOverrides()) {
+    if (!store_.IsGlobalPaused() && store_.HasActiveContinuousMpcOverrides(live_env)) {
         ue_runtime_.SyncMpcOverrides(store_, live_env, true);
     }
     if (!frame_cmds.empty()) {
-        std::vector<RuntimeCommand> apply_frame_cmds = frame_cmds;
+        bool has_meta_cmds = false;
         for (const auto& cmd : frame_cmds) {
-            if (cmd.kind == RuntimeCommand::Kind::ToggleUiWidget) {
-                ui_orchestrator_.ToggleOverlay(cmd.mod_id, cmd.target_id, store_, live_env);
-            } else if (cmd.kind == RuntimeCommand::Kind::PlayAnim) {
-                store_.SetAnimationPlaying(cmd.mod_id, cmd.target_id, true, false, &apply_frame_cmds, cmd.source);
-            } else if (cmd.kind == RuntimeCommand::Kind::PauseAnim) {
-                store_.SetAnimationPlaying(cmd.mod_id, cmd.target_id, false, false, &apply_frame_cmds, cmd.source);
-            } else if (cmd.kind == RuntimeCommand::Kind::StopAnim) {
-                store_.SetAnimationPlaying(cmd.mod_id, cmd.target_id, false, true, &apply_frame_cmds, cmd.source);
+            if (cmd.kind == RuntimeCommand::Kind::ToggleUiWidget ||
+                cmd.kind == RuntimeCommand::Kind::PlayAnim ||
+                cmd.kind == RuntimeCommand::Kind::PauseAnim ||
+                cmd.kind == RuntimeCommand::Kind::StopAnim) {
+                has_meta_cmds = true;
+                break;
             }
         }
-        ue_runtime_.ApplyCommands(apply_frame_cmds, store_, live_env);
+        if (!has_meta_cmds) {
+            ue_runtime_.ApplyCommands(frame_cmds, store_, live_env);
+        } else {
+            std::vector<RuntimeCommand> apply_frame_cmds = frame_cmds;
+            for (const auto& cmd : frame_cmds) {
+                if (cmd.kind == RuntimeCommand::Kind::ToggleUiWidget) {
+                    ui_orchestrator_.ToggleOverlay(cmd.mod_id, cmd.target_id, store_, live_env);
+                } else if (cmd.kind == RuntimeCommand::Kind::PlayAnim) {
+                    store_.SetAnimationPlaying(cmd.mod_id, cmd.target_id, true, false, &apply_frame_cmds, cmd.source);
+                } else if (cmd.kind == RuntimeCommand::Kind::PauseAnim) {
+                    store_.SetAnimationPlaying(cmd.mod_id, cmd.target_id, false, false, &apply_frame_cmds, cmd.source);
+                } else if (cmd.kind == RuntimeCommand::Kind::StopAnim) {
+                    store_.SetAnimationPlaying(cmd.mod_id, cmd.target_id, false, true, &apply_frame_cmds, cmd.source);
+                }
+            }
+            ue_runtime_.ApplyCommands(apply_frame_cmds, store_, live_env);
+        }
     }
     if (ui_orchestrator_.HasAnyActiveOverlay()) {
         ui_orchestrator_.TickDynamicVisibility(store_, live_env);
     }
 
-    // Only keep worker awake at 60Hz while a curve animation, dissolve transition, spring, drag, or continuous MPC is active!
-    // (disable_camera_fade is static/event-driven via MPC cache + map/pause/config transitions -> 0Hz idle sleep!)
-    const bool want_hf = store_.AnyActiveCurveAnimation() ||
-                         store_.AnyActiveSpringOrInteract() ||
-                         ue_runtime_.Transitions().ActiveCount() > 0 ||
-                         ue_runtime_.IsPointerDragging() ||
-                         (!store_.IsGlobalPaused() && store_.HasContinuousMpcOverrides());
-    const bool prev_hf = high_freq_tick_.exchange(want_hf, std::memory_order_acq_rel);
-    if (want_hf && !prev_hf) {
-        WakeWorker();
-    }
+    // Only keep worker awake at 60Hz for curves/dissolves/springs/drag/continuous MPC,
+    // or at low-rate 20Hz (50ms) when ONLY Niagara ground-trace attachments are active (0Hz INFINITE sleep when idle!).
+    RefreshRuntimeWakeAndPointerStateLocked();
 
     const uint64_t anim_us = elapsed_us(anim_start);
 
@@ -2299,7 +2529,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
 
     const auto key_start = std::chrono::steady_clock::now();
     for (const auto& rk : raw_keys) {
-        OnRawKeyEvent(rk.vk, rk.pressed, rk.modifiers, live_env);
+        OnRawKeyEvent(rk.vk, rk.pressed, rk.modifiers, live_env, rk.from_overlay);
     }
     const uint64_t key_us = elapsed_us(key_start);
 
@@ -2472,8 +2702,12 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 ue_vtable_hooker_.RebuildModTargetWhitelist(store_, ue_runtime_);
                 ue_runtime_.ResyncAllComponents(store_, live_env);
                 last_antifade_reassert_ms_ = 0;
-                ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
+                ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused(), true);
+                if (!store_.IsGlobalPaused() && !config_.disable_camera_fade && store_.HasMpcOverrides()) {
+                    ue_runtime_.SyncMpcOverrides(store_, live_env, false);
+                }
                 ui_orchestrator_.OnGlobalPauseChanged(store_.IsGlobalPaused(), store_, live_env);
+                RefreshRuntimeWakeAndPointerStateLocked();
                 break;
             case UiPanelEvent::Kind::SetKeyOverride:
                 state_changed |= store_.SetKeyOverride(ev.mod_id, ev.binding_id, ev.new_key);
@@ -2481,6 +2715,9 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 break;
             case UiPanelEvent::Kind::SaveGlobalConfig: {
                 const bool prev_mat_mods_only = ue_runtime_.MaterialModsOnly();
+                const bool prev_sync_ui = ue_runtime_.Config().sync_ui_preview_with_world;
+                const bool prev_disable_fade = ue_runtime_.Config().disable_camera_fade;
+                const bool prev_hide_uid = ue_runtime_.Config().hide_uid;
                 SaveGlobalConfigAndSuppressWatchLocked();
                 auto_hot_reload_cached_.store(config_.auto_hot_reload, std::memory_order_release);
                 SpfLogger::Instance().SetLevel(ParseLogLevel(config_.log_level));
@@ -2490,13 +2727,27 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 if (prev_mat_mods_only != config_.material_mods_only) {
                     if (!config_.material_mods_only && store_.HasGlobalMaterialRules()) {
                         ue_vtable_hooker_.ScheduleCatchUpSweep();
+                        initial_bind_pending_.store(true, std::memory_order_release);
+                        win32_input_.RequestGameThreadPump();
                         WakeWorker();
                     }
                     ue_runtime_.ResyncAllComponents(store_, live_env);
+                } else if (prev_sync_ui != config_.sync_ui_preview_with_world) {
+                    ue_runtime_.ResyncAllComponents(store_, live_env);
                 }
                 RebuildWatchedVkTable();
-                last_antifade_reassert_ms_ = 0;
-                ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
+                if (prev_disable_fade != config_.disable_camera_fade) {
+                    last_antifade_reassert_ms_ = 0;
+                    ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused(), true);
+                    if (!config_.disable_camera_fade && !store_.IsGlobalPaused() && store_.HasMpcOverrides()) {
+                        ue_runtime_.SyncMpcOverrides(store_, live_env, false);
+                    }
+                }
+                if (prev_hide_uid != config_.hide_uid) {
+                    last_hide_uid_reassert_ms_ = 0;
+                    ue_runtime_.ApplyHideUid(config_.hide_uid, config_.hide_uid);
+                }
+                RefreshRuntimeWakeAndPointerStateLocked();
                 break;
             }
             case UiPanelEvent::Kind::ToggleNativeUmgWidget:
@@ -2871,15 +3122,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
         ue_runtime_.ApplyCommands(apply_cmds, store_, live_env);
     }
     if (state_changed) MarkStateDirty(1000u);
-    const bool post_hf = store_.AnyActiveCurveAnimation() ||
-                         store_.AnyActiveSpringOrInteract() ||
-                         ue_runtime_.Transitions().ActiveCount() > 0 ||
-                         ue_runtime_.IsPointerDragging() ||
-                         (!store_.IsGlobalPaused() && store_.HasContinuousMpcOverrides());
-    const bool prev_post_hf = high_freq_tick_.exchange(post_hf, std::memory_order_acq_rel);
-    if (post_hf && !prev_post_hf) {
-        WakeWorker();
-    }
+    RefreshRuntimeWakeAndPointerStateLocked();
     BumpUiRevision();
     if (panel_.IsOpen()) {
         last_anim_ui_refresh_ms_ = now_ms;
@@ -2889,7 +3132,8 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
     record_perf_sample();
 }
 
-bool SpfRuntimeHost::OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers, const ExprEvalContext& env_ctx) {
+bool SpfRuntimeHost::OnRawKeyEvent(
+    uint32_t vk, bool pressed, uint8_t modifiers, const ExprEvalContext& env_ctx, bool allow_unfocused_global) {
     std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
     // Allow ESC to close the active ASI panel cleanly when not using UMG as main panel and not typing in an input box.
     if (pressed && vk == VK_ESCAPE && !IsUsingUmgAsMainPanel() &&
@@ -2920,16 +3164,15 @@ bool SpfRuntimeHost::OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers,
         void* pawn = nullptr;
         ue_bridge_.QueryLiveGameContext(in_cut, pawn);
         if (ue_bridge_.ConsumeMapContextChanged()) {
-            ue_bridge_.PurgeStaleCaches();
-            last_antifade_reassert_ms_ = 0;
-            ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
-            ui_orchestrator_.OnMapTransition(store_, config_, ue_runtime_.CollectEntityCounts(), env_ctx);
+            // Defer map-transition sweep to post-tick pump so hotkey response stays <1ms!
+            pending_map_transition_.store(true, std::memory_order_release);
+            win32_input_.RequestGameThreadPump();
         }
         if (ue_bridge_.ConsumePlayerPawnChanged()) {
             ue_vtable_hooker_.RefreshPlayerPawnOwnership(ue_bridge_, ue_runtime_);
-            ReassertCameraAntiFadeIfEnabled(false);
+            pending_reassert_antifade_uid_.store(true, std::memory_order_release);
+            SchedulePostBindVerify(150u, 1);
         }
-        ReassertCameraAntiFadeIfEnabled(false);
         counts = ue_runtime_.CollectEntityCounts();
         on_screen_filtered = ue_runtime_.CollectOnScreenActiveModIds(active, preferred_world, &off_screen_mods);
         if (!on_screen_filtered) {
@@ -2962,7 +3205,8 @@ bool SpfRuntimeHost::OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers,
             RefreshMaterialInspectorSnapshotOnGameThread(mat_inspector_snap_.inspected_component, focus.selected_mod_id);
         }
     };
-    const auto res = input_router_.OnKeyEvent(vk, pressed, modifiers, store_, env_ctx, active_filter_ptr, &preferred_world);
+    const auto res = input_router_.OnKeyEvent(
+        vk, pressed, modifiers, store_, env_ctx, active_filter_ptr, &preferred_world, allow_unfocused_global);
     if (res.force_asi_panel_requested) {
         panel_.ToggleOpen();
         input_router_.SetPanelOpen(panel_.IsOpen());
@@ -2990,10 +3234,11 @@ bool SpfRuntimeHost::OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers,
         }
     }
     if (res.reload_controls_requested) {
-        if (!config_.swallow_reload_key && overlay_window_.IsRunning()) {
-            // Let Aurora 2.4.0 finish Pak swap first, then hot-reload spf.ini + mod.ini + meshes cleanly!
-            ScheduleDeferredReload(250);
-            SpfLogger::Instance().Log(LogLevel::Info, "MOD", "Reload key passed through; scheduled SPF hot-reload in 250ms");
+        if (overlay_window_.IsRunning()) {
+            // Always compile off-thread on WorkerThread (250ms delay when passing through to Aurora, 30ms when swallowed!)
+            const uint32_t delay_ms = config_.swallow_reload_key ? 30u : 250u;
+            ScheduleDeferredReload(delay_ms);
+            SpfLogger::Instance().Log(LogLevel::Info, "MOD", "Scheduled async SPF hot-reload in %ums", delay_ms);
         } else {
             const auto rep = ReloadConfigAndMods();
             SpfLogger::Instance().Log(LogLevel::Info, "MOD", "Hot-reloaded generation #%llu (loaded=%zu failed=%zu)",
@@ -3005,8 +3250,12 @@ bool SpfRuntimeHost::OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers,
         ue_vtable_hooker_.RebuildModTargetWhitelist(store_, ue_runtime_);
         ue_runtime_.ResyncAllComponents(store_, env_ctx);
         last_antifade_reassert_ms_ = 0;
-        ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
+        ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused(), true);
+        if (!store_.IsGlobalPaused() && !config_.disable_camera_fade && store_.HasMpcOverrides()) {
+            ue_runtime_.SyncMpcOverrides(store_, env_ctx, false);
+        }
         ui_orchestrator_.OnGlobalPauseChanged(store_.IsGlobalPaused(), store_, env_ctx);
+        RefreshRuntimeWakeAndPointerStateLocked();
         BumpUiRevision();
         overlay_window_.Wake();
         SpfLogger::Instance().Log(LogLevel::Info, "HOST", "Global pause toggled: paused=%d",
@@ -3051,7 +3300,9 @@ bool SpfRuntimeHost::OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers,
                 } else if (cmd.kind == RuntimeCommand::Kind::StopAnim) {
                     store_.SetAnimationPlaying(cmd.mod_id, cmd.target_id, false, true, &apply_cmds, cmd.source);
                 }
-                ui_orchestrator_.NotifyStateChanged(cmd.mod_id, store_, counts, env_ctx);
+                if (ui_orchestrator_.HasAnyActiveOverlay() || ui_orchestrator_.IsShellOpen()) {
+                    ui_orchestrator_.NotifyStateChanged(cmd.mod_id, store_, counts, env_ctx);
+                }
             }
         }
         if (touched_logic_mod) {
@@ -3059,15 +3310,7 @@ bool SpfRuntimeHost::OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers,
         }
         ue_runtime_.ApplyCommands(apply_cmds, store_, env_ctx);
         MarkStateDirty(1000u);
-        const bool post_hf = store_.AnyActiveCurveAnimation() ||
-                             store_.AnyActiveSpringOrInteract() ||
-                             ue_runtime_.Transitions().ActiveCount() > 0 ||
-                             ue_runtime_.IsPointerDragging() ||
-                             (!store_.IsGlobalPaused() && store_.HasContinuousMpcOverrides());
-        const bool prev_post_hf = high_freq_tick_.exchange(post_hf, std::memory_order_acq_rel);
-        if (post_hf && !prev_post_hf) {
-            WakeWorker();
-        }
+        RefreshRuntimeWakeAndPointerStateLocked();
         BumpUiRevision();
         if (panel_.IsOpen()) overlay_window_.Wake();
     } else if (character_key && pressed && !res.consumed) {
@@ -3123,76 +3366,105 @@ struct SpfExternalUeSymbols {
 extern "C" {
 
 __declspec(dllexport) const char* SpfGetVersion() {
-    return "SPF 0.3.0 (UE 5.4 Live Reflection Bridge + UMG Orchestrator + Native Physics)";
+    return "SPF 1.0.0 (UE 5.4 Live Reflection Bridge + UMG Orchestrator + Native Physics)";
 }
 
 __declspec(dllexport) bool SpfBindUeSymbols(const SpfExternalUeSymbols* syms) {
-    if (!syms || syms->struct_size < sizeof(SpfExternalUeSymbols) || !spf::g_host) return false;
-    spf::Ue54SymbolTable tbl;
-    tbl.module_base = syms->module_base;
-    tbl.gobjects = syms->gobjects;
-    tbl.gnames = syms->gnames;
-    tbl.gworld_ptr = syms->gworld_ptr;
-    tbl.gengine_ptr = syms->gengine_ptr;
-    tbl.process_event = syms->process_event;
-    tbl.static_find_object = syms->static_find_object;
-    tbl.static_load_object = syms->static_load_object;
-    return spf::g_host->BindUeSymbols(tbl);
+    try {
+        spf::SpfRuntimeHost* host = spf::g_host.load(std::memory_order_acquire);
+        if (!syms || syms->struct_size < sizeof(SpfExternalUeSymbols) || !host) return false;
+        spf::Ue54SymbolTable tbl;
+        tbl.module_base = syms->module_base;
+        tbl.gobjects = syms->gobjects;
+        tbl.gnames = syms->gnames;
+        tbl.gworld_ptr = syms->gworld_ptr;
+        tbl.gengine_ptr = syms->gengine_ptr;
+        tbl.process_event = syms->process_event;
+        tbl.static_find_object = syms->static_find_object;
+        tbl.static_load_object = syms->static_load_object;
+        return host->BindUeSymbols(tbl);
+    } catch (...) {
+        return false;
+    }
 }
 
 __declspec(dllexport) bool SpfAttachGameWindow(HWND hwnd) {
-    if (!spf::g_host) return false;
-    return spf::g_host->AttachGameWindow(hwnd);
+    try {
+        spf::SpfRuntimeHost* host = spf::g_host.load(std::memory_order_acquire);
+        if (!host) return false;
+        return host->AttachGameWindow(hwnd);
+    } catch (...) {
+        return false;
+    }
 }
 
 __declspec(dllexport) bool SpfOnPreProcessEvent(void* uobj, void* ufunc, void* params) {
-    if (!spf::g_host) return false;
-    return spf::g_host->OnPreProcessEvent(uobj, ufunc, params);
+    try {
+        spf::SpfRuntimeHost* host = spf::g_host.load(std::memory_order_acquire);
+        if (!host) return false;
+        return host->OnPreProcessEvent(uobj, ufunc, params);
+    } catch (...) {
+        return false;
+    }
 }
 
 __declspec(dllexport) void SpfOnPostProcessEvent(void* uobj, void* ufunc, void* params) {
-    if (!spf::g_host) return;
-    spf::g_host->OnPostProcessEvent(uobj, ufunc, params);
+    try {
+        spf::SpfRuntimeHost* host = spf::g_host.load(std::memory_order_acquire);
+        if (!host) return;
+        host->OnPostProcessEvent(uobj, ufunc, params);
+    } catch (...) {
+    }
+}
+
+// Clean pre-FreeLibrary teardown export (runs outside Windows Loader Lock so threads join & COM/D3D11 release cleanly!).
+__declspec(dllexport) void SpfShutdown() {
+    try {
+        if (spf::g_explicit_shutdown_done.exchange(true, std::memory_order_acq_rel)) return;
+        spf::g_shutdown_requested.store(true, std::memory_order_release);
+        if (spf::SpfRuntimeHost* host = spf::g_host.load(std::memory_order_acquire)) {
+            host->SignalShutdown();
+        }
+        if (spf::g_bootstrap_thread) {
+            const DWORD wr = WaitForSingleObject(spf::g_bootstrap_thread, 4000);
+            CloseHandle(spf::g_bootstrap_thread);
+            spf::g_bootstrap_thread = nullptr;
+            if (wr != WAIT_OBJECT_0) return;
+        }
+        if (spf::SpfRuntimeHost* host = spf::g_host.exchange(nullptr, std::memory_order_acq_rel)) {
+            host->Shutdown(false);
+            delete host;
+        }
+    } catch (...) {
+    }
 }
 
 } // extern "C"
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        // Zero STL/heap allocations under Windows Loader Lock: pure stack wchar_t path extraction!
         wchar_t mod_path[MAX_PATH]{};
-        if (GetModuleFileNameW(hModule, mod_path, MAX_PATH) > 0) {
-            std::filesystem::path dir = std::filesystem::path(mod_path).parent_path();
-            spf::g_plugin_dir_utf8 = spf::WideToUtf8(dir.wstring());
+        const DWORD n = GetModuleFileNameW(hModule, mod_path, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            wchar_t* slash = wcsrchr(mod_path, L'\\');
+            wchar_t* fslash = wcsrchr(mod_path, L'/');
+            if (fslash && (!slash || fslash > slash)) slash = fslash;
+            if (slash) *slash = L'\0';
+            wcsncpy_s(spf::g_plugin_dir_wide, MAX_PATH, mod_path, _TRUNCATE);
             spf::g_shutdown_requested.store(false, std::memory_order_release);
-            // Spawn bootstrap worker thread so NO file I/O or hook setup runs under Windows Loader Lock!
+            spf::g_explicit_shutdown_done.store(false, std::memory_order_release);
+            // Spawn bootstrap worker thread so NO file I/O, STL alloc, or hook setup runs under Windows Loader Lock!
             spf::g_bootstrap_thread = CreateThread(nullptr, 0, &spf::BootstrapWorkerThread, nullptr, 0, nullptr);
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        // CRITICAL (Windows Loader Lock): NEVER WaitForSingleObject on threads, acquire mutexes, destroy COM/D3D11,
+        // or delete g_host under DLL_PROCESS_DETACH! Loaders that support clean unload should call SpfShutdown()
+        // beforehand; otherwise only signal shutdown atomics/events so neither FreeLibrary nor process exit can deadlock.
         spf::g_shutdown_requested.store(true, std::memory_order_release);
-        if (spf::g_host) {
-            spf::g_host->SignalShutdown();
-        }
-        // CRITICAL (Windows Loader Lock): When lpReserved != nullptr, the OS is terminating the process and
-        // has already killed worker/UI threads (possibly mid-lock). NEVER wait on threads, acquire mutexes,
-        // call UE ProcessEvent, or delete heap objects under Loader Lock!
-        if (lpReserved != nullptr) {
-            return TRUE;
-        }
-        if (spf::g_bootstrap_thread) {
-            const DWORD wr = WaitForSingleObject(spf::g_bootstrap_thread, 2000);
-            CloseHandle(spf::g_bootstrap_thread);
-            spf::g_bootstrap_thread = nullptr;
-            if (wr != WAIT_OBJECT_0) {
-                // Worker did not exit cleanly; avoid UAF from deleting g_host while worker still holds it.
-                return TRUE;
-            }
-        }
-        if (spf::g_host) {
-            // Never invoke UE ProcessEvent under DLL_PROCESS_DETACH (allow_ue_calls=false).
-            spf::g_host->Shutdown(false);
-            delete spf::g_host;
-            spf::g_host = nullptr;
+        if (spf::SpfRuntimeHost* host = spf::g_host.load(std::memory_order_acquire)) {
+            host->SignalShutdown();
         }
     }
     return TRUE;

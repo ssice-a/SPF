@@ -39,16 +39,16 @@ public:
     SpfInputRouter() = default;
     SpfInputRouter(const SpfInputRouter& o)
         : cfg_(o.cfg_),
-          focused_(o.focused_),
+          focused_(o.focused_.load(std::memory_order_acquire)),
           panel_open_(o.panel_open_.load(std::memory_order_acquire)),
-          text_input_active_(o.text_input_active_),
+          text_input_active_(o.text_input_active_.load(std::memory_order_acquire)),
           key_down_(o.key_down_) {}
     SpfInputRouter& operator=(const SpfInputRouter& o) {
         if (this != &o) {
             cfg_ = o.cfg_;
-            focused_ = o.focused_;
+            focused_.store(o.focused_.load(std::memory_order_acquire), std::memory_order_release);
             panel_open_.store(o.panel_open_.load(std::memory_order_acquire), std::memory_order_release);
-            text_input_active_ = o.text_input_active_;
+            text_input_active_.store(o.text_input_active_.load(std::memory_order_acquire), std::memory_order_release);
             key_down_ = o.key_down_;
         }
         return *this;
@@ -58,9 +58,9 @@ public:
     void SetWindowFocused(bool focused);
     void SetPanelOpen(bool open);
     void SetTextInputActive(bool active);
-    bool IsWindowFocused() const { return focused_; }
+    bool IsWindowFocused() const { return focused_.load(std::memory_order_acquire); }
     bool IsPanelOpen() const { return panel_open_.load(std::memory_order_acquire); }
-    bool IsTextInputActive() const { return text_input_active_; }
+    bool IsTextInputActive() const { return text_input_active_.load(std::memory_order_acquire); }
 
     // Process a physical key transition (vk = Win32 VK_*, pressed = true on down, false on up).
     // active_mod_ids limits character-mod hotkeys to mods present/rendered in current scene;
@@ -72,7 +72,8 @@ public:
         SpfStateStore& store,
         const ExprEvalContext& env_ctx,
         const std::unordered_set<std::string>* active_mod_ids = nullptr,
-        const std::unordered_set<std::string>* preferred_world_mod_ids = nullptr);
+        const std::unordered_set<std::string>* preferred_world_mod_ids = nullptr,
+        bool allow_unfocused_global = false);
 
     // Unified global shortcut overlap rule (mirrors EFF EiemShortcutOverlapsGlobal):
     //   - Unmodified global key reserves the entire VK across all modifiers
@@ -83,9 +84,9 @@ public:
 
 private:
     GlobalConfig cfg_ = GlobalConfig::Defaults();
-    bool focused_ = true;
+    std::atomic<bool> focused_{true};
     std::atomic<bool> panel_open_{false};
-    bool text_input_active_ = false;
+    std::atomic<bool> text_input_active_{false};
     std::array<uint8_t, 256> key_down_{};
 };
 

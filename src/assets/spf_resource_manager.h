@@ -71,12 +71,21 @@ public:
     SpfResourceManager& operator=(const SpfResourceManager&) = delete;
 
     void SetAssetsRootDir(const std::string& assets_root_dir);
-    void SetGpuUploader(IGpuTextureUploader* uploader) { gpu_uploader_ = uploader; }
+    void SetGpuUploader(IGpuTextureUploader* uploader) {
+        std::lock_guard<std::mutex> lk(mu_);
+        gpu_uploader_ = uploader;
+    }
 
     // When enabled, AcquireIcon() NEVER performs disk/WIC/GPU I/O on cache miss; it queues the icon
     // for FlushPendingLoads(), which runs on the UI thread AFTER runtime_mutex_ is released.
-    void SetDeferredLoadMode(bool enabled) { deferred_load_mode_ = enabled; }
-    bool IsDeferredLoadMode() const { return deferred_load_mode_; }
+    void SetDeferredLoadMode(bool enabled) {
+        std::lock_guard<std::mutex> lk(mu_);
+        deferred_load_mode_ = enabled;
+    }
+    bool IsDeferredLoadMode() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return deferred_load_mode_;
+    }
     size_t PendingLoadCount() const {
         std::lock_guard<std::mutex> lk(mu_);
         return pending_loads_.size();

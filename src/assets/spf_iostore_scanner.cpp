@@ -921,7 +921,7 @@ std::string GenerateSpfModIniFromArchive(
             out += "[AttachVfx" + std::to_string(i) + "]\n";
             if (is_effect_only) {
                 out += "scope=global\n";
-                out += "mesh.match=*Hero*, *Rosy*, *Alf*\n";
+                out += "mesh.match=*Hero*\n";
             }
             out += "label=" + base + "\n";
             out += "mount_bone=pelvis\n";

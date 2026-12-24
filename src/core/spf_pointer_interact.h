@@ -55,7 +55,8 @@ struct ImplicitSpring1D {
         const double h = std::clamp(dt, 0.0, 0.05);
         if (h <= 1e-7) return value;
         const double k = std::max(0.0, stiffness);
-        const double c = std::max(0.0, damping);
+        // Enforce tiny minimum damping when stiffness > 0 so an undamped spring cannot oscillate at 60Hz forever!
+        const double c = (k > 0.0 && damping <= 0.0) ? 1e-3 : std::max(0.0, damping);
         const double denom = 1.0 + h * c + h * h * k;
         if (denom > 1e-12) {
             const double next_v = (velocity - h * k * (value - target)) / denom;
@@ -72,6 +73,11 @@ struct ImplicitSpring1D {
         if (has_max && value > max_v) {
             value = max_v;
             if (velocity > 0.0) velocity = 0.0;
+        }
+        // Rest-snap deadband matching AnyActiveSpringOrInteract() so settled springs cleanly reach 0Hz idle!
+        if (std::fabs(value - target) <= 1e-4 && std::fabs(velocity) <= 1e-4) {
+            value = target;
+            velocity = 0.0;
         }
         return value;
     }

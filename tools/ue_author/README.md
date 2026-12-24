@@ -14,8 +14,8 @@
 作者可以把节点复制到已有的角色动画图，合并原后处理，也可以把自己有权使用的编辑器骨架迁入本工程后生成一份新蓝图。先关闭这个模板工程的编辑器，从本目录运行 PowerShell。默认只校验示例。
 
 ```powershell
-.\Verify.ps1 -Engine 'E:\UE_5.4'
-.\Verify.ps1 -Engine 'E:\UE_5.4' -Create -Skeleton '/Game/MyHero/SK_Hero_Skeleton.SK_Hero_Skeleton' -Folder '/Game/MyHero/SPF' -Hand hand_r -Elbow lowerarm_r -SpringBone hand_r
+.\Verify.ps1 -Engine 'C:\Program Files\Epic Games\UE_5.4'
+.\Verify.ps1 -Engine 'C:\Program Files\Epic Games\UE_5.4' -Create -Skeleton '/Game/MyHero/SK_Hero_Skeleton.SK_Hero_Skeleton' -Folder '/Game/MyHero/SPF' -Hand hand_r -Elbow lowerarm_r -SpringBone hand_r
 ```
 
 生成器会拒绝覆盖同名资产。目录、骨名按角色实际情况填写。手腕和肘关节要属于正确的两段骨链，示例中肘部引导点是前臂局部偏移 (0, -12, 0)。换骨架后先检查弯曲方向。SpfHandOffset 使用手骨局部空间，SPF 输出由屏幕水平和垂直位移计算。需要镜头相对的拖动时，应在自己的动画图中完成坐标转换。

@@ -195,6 +195,18 @@ public:
         }
     }
 
+    std::vector<std::pair<uintptr_t, int>> ConsumeAllDissolveSlots() {
+        std::vector<std::pair<uintptr_t, int>> out;
+        out.reserve(active_.size());
+        for (const auto& [k, tr] : active_) {
+            if (!tr.dissolve_parent_path.empty()) {
+                out.emplace_back(tr.component, tr.section_index);
+            }
+        }
+        active_.clear();
+        return out;
+    }
+
     void ClearAll() { active_.clear(); }
     size_t ActiveCount() const { return active_.size(); }
 

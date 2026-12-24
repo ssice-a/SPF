@@ -91,7 +91,7 @@ SPF 不强制将界面写死在 C++ 里，而是将 **UMG 视为与 Mesh/Anim/Ph
 
 ### 2.2 两条零 C++ 通信通路（作者自由选择）
 - **通路 A（零蓝图自动接线 `bind.<ChildWidgetName>=...`）**：作者只画 UMG 布局并给按钮/滑块/勾选框起名（如 `Btn_Coat`、`Slider_Bust`），在 `mod.ini` 中写 `bind.Btn_Coat=cycle outer`、`bind.Slider_Bust=$morph_bust`、`bind.Btn_Dance=play Transform`、`bind.Btn_Reset=reset`。SPF 加载时扫描 `UUserWidget::WidgetTree` 自动挂钩点击/滑动事件，并在状态变更、跨包同步或热键触发时**反向同步回写控件值与文本**。
-- **通路 B（纯蓝图 `BFL_SpfApi` + `SpfOn*` 回调）**：提供零 C++ 插件依赖的纯蓝图库 `BFL_SpfApi.uasset`（可由 [`tools/ue_generate_spf_api_bp.py`](../tools/ue_generate_spf_api_bp.py) 一键生成，无 SPF 时静默空操作，加载 SPF 后由 `ProcessEvent` 拦截直通事务状态机）及 `SpfOnInit` / `SpfOnParamChanged` / `SpfOnStateSync` / `SpfOnEntityCountsChanged` / `SpfOnThemeChanged` 标准推送事件。详细契约见 [作者自定义 UMG 与壳层接入指南](umg-author-guide.md)。
+- **通路 B（纯蓝图 `BFL_SpfApi` + `SpfOn*` 回调）**：提供零 C++ 插件依赖的纯蓝图库 `BFL_SpfApi.uasset`（可由 [`tools/scripts/ue_generate_spf_api_bp.py`](../tools/scripts/ue_generate_spf_api_bp.py) 一键生成，无 SPF 时静默空操作，加载 SPF 后由 `ProcessEvent` 拦截直通事务状态机）及 `SpfOnInit` / `SpfOnParamChanged` / `SpfOnStateSync` / `SpfOnEntityCountsChanged` / `SpfOnThemeChanged` 标准推送事件。详细契约见 [作者自定义 UMG 与壳层接入指南](umg-author-guide.md)。
 
 ### 2.3 安全退化与 1:1 `WBP_ModHub` 视觉体系（ImGui Fallback + 离线 DX12 预览）
 游戏内默认使用独立 D3D11 分层窗口，优先硬件加速，失败时回退 WARP。后台初始化字体和渲染表面，隐藏后等待事件。再次打开时可复用同一代配置下的合成画面，并在下一帧刷新内容。DX12 仅用于离线预览和测试。
@@ -104,7 +104,7 @@ SPF 不强制将界面写死在 C++ 里，而是将 **UMG 视为与 Mesh/Anim/Ph
   - **右侧主内容区**（对应原 `WBP_ModTabContent`）：按区块顺序呈现——① **切换分组区**、② **形态键滑块区**、③ **动作与循环动画区**、④ **挂件与物理控制区**、⑤ **自定义 `[UI*]` 扩展区**。
 
 ### 2.2 三大分组控件形态（每组独立配置 `ui.style`）
-完整保留 [properties.py](file:///C:/Users/25487/.gemini/antigravity/scratch/UEModStudio/blender_addon/ue_mod_studio/properties.py#L106-L110) 中的 3 种控件形态：
+支持以下 3 种分组控件形态：
 1. **`card`（经典 176×200 磨砂玻璃大图标方卡）**
    - 自动流式网格排列；居中渲染高清简约线条子图标或作者自定义 PNG 缩略图；
    - 左上角显示快捷键胶囊徽章（如 `Num 1` / `Alt+1`），底部显示组名 + 当前状态文本 + 多态进度圆点；点击即循环切换，右键可弹出直选菜单或即时改键。
@@ -179,7 +179,7 @@ SilverPalace/Content/Paks/AuroraMods/
 | `[Morph*]` | 可选 | 形态键快捷声明：`channel`、`variable=$x`、`label`、`icon`、`min/max/default`（兼容独立 `[Binding*]` 写法） |
 | `[Physics*]` | 可选 | 主 Mesh 作者纯物理/约束 PPABP 挂载：`ppabp=/Game/..._C`、`phase=auto\|pre\|post\|both\|replace`、`when=<expr>`、`allow_when_disabled=true\|false`、`reset_on_teleport=true` |
 | `[PhysicsProfile*]` | 可选 | **UE 原生物理节点配置**（零自研布料求解器）：`backend=kawaii\|anim_dynamics\|rigid_body`、`damping`、`stiffness`、`world_damping`、`preview_world_damping`、`limit_angle`、`radius`、`chain`、`chain_depth`，供 `[Rule*]` 的 `do=simulate <Profile>` 动态驱动/原地覆写 UE 原生节点 |
-| `[Attach*]` | 可选 | 独立带骨部件或特效自动挂载：`mesh=/Game/...` 或 `niagara=/Game/...`、`mount_bone=spine_03`、`copy_pose=false\|true`、`offset=x,y,z,p,y,r,sx,sy,sz`、`loop_anim=`、`ppabp=`、`visible=<expr>`、`icon`、`key` |
+| `[Attach*]` | 可选 | 独立带骨部件或特效自动挂载：`mesh=/Game/...`、`static_mesh=/Game/...` 或 `niagara=/Game/...`、`mount_bone=spine_03`、`copy_pose=false\|true`、`offset=x,y,z,p,y,r,sx,sy,sz`、`loop_anim=`、`ppabp=`、`visible=<expr>`、`icon`、`key`；Niagara 支持 `niagara.<Param>=<expr>` / `niagara.vec.*` / `niagara.color.*`、纯蓝图零新 AOB 地面射线感知（`niagara.ground_trace=true`、`niagara.ground_trace_offset=x,y,z`、`niagara.ground_trace_dist=500`、`niagara.ground_trace_interval=0.05`，自动推送 `User.SpfHasGround` / `User.SpfGroundOffsetZ` / `User.SpfGroundNormal`）以及官方模板克隆覆写（`niagara.clone`、`niagara.sub_image`、`niagara.mat.*`、`niagara.curve_scale.<Name>`、`niagara.mesh*`） |
 | `[Animation*]` | 可选 | **100% UE 原生动画资产**：`asset=/Game/.../AS_xxx`（`UAnimSequence` / `UAnimMontage`）、`mode=full\|layered_bone\|additive\|morph_only`、`root_bones=`、`phase=pre`、`loop`、`rate`、`auto`、`label`、`key` |
 | `[Interact*]` | 可选 | 骨点或骨段的屏幕投影热区（无消费 Mod 时跳过鼠标检测）：`bone`/`bone_b`、`offset`、`radius`、`button`、`require_cursor`、`capture=drag`、`drag_space`、`max_distance`、`spring_stiffness`、`spring_damping`、`priority`、`enabled=<expr>` |
 | `[Spring*]` | 可选 | 1D 标量 L-stable 二阶信号滤波器（平滑 Morph / 交互值，非布料引擎）：`variable=$x`、`input=<expr>`、`stiffness`、`damping`、`min/max` |
@@ -319,12 +319,13 @@ flowchart TD
   - `OnGameThreadTick` 是唯一消费队列、变更 `SpfStateStore` 与操作 UE `UObject` 的提交点；
   - 动画工作线程仅访问只读不可变帧快照；窗口失焦、文本输入或 F11 暂停时自动清键防卡死。
 
-#### ④ 四级抗版本更新符号解析与零重编策略
-- **角色 Mod / UMG 皮肤包层**：纯 UE 资产 Pak + 1 KB `mod.ini` + 零 C++ 依赖 `BFL_SpfApi`，游戏小/中版本更新时**玩家手里的全部 Mod Pak 无需重打**。
-- **框架层（[ue54_offsets.ini](file:///E:/vscode/SPF/config/ue54_offsets.ini)）**：按 **外部 Loader 注入 (`SpfBindUeSymbols`) → 显式 `rva_*` → 只读 AOB 特征码自动扫描 (`pattern_*` + RIP 相对位移解算) → 安全降级** 四级解析：
-  - 小版本更新导致地址漂移时由 AOB 特征码自动定位（免更新）；
+#### ④ 四层抗版本更新与零重编策略
+- **角色 Mod / UMG 皮肤包层**：纯 UE 资产 Pak + 1 KB `mod.ini` + 零 C++ 依赖 `BFL_SpfApi`，游戏小/中版本更新时**玩家手里的全部 Mod Pak 无需重打**；角色显示名直接从 UE 资产路径与骨架短名动态提取，不维护任何容易过时的离线角色字典。
+- **游戏语义数据层（[game_profile.ini](../config/game_profile.ini) + `game_profile.user.ini`）**：将所有游戏特定路径与参数（半透明/消融母材质路径、`morph_usage_bit`、`[AntiFade]` 镜头防虚化系统/配置字段/CVar/MPC 规则、`[HideUid]` 可见 UID 控件抑制规则）彻底外置到带 `profile_version` 版本号的 `game_profile.ini`，并支持同目录 `game_profile.user.ini` 叠加个人自定义项（含可选别名与增量规则）且自动被 `ReadDirectoryChangesW` 监控热重载。游戏更新改名了某个材质路径、防虚化字段或 UID 控件时，仅改 INI 按 `F10` 即可恢复，零 DLL 重编。
+- **UE 引擎 ABI 自适应层（[ue54_offsets.ini](../config/ue54_offsets.ini)）**：按 **外部 Loader 注入 (`SpfBindUeSymbols`) → 显式 `rva_*` → 只读 AOB 特征码自动扫描 (`pattern_*` + RIP 相对位移解算) → 运行时动态反射校准** 四级解析：
+  - 启动时基于 CoreUObject 继承链自动校准 `UStruct::SuperStruct` / `Children` / `ChildProperties`、`FField` 偏移、以及 `USkeletalMeshComponent` / `USkinnedMeshComponent` 关键成员与 VTable 槽位，并对导出到 `_SPF/diagnostics_dump.txt` 的字段做实时快照记录；
   - 若特征码失效或字段偏移调整，仅需更新外部 1 KB `ue54_offsets.ini` 即可恢复，无需重新编译 `SPF.asi`；
-  - 极端大版本升级（如 UE 5.4 → 5.6）若 UMG 挂钩暂未就绪，系统自动将精确缺失项记入 `SPF/spf.log` 并安全退化为 1:1 `WBP_ModHub` 风格 ImGui 兜底面板，绝不拖垮游戏进程。
+  - 极端大版本升级（如 UE 5.4 → 5.6）若部分可选能力暂未就绪，通过 SEH 熔断器与诊断快照精确上报并安全降级，绝不拖垮游戏进程。
 - **生产构建标准**：多 TU 模块化编译，静态链接 CRT（`/MT /W4 /WX /std:c++17`），零警告零内嵌资源。
 
 ---

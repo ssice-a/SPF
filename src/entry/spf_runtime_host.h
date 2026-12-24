@@ -37,7 +37,11 @@ public:
     // Attach Win32 raw key/focus hook to the game window.
     bool AttachGameWindow(HWND hwnd) {
         overlay_window_.SetGameWindow(hwnd);
-        return win32_input_.AttachToWindow(hwnd, this);
+        const bool ok = win32_input_.AttachToWindow(hwnd, this);
+        if (ok) {
+            ue_vtable_hooker_.SetGameThreadId(win32_input_.GameThreadId());
+        }
+        return ok;
     }
 
     // Start EFF-style dedicated UI thread (offscreen D3D11 + UpdateLayeredWindow; ZERO DX12 game hook!).
@@ -80,6 +84,7 @@ public:
     uint64_t UiRevision() const { return ui_revision_.load(std::memory_order_acquire); }
     void BumpUiRevision() { ui_revision_.fetch_add(1, std::memory_order_acq_rel); }
     bool NeedsHighFreqTick() const { return high_freq_tick_.load(std::memory_order_acquire); }
+    uint32_t HighFreqIntervalMs() const { return high_freq_interval_ms_.load(std::memory_order_acquire); }
     bool NeedsFallbackDiscovery() const {
         return discovery_interval_ms_.load(std::memory_order_acquire) != 0;
     }
@@ -112,10 +117,20 @@ public:
 
     // Thread-safe enqueue from Win32 WndProc (ZERO UObject mutations on WndProc thread!).
     // Returns true if this key matches a reserved global SPF hotkey and should be swallowed immediately.
-    bool EnqueueRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers, bool* queued = nullptr);
+    bool EnqueueRawKeyEvent(
+        uint32_t vk,
+        bool pressed,
+        uint8_t modifiers,
+        bool* queued = nullptr,
+        bool from_overlay = false);
 
     // Direct GameThread key processor (consumed inside OnGameThreadTick & offline tests).
-    bool OnRawKeyEvent(uint32_t vk, bool pressed, uint8_t modifiers, const ExprEvalContext& env_ctx);
+    bool OnRawKeyEvent(
+        uint32_t vk,
+        bool pressed,
+        uint8_t modifiers,
+        const ExprEvalContext& env_ctx,
+        bool allow_unfocused_global = false);
 
     // ProcessEvent hook entrypoints forwarded to live UE 5.4 reflection bridge.
     bool OnPreProcessEvent(void* uobj, void* ufunc, void* params) {
@@ -127,7 +142,6 @@ public:
         ue_bridge_.OnPostProcessEvent(uobj, ufunc, params, ctx);
     }
 
-    std::mutex& ImguiMutex() { return imgui_mutex_; }
     std::recursive_mutex& RuntimeMutex() { return runtime_mutex_; }
 
     SpfStateStore& Store() { return store_; }
@@ -153,6 +167,8 @@ private:
     void SyncLiveBridgeBindings();
     void ActivateVerifiedBridge(const Ue54SymbolVerificationReport& report);
     void ReassertCameraAntiFadeIfEnabled(bool force = false);
+    void ReassertHideUidIfEnabled(bool force_rescan = false, bool bypass_throttle = false);
+    void RefreshRuntimeWakeAndPointerStateLocked();
     bool SaveGlobalConfigAndSuppressWatchLocked();
     void PublishPanelSnapshotLocked(bool refresh_physics = true);
     uint64_t binding_revision_ = 0;
@@ -173,7 +189,8 @@ private:
         const std::string& mods_dir,
         const std::string& custom_dir,
         const std::string& logic_dir,
-        std::unordered_map<std::string, std::string>& io_dir_to_mod_id) const;
+        std::unordered_map<std::string, std::string>& io_dir_to_mod_id,
+        const GameProfileConfig* game_profile = nullptr) const;
     ReloadReport CommitCompiledCandidatesLocked(
         std::vector<ModProgram> candidates,
         const std::unordered_map<std::string, std::string>* updated_dir_map = nullptr);
@@ -231,22 +248,38 @@ private:
     std::atomic<uint64_t> post_bind_verify_due_ms_{0};
     std::atomic<int> post_bind_verify_remaining_{0};
     std::atomic<bool> post_bind_verify_ready_{false};
+    std::atomic<bool> uid_post_bind_bypass_throttle_{false};
+    std::atomic<uint64_t> self_cfg_suppress_until_ms_{0};
     std::atomic<bool> state_dirty_{false};
     std::atomic<uint64_t> state_save_due_ms_{0};
     std::atomic<bool> initial_bind_pending_{false};
+    std::atomic<bool> pending_map_transition_{false};
+    std::atomic<bool> pending_cutscene_resync_{false};
+    std::atomic<bool> pending_cutscene_val_{false};
+    std::atomic<bool> pending_reassert_antifade_uid_{false};
     // Published by the game thread. The worker need not read mutable UE objects or hook state.
     std::atomic<uint32_t> discovery_interval_ms_{0};
     uint64_t next_discovery_ms_ = 0;
     std::atomic<bool> high_freq_tick_{false};
+    std::atomic<uint32_t> high_freq_interval_ms_{0};
     std::atomic<bool> auto_hot_reload_cached_{true};
     std::array<std::atomic<uint8_t>, 256> watched_vks_{};
     std::array<std::atomic<uint8_t>, 256> queued_key_down_fast_{};
     std::atomic<uint64_t> wndproc_key_fast_skips_{0};
 
+    struct FastGlobalKeyTable {
+        KeyBindingSpec toggle_panel_key;
+        KeyBindingSpec force_asi_panel_key;
+        KeyBindingSpec toggle_global_pause_key;
+        KeyBindingSpec reload_controls_key;
+        bool swallow_reload_key = false;
+    };
+
     struct QueuedRawKeyEvent {
         uint32_t vk = 0;
         bool pressed = false;
         uint8_t modifiers = 0;
+        bool from_overlay = false;
     };
 
     struct PerfTelemetryStats {
@@ -257,9 +290,9 @@ private:
         std::atomic<uint64_t> max_tick_us{0};
     };
 
-    std::mutex imgui_mutex_;                       // Lock order 1: serializes ImGui context across WndProc & RenderThread
-    mutable std::recursive_mutex runtime_mutex_;   // Lock order 2: serializes store_/ue_runtime_ across GameThread & RenderThread
-    std::mutex event_mutex_;
+    mutable std::recursive_mutex runtime_mutex_;   // Lock order 1: serializes store_/ue_runtime_ across GameThread & Worker
+    std::mutex event_mutex_;                       // Lock order 2 (leaf): WndProc key/UI event queue & fast hotkey table
+    FastGlobalKeyTable fast_global_keys_{};
     std::array<bool, 256> queued_key_down_{};
     std::vector<QueuedRawKeyEvent> pending_raw_keys_;
     std::vector<UiPanelEvent> pending_ui_events_;
@@ -307,9 +340,11 @@ private:
     mutable std::mutex self_cfg_stamp_mu_;
     std::pair<uint64_t, int64_t> self_cfg_stamp_{0, 0};
     uint64_t last_antifade_reassert_ms_ = 0;
+    uint64_t last_hide_uid_reassert_ms_ = 0;
+    uint64_t last_periodic_purge_ms_ = 0;
     PerfTelemetryStats perf_stats_{};
     bool prev_in_cutscene_ = false;
-    bool initialized_ = false;
+    std::atomic<bool> initialized_{false};
 };
 
 } // namespace spf

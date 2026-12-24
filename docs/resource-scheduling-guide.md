@@ -72,6 +72,6 @@ SPF 按声明顺序选择最后一个启用且路径非空的 [Physics*]。关�
 
 ## 验证和排查
 
-- 从仓库根目录运行 `bin\spf_validate.exe examples\Hand_Interaction\mod.ini`。校验覆盖声明结构和表达式，不能确认游戏里的资源、Slot 或蓝图属性存在。
+- 从仓库根目录运行 `bin\tools\spf_validate.exe examples\Hand_Interaction\mod.ini`。校验覆盖声明结构和表达式，不能确认游戏里的资源、Slot 或蓝图属性存在。
 - 测试时先验证单一世界角色的 Ctrl+F7，再验证鼠标拖动，最后逐场景扩展目标。面板打开时不会开始场景拖动。
 - 慢事件日志中，`lock_wait` 是进入运行时锁的等待时间，`discovery` 含配置重载、上下文查询、绑定和校准，`bind` 与 `calibrate` 是其分项，`ui` 为面板命令处理时间。不要把嵌套分项再次相加。一次 UE 原生调用仍可能超过分批预算。

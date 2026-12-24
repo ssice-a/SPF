@@ -155,8 +155,7 @@ bool SpfUe54LiveBridge::HasInternalPeDepth() const {
 
 void SpfUe54LiveBridge::ResetFastCaches() {
     for (auto& slot : pe_fast_cache_) {
-        slot.name_index = -1;
-        slot.tag = PeFastTag::Unknown;
+        slot.store(0u, std::memory_order_relaxed);
     }
     std::lock_guard<std::mutex> lk(cache_mu_);
     RebuildTrackedCompsBloomLocked();
@@ -209,6 +208,7 @@ void SpfUe54LiveBridge::ResetFastCaches() {
     cached_ksl_cdo_weak_ = {};
     cached_kml_cdo_weak_ = {};
     cached_wbl_cdo_weak_ = {};
+    cached_gps_cdo_weak_ = {};
     cached_player_pawn_weak_ = {};
     cached_pc_weak_ = {};
     cached_engine_weak_ = {};
@@ -230,26 +230,47 @@ void SpfUe54LiveBridge::ResetFastCaches() {
     mpc_vector_cache_.clear();
     mpc_fnames_warmed_.clear();
     anti_fade_float_backups_.clear();
-    cached_sp_camera_sys_weak_ = {};
-    cached_sp_role_mgr_weak_ = {};
-    cached_sp_npc_flow_mgr_weak_ = {};
-    cached_sp_npc_crowd_mgr_weak_ = {};
-    cached_sp_scenario_mgr_weak_ = {};
+    anti_fade_patched_configs_.clear();
+    cached_gsm_weak_ = {};
+    cached_gsm_map_sig_ = 0;
+    cached_gsm_collected_sig_ = 0;
+    cached_gsm_sig_valid_ = false;
+    for (auto& w : cached_sp_systems_) w = {};
+    for (auto& g : anti_fade_groups_) g.cached_cfg_prop_off = UINT32_MAX;
     off_gi_gsm_ = UINT32_MAX;
     off_gsm_map_ = UINT32_MAX;
     off_gsm_collected_map_ = UINT32_MAX;
     sp_camera_ignore_dither_applied_ = false;
-    anti_fade_cvar_state_ = -1;
+    anti_fade_cvar_state_ = 0;
     anti_fade_diag_mask_ = 0;
+    hide_uid_active_.store(false, std::memory_order_release);
+    hide_uid_profile_compiled_ = false;
+    hide_uid_groups_.clear();
+    hidden_uid_targets_.clear();
+    uid_class_verdicts_.clear();
+    off_uwidget_visibility_ = UINT32_MAX;
+    uwidget_vis_probed_ = false;
+    uid_gobj_watermark_ = 0;
+    hide_uid_diag_logged_mask_ = 0;
+    UnpinNiagaraTemplateCacheLocked();
+    niagara_comp_mid_map_.clear();
+    niagara_core_syms_probed_ = false;
     pc_cursor_prop_probed_ = false;
     pc_cursor_prop_off_ = UINT32_MAX;
     cursor_forced_by_spf_ = false;
     prev_pc_show_cursor_ = false;
     mid_parent_prop_probed_ = false;
     mid_parent_prop_offset_ = UINT32_MAX;
-    last_observed_pc_ = nullptr;
-    last_observed_pawn_ = nullptr;
+    last_observed_pc_weak_ = {};
+    last_observed_pawn_weak_ = {};
     last_observed_cutscene_ = false;
+    comp_vis_props_probed_ = false;
+    off_scene_comp_visible_ = UINT32_MAX;
+    actor_hidden_prop_probed_ = false;
+    off_actor_hidden_ = UINT32_MAX;
+    phys_node_struct_layout_cache_.clear();
+    InvalidateNonUidWidgetClassCache();
+    uid_sweep_pending_.store(false, std::memory_order_release);
     has_logged_context_ = false;
     map_context_changed_ = false;
     player_pawn_changed_ = false;
@@ -312,17 +333,19 @@ void SpfUe54LiveBridge::EvictComponentCaches(UeComponentHandle comp) {
     anim_var_matched_logged_comps_.erase(comp);
     need_init_reinit_attempted_.erase(comp);
     prehook_need_init_logged_.erase(comp);
-    saved_disable_ppabp_.erase(comp);
-    // Preserve saved_need_init_pp_ across live mesh swaps on pooled SceneNPCActor components so
-    // PreHookSyncNeedInitPpabp still remembers orig_need_init=false when later recycled to an unmatched mesh!
-    if (!refl_.IsObjectAlive(ptr)) {
+    // Preserve saved_need_init_pp_ and PPABP override baselines across live mesh swaps on pooled components
+    // so deferred cleanup / PreHookSyncNeedInitPpabp can cleanly restore original PPABP state on the new mesh!
+    const bool comp_still_alive = refl_.IsObjectAlive(ptr);
+    if (!comp_still_alive) {
+        saved_disable_ppabp_.erase(comp);
         if (saved_need_init_pp_.erase(comp) > 0) {
             RebuildSavedNeedInitBloomLocked();
         }
+        saved_override_ppabp_.erase(comp);
+        author_override_baselines_.erase(comp);
     }
-    saved_override_ppabp_.erase(comp);
-    author_override_baselines_.erase(comp);
     adopted_author_ppabp_.erase(comp);
+    niagara_comp_mid_map_.erase(comp);
 
     // O(1) reverse-indexed eviction: erases ONLY this component's exact slot/MID/montage keys!
     bool saved_slot_changed = false;
@@ -344,14 +367,10 @@ void SpfUe54LiveBridge::EvictComponentCaches(UeComponentHandle comp) {
         for (const auto& mk : idx.montage_keys) {
             if (active_montages_.erase(mk) > 0) ++stale_gc_evictions_;
         }
-        comp_cache_index_.erase(idx_it);
-    }
-    for (auto pit = native_phys_backups_.begin(); pit != native_phys_backups_.end(); ) {
-        if (pit->second.owner_comp == comp || !refl_.ResolveWeak(pit->second.anim_inst_weak)) {
-            pit = native_phys_backups_.erase(pit);
-        } else {
-            ++pit;
+        for (UeNativePhysicsNodeHandle ph : idx.phys_handles) {
+            native_phys_backups_.erase(ph);
         }
+        comp_cache_index_.erase(idx_it);
     }
     if (saved_slot_changed) {
         saved_slot_mat_count_.store(static_cast<uint32_t>(saved_slot_materials_.size()), std::memory_order_relaxed);
@@ -363,8 +382,11 @@ void SpfUe54LiveBridge::PinMaterialRootLocked(void* mat_obj) {
     if (!mat_obj) return;
     auto it = pinned_root_materials_.find(mat_obj);
     if (it != pinned_root_materials_.end()) {
-        ++it->second.ref_count;
-        return;
+        if (refl_.ResolveWeak(it->second.weak) == mat_obj) {
+            ++it->second.ref_count;
+            return;
+        }
+        pinned_root_materials_.erase(it);
     }
     bool was_already_root = false;
     if (!refl_.TryPinObjectRootSet(mat_obj, was_already_root)) return;
@@ -379,6 +401,10 @@ void SpfUe54LiveBridge::UnpinMaterialRootLocked(void* mat_obj) {
     if (!mat_obj) return;
     auto it = pinned_root_materials_.find(mat_obj);
     if (it == pinned_root_materials_.end()) return;
+    if (refl_.ResolveWeak(it->second.weak) != mat_obj) {
+        pinned_root_materials_.erase(it);
+        return;
+    }
     if (it->second.ref_count > 1u) {
         --it->second.ref_count;
         return;
@@ -401,6 +427,7 @@ void SpfUe54LiveBridge::UnpinAllRootMaterialsMemoryOnly() {
 
 void SpfUe54LiveBridge::Configure(const Ue54OffsetsProfile& profile, const Ue54SymbolTable& symbols) {
     refl_.Configure(profile, symbols);
+    RefreshReadyFlag();
     ResetFastCaches();
 }
 
@@ -413,6 +440,7 @@ bool SpfUe54LiveBridge::LoadOffsetsAndBind(
     const bool loaded = LoadUe54OffsetsProfile(offsets_ini_path, prof, out_err);
     refl_.Configure(prof, refl_.Symbols());
     refl_.ResolveSymbolsFromModuleImage(module_base, image_size);
+    RefreshReadyFlag();
     ResetFastCaches();
     SpfLogger::Instance().Log(
         LogLevel::Info, "UE54",
@@ -426,7 +454,7 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
     size_t evicted = 0;
     std::lock_guard<std::mutex> lk(cache_mu_);
     for (auto it = mid_cache_.begin(); it != mid_cache_.end(); ) {
-        if (!refl_.ResolveWeak(it->second)) {
+        if (!refl_.ResolveWeak(it->second.comp_weak) || !refl_.ResolveWeak(it->second.mid_weak)) {
             it = mid_cache_.erase(it);
             ++evicted;
         } else {
@@ -434,7 +462,10 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
         }
     }
     for (auto it = mid_owner_map_.begin(); it != mid_owner_map_.end(); ) {
-        if (!refl_.IsObjectAlive(it->first) || !refl_.ResolveWeak(it->second.comp_weak)) {
+        const bool mid_ok = it->second.mid_weak.IsSet()
+                                ? (refl_.ResolveWeak(it->second.mid_weak) == it->first)
+                                : refl_.IsObjectAlive(it->first);
+        if (!mid_ok || !refl_.ResolveWeak(it->second.comp_weak)) {
             it = mid_owner_map_.erase(it);
             ++evicted;
         } else {
@@ -493,7 +524,7 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
         }
     }
     for (auto it = anim_prop_cache_.begin(); it != anim_prop_cache_.end(); ) {
-        if (!refl_.ResolveWeak(it->second.cls_weak)) {
+        if (!it->second || !refl_.ResolveWeak(it->second->cls_weak)) {
             it = anim_prop_cache_.erase(it);
             ++evicted;
         } else {
@@ -688,10 +719,11 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
         ++evicted;
     }
     // Map transition / world teardown creates fresh UMaterialParameterCollectionInstance & renderer state:
-    // clear MPC write diff-caches and CVar state so anti-fade and MPC rules re-apply cleanly in the new world.
+    // clear MPC write diff-caches and mark CVar state dirty (1 -> 2) so anti-fade re-applies in the new
+    // world AND still restores cleanly if disabled right after a map transition!
     mpc_scalar_cache_.clear();
     mpc_vector_cache_.clear();
-    anti_fade_cvar_state_ = -1;
+    if (anti_fade_cvar_state_ == 1) anti_fade_cvar_state_ = 2;
     for (auto it = mpc_fnames_warmed_.begin(); it != mpc_fnames_warmed_.end(); ) {
         if (!refl_.ResolveWeak(it->second)) {
             it = mpc_fnames_warmed_.erase(it);
@@ -704,17 +736,91 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
         std::remove_if(anti_fade_float_backups_.begin(), anti_fade_float_backups_.end(),
                        [&](const AntiFadeFloatBackup& b) { return !refl_.ResolveWeak(b.obj_weak); }),
         anti_fade_float_backups_.end());
-    auto prune_weak = [&](UeWeakObjectHandle& w) {
+    for (auto it = anti_fade_patched_configs_.begin(); it != anti_fade_patched_configs_.end(); ) {
+        if (!refl_.ResolveWeak(it->second)) {
+            it = anti_fade_patched_configs_.erase(it);
+            ++evicted;
+        } else {
+            ++it;
+        }
+    }
+    if (cached_gps_cdo_weak_.expected_ptr && !refl_.ResolveWeak(cached_gps_cdo_weak_)) {
+        cached_gps_cdo_weak_ = {};
+        ++evicted;
+    }
+    if (cached_gsm_weak_.expected_ptr && !refl_.ResolveWeak(cached_gsm_weak_)) {
+        cached_gsm_weak_ = {};
+        cached_gsm_map_sig_ = 0;
+        cached_gsm_collected_sig_ = 0;
+        cached_gsm_sig_valid_ = false;
+        ++evicted;
+    }
+    bool any_sp_sys_evicted = false;
+    for (auto& w : cached_sp_systems_) {
         if (w.expected_ptr && !refl_.ResolveWeak(w)) {
             w = {};
+            any_sp_sys_evicted = true;
             ++evicted;
         }
-    };
-    prune_weak(cached_sp_camera_sys_weak_);
-    prune_weak(cached_sp_role_mgr_weak_);
-    prune_weak(cached_sp_npc_flow_mgr_weak_);
-    prune_weak(cached_sp_npc_crowd_mgr_weak_);
-    prune_weak(cached_sp_scenario_mgr_weak_);
+    }
+    if (any_sp_sys_evicted) {
+        // Force DiscoverSpGameSystemsFast to re-scan GameSystemManager's TMap even if the new world
+        // populates identical sparse bitmasks (same TMap signature, new SPCameraGameSystem* pointer!).
+        cached_gsm_map_sig_ = 0;
+        cached_gsm_collected_sig_ = 0;
+        cached_gsm_sig_valid_ = false;
+    }
+    const size_t uid_before = hidden_uid_targets_.size();
+    hidden_uid_targets_.erase(
+        std::remove_if(hidden_uid_targets_.begin(), hidden_uid_targets_.end(),
+                       [&](const HiddenUidWidgetBackup& b) { return !refl_.ResolveWeak(b.widget_weak); }),
+        hidden_uid_targets_.end());
+    evicted += (uid_before - hidden_uid_targets_.size());
+    for (auto it = uid_class_verdicts_.begin(); it != uid_class_verdicts_.end(); ) {
+        if (!refl_.ResolveWeak(it->second.cls_weak)) {
+            it = uid_class_verdicts_.erase(it);
+            ++evicted;
+        } else {
+            ++it;
+        }
+    }
+    for (auto& g : hide_uid_groups_) {
+        if (g.cached_cls_weak.expected_ptr && !refl_.ResolveWeak(g.cached_cls_weak)) {
+            g.cached_cls_weak = {};
+            for (auto& cr : g.children) {
+                cr.cached_prop_off = UINT32_MAX;
+                cr.prop_probed = false;
+            }
+            ++evicted;
+        }
+    }
+    const int32_t cur_gobj_total = CurrentGObjectsCount();
+    if (cur_gobj_total < uid_gobj_watermark_) {
+        // Clamp watermark to current tail instead of resetting to 0 (prevents repeated full 600k GC-shrink sweeps!)
+        uid_gobj_watermark_ = std::max<int32_t>(0, cur_gobj_total);
+    }
+    InvalidateNonUidWidgetClassCache();
+    for (auto it = niagara_comp_mid_map_.begin(); it != niagara_comp_mid_map_.end(); ) {
+        if (!refl_.ResolveWeak(it->second.comp_weak) || !refl_.ResolveWeak(it->second.mid_weak)) {
+            it = niagara_comp_mid_map_.erase(it);
+            ++evicted;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = niagara_template_cache_.begin(); it != niagara_template_cache_.end(); ) {
+        const bool sys_dead = it->second.sys_weak.IsSet() && !refl_.ResolveWeak(it->second.sys_weak);
+        const bool mid_dead = it->second.mid_weak.IsSet() && !refl_.ResolveWeak(it->second.mid_weak);
+        if (sys_dead || mid_dead) {
+            if (it->second.mid_weak.IsSet() && !it->second.mid_was_root) refl_.TryUnpinObjectRootSet(it->second.mid_weak);
+            if (it->second.sys_weak.IsSet() && !it->second.sys_was_root) refl_.TryUnpinObjectRootSet(it->second.sys_weak);
+            if (it->second.pkg_weak.IsSet() && !it->second.pkg_was_root) refl_.TryUnpinObjectRootSet(it->second.pkg_weak);
+            it = niagara_template_cache_.erase(it);
+            ++evicted;
+        } else {
+            ++it;
+        }
+    }
     if (cached_engine_weak_.expected_ptr && !refl_.ResolveWeak(cached_engine_weak_)) {
         cached_engine_weak_ = {};
         ++evicted;
@@ -740,21 +846,6 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
         }
     }
     parent_opacity_param_cache_.clear();
-    mpc_scalar_cache_.clear();
-    mpc_vector_cache_.clear();
-    mpc_fnames_warmed_.clear();
-    anti_fade_float_backups_.clear();
-    cached_sp_camera_sys_weak_ = {};
-    cached_sp_role_mgr_weak_ = {};
-    cached_sp_npc_flow_mgr_weak_ = {};
-    cached_sp_npc_crowd_mgr_weak_ = {};
-    cached_sp_scenario_mgr_weak_ = {};
-    off_gi_gsm_ = UINT32_MAX;
-    off_gsm_map_ = UINT32_MAX;
-    off_gsm_collected_map_ = UINT32_MAX;
-    sp_camera_ignore_dither_applied_ = false;
-    anti_fade_cvar_state_ = -1;
-    anti_fade_diag_mask_ = 0;
     auto prune_vec = [&](auto& vec, auto&& pred) {
         const size_t before = vec.size();
         vec.erase(std::remove_if(vec.begin(), vec.end(), pred), vec.end());
@@ -766,33 +857,36 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
     prune_vec(morph_comp_scu_backups_, [&](const SavedCompSkinCacheBackup& b) { return !refl_.ResolveWeak(b.comp_weak); });
     prune_vec(unlocked_excluded_bones_, [&](const UnlockedExcludedBoneBackup& b) { return !refl_.ResolveWeak(b.cdo_weak); });
     for (auto it = comp_cache_index_.begin(); it != comp_cache_index_.end(); ) {
-        if (component_weaks_.count(it->first) == 0) {
-            bool any_live = false;
-            for (uint64_t k : it->second.saved_slot_keys) {
-                if (saved_slot_materials_.count(k) > 0) { any_live = true; break; }
-            }
-            if (!any_live) {
-                for (uint64_t k : it->second.mid_keys) {
-                    if (mid_cache_.count(k) > 0) { any_live = true; break; }
-                }
-            }
-            if (!any_live) {
-                for (void* mp : it->second.mid_ptrs) {
-                    if (mid_owner_map_.count(mp) > 0) { any_live = true; break; }
-                }
-            }
-            if (!any_live) {
-                for (const auto& mk : it->second.montage_keys) {
-                    if (active_montages_.count(mk) > 0) { any_live = true; break; }
-                }
-            }
-            if (!any_live) {
-                it = comp_cache_index_.erase(it);
-                ++evicted;
-                continue;
-            }
+        // Prune dead inner keys even on live pooled actors so reverse-index vectors stay bounded over 6h+ sessions!
+        auto& idx = it->second;
+        idx.saved_slot_keys.erase(
+            std::remove_if(idx.saved_slot_keys.begin(), idx.saved_slot_keys.end(),
+                           [&](uint64_t k) { return saved_slot_materials_.count(k) == 0; }),
+            idx.saved_slot_keys.end());
+        idx.mid_keys.erase(
+            std::remove_if(idx.mid_keys.begin(), idx.mid_keys.end(),
+                           [&](uint64_t k) { return mid_cache_.count(k) == 0; }),
+            idx.mid_keys.end());
+        idx.mid_ptrs.erase(
+            std::remove_if(idx.mid_ptrs.begin(), idx.mid_ptrs.end(),
+                           [&](void* mp) { return mid_owner_map_.count(mp) == 0; }),
+            idx.mid_ptrs.end());
+        idx.montage_keys.erase(
+            std::remove_if(idx.montage_keys.begin(), idx.montage_keys.end(),
+                           [&](const std::string& mk) { return active_montages_.count(mk) == 0; }),
+            idx.montage_keys.end());
+        idx.phys_handles.erase(
+            std::remove_if(idx.phys_handles.begin(), idx.phys_handles.end(),
+                           [&](UeNativePhysicsNodeHandle ph) { return native_phys_backups_.count(ph) == 0; }),
+            idx.phys_handles.end());
+        if (component_weaks_.count(it->first) == 0 &&
+            idx.saved_slot_keys.empty() && idx.mid_keys.empty() && idx.mid_ptrs.empty() &&
+            idx.montage_keys.empty() && idx.phys_handles.empty()) {
+            it = comp_cache_index_.erase(it);
+            ++evicted;
+        } else {
+            ++it;
         }
-        ++it;
     }
     const uint64_t now_ms = NowSteadyMs();
     for (auto it = failed_asset_cache_.begin(); it != failed_asset_cache_.end(); ) {
@@ -838,8 +932,16 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
         }
     }
     for (auto it = morph_compat_ready_comps_.begin(); it != morph_compat_ready_comps_.end(); ) {
-        if (!refl_.ResolveWeak(it->second)) {
+        if (!refl_.ResolveWeak(it->second.comp_weak) || !refl_.ResolveWeak(it->second.key_weak)) {
             it = morph_compat_ready_comps_.erase(it);
+            ++evicted;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = phys_node_struct_layout_cache_.begin(); it != phys_node_struct_layout_cache_.end(); ) {
+        if (!refl_.ResolveWeak(it->second.struct_weak)) {
+            it = phys_node_struct_layout_cache_.erase(it);
             ++evicted;
         } else {
             ++it;
@@ -888,14 +990,17 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
 }
 
 SpfUe54LiveBridge::PeFastTag SpfUe54LiveBridge::ClassifyFunctionFast(const void* uobj, const void* ufunc) {
-    // O(1) zero-allocation hot-path lookup using ufunc->NamePrivate.ComparisonIndex
+    // O(1) single-word atomic zero-allocation hot-path lookup using ufunc->NamePrivate.ComparisonIndex
     const int32_t fn_idx = refl_.GetObjectFName(ufunc).comparison_index;
-    FastFnSlot& slot = pe_fast_cache_[static_cast<uint32_t>(fn_idx) & (kFastCacheSize - 1u)];
-    if (slot.name_index == fn_idx && slot.tag != PeFastTag::Unknown) {
-        return slot.tag;
+    auto& slot = pe_fast_cache_[static_cast<uint32_t>(fn_idx) & (kFastCacheSize - 1u)];
+    const uint64_t packed = slot.load(std::memory_order_relaxed);
+    const auto cached_tag = static_cast<PeFastTag>(packed & 0xFFu);
+    const int32_t cached_idx = static_cast<int32_t>(static_cast<uint32_t>(packed >> 8));
+    if (cached_tag != PeFastTag::Unknown && cached_idx == fn_idx) {
+        return cached_tag;
     }
 
-    // Cold path: resolve FName ONCE and populate direct-mapped slot
+    // Cold path: resolve FName ONCE and populate direct-mapped slot atomically
     ++cold_classifications_;
     const std::string fn_name = refl_.GetObjectName(ufunc);
     PeFastTag tag = PeFastTag::Ignored;
@@ -933,8 +1038,7 @@ SpfUe54LiveBridge::PeFastTag SpfUe54LiveBridge::ClassifyFunctionFast(const void*
         }
     }
 
-    slot.name_index = fn_idx;
-    slot.tag = tag;
+    slot.store(PackFastFnSlot(fn_idx, tag), std::memory_order_relaxed);
     return tag;
 }
 
@@ -1034,57 +1138,98 @@ std::shared_ptr<const std::vector<ReflectedParamInfo>> SpfUe54LiveBridge::Lookup
     return parms;
 }
 
-SpfUe54LiveBridge::CachedAnimProp SpfUe54LiveBridge::LookupCachedAnimProp(
-    const void* uclass, std::string_view prop_name) {
-    if (!IsFastUserPtr(uclass) || prop_name.empty()) return {};
+std::shared_ptr<const SpfUe54LiveBridge::CachedClassAnimProps>
+SpfUe54LiveBridge::GetOrBuildAnimClassProps(const void* uclass) {
+    if (!IsFastUserPtr(uclass)) return nullptr;
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
         if (auto it = anim_prop_cache_.find(uclass); it != anim_prop_cache_.end()) {
-            if (refl_.ResolveWeak(it->second.cls_weak) == uclass) {
-                for (const auto& kv : it->second.entries) {
-                    if (EqualsIgnoreCase(kv.first, prop_name)) {
-                        return kv.second;
-                    }
-                }
-            } else {
-                anim_prop_cache_.erase(it);
-                ++stale_gc_evictions_;
+            if (it->second && refl_.ResolveWeak(it->second->cls_weak) == uclass) {
+                return it->second;
             }
+            anim_prop_cache_.erase(it);
+            ++stale_gc_evictions_;
         }
     }
 
-    CachedAnimProp cap;
-    uint32_t off = 0;
-    int32_t elem_sz = 0;
-    if (const void* field = refl_.FindPropertyField(uclass, prop_name, off, &elem_sz, true)) {
-        const std::string fcls = refl_.GetFieldClassName(field);
-        cap.offset = off;
-        cap.elem_size = elem_sz;
-        if (EqualsIgnoreCase(fcls, "FloatProperty") && elem_sz == 4) cap.kind = AnimPropKind::Float;
-        else if (EqualsIgnoreCase(fcls, "DoubleProperty") && elem_sz == 8) cap.kind = AnimPropKind::Double;
-        else if (EqualsIgnoreCase(fcls, "BoolProperty") && elem_sz == 1) {
-            cap.kind = AnimPropKind::Bool;
-            const uint32_t pay = refl_.PropertySubclassPayloadOffset();
-            const uint8_t fsz = ReadAt<uint8_t>(field, pay + 0u);
-            const uint8_t boff = ReadAt<uint8_t>(field, pay + 1u);
-            const uint8_t bmask = ReadAt<uint8_t>(field, pay + 2u);
-            const uint8_t fmask = ReadAt<uint8_t>(field, pay + 3u);
-            if (fsz > 0u && fsz <= 8u && boff < 8u && bmask != 0u && fmask != 0u) {
-                cap.bool_byte_offset = boff;
-                cap.bool_byte_mask = bmask;
-                cap.bool_field_mask = fmask;
+    // Single-pass zero-alloc full FProperty indexer for this AnimInstance UClass hierarchy:
+    // eliminates repeated SuperStruct/ChildProperties walks on first bind (70 walks -> 2 walks!)
+    // and turns every 60Hz AnimVar lookup into an O(1) integer hash probe with 0 string compares.
+    static const uint64_t kHashFloatProp  = Ue54ReflectionReader::HashShortNameLowerFnv1a("FloatProperty");
+    static const uint64_t kHashDoubleProp = Ue54ReflectionReader::HashShortNameLowerFnv1a("DoubleProperty");
+    static const uint64_t kHashBoolProp   = Ue54ReflectionReader::HashShortNameLowerFnv1a("BoolProperty");
+    static const uint64_t kHashIntProp    = Ue54ReflectionReader::HashShortNameLowerFnv1a("IntProperty");
+    static const uint64_t kHashStructProp = Ue54ReflectionReader::HashShortNameLowerFnv1a("StructProperty");
+
+    auto table = std::make_shared<CachedClassAnimProps>();
+    table->cls_weak = refl_.MakeWeak(uclass);
+    table->by_hash.reserve(64u);
+
+    const auto& prof = refl_.Profile();
+    const uint32_t pay = refl_.PropertySubclassPayloadOffset();
+    auto hash_fname_fast = [&](UeFName fn, uint64_t& out_h) -> bool {
+        if (refl_.HashFNameLowerZeroAlloc(fn, out_h)) return true;
+        const std::string nm = refl_.ResolveFName(fn);
+        if (nm.empty()) return false;
+        out_h = Ue54ReflectionReader::HashShortNameLowerFnv1a(nm);
+        return true;
+    };
+
+    const void* cur_struct = uclass;
+    const bool walked_ok = InvokeWithSeh([&]() {
+        for (int cls_depth = 0; cur_struct && cls_depth < 32 && IsFastUserPtr(cur_struct); ++cls_depth) {
+            const void* field = ReadAt<const void*>(cur_struct, prof.ustruct_child_properties);
+            for (int guard = 0; field && guard < 1024 && IsFastUserPtr(field); ++guard) {
+                const void* fcls = ReadAt<const void*>(field, prof.ffield_class);
+                if (IsFastUserPtr(fcls)) {
+                    uint64_t fcls_h = 0;
+                    if (hash_fname_fast(ReadAt<UeFName>(fcls, 0), fcls_h)) {
+                        const int32_t elem_sz = ReadAt<int32_t>(field, prof.fprop_element_size);
+                        CachedAnimProp cap;
+                        cap.offset = ReadAt<uint32_t>(field, prof.fprop_offset_internal);
+                        cap.elem_size = elem_sz;
+                        if (fcls_h == kHashFloatProp && elem_sz == 4) {
+                            cap.kind = AnimPropKind::Float;
+                        } else if (fcls_h == kHashDoubleProp && elem_sz == 8) {
+                            cap.kind = AnimPropKind::Double;
+                        } else if (fcls_h == kHashBoolProp && elem_sz == 1) {
+                            cap.kind = AnimPropKind::Bool;
+                            const uint8_t fsz = ReadAt<uint8_t>(field, pay + 0u);
+                            const uint8_t boff = ReadAt<uint8_t>(field, pay + 1u);
+                            const uint8_t bmask = ReadAt<uint8_t>(field, pay + 2u);
+                            const uint8_t fmask = ReadAt<uint8_t>(field, pay + 3u);
+                            if (fsz > 0u && fsz <= 8u && boff < 8u && bmask != 0u && fmask != 0u) {
+                                cap.bool_byte_offset = boff;
+                                cap.bool_byte_mask = bmask;
+                                cap.bool_field_mask = fmask;
+                            }
+                        } else if (fcls_h == kHashIntProp && elem_sz == 4) {
+                            cap.kind = AnimPropKind::Int;
+                        } else if (fcls_h == kHashStructProp) {
+                            if (elem_sz >= 24) cap.kind = AnimPropKind::StructVec3D;
+                            else if (elem_sz >= 12) cap.kind = AnimPropKind::StructVec3F;
+                        }
+                        if (cap.kind != AnimPropKind::NotFound) {
+                            uint64_t name_h = 0;
+                            if (hash_fname_fast(ReadAt<UeFName>(field, prof.ffield_name), name_h)) {
+                                table->by_hash.try_emplace(name_h, cap);
+                            }
+                        }
+                    }
+                }
+                field = ReadAt<const void*>(field, prof.ffield_next);
             }
-        } else if (EqualsIgnoreCase(fcls, "IntProperty") && elem_sz == 4) cap.kind = AnimPropKind::Int;
-        else if (EqualsIgnoreCase(fcls, "StructProperty")) {
-            if (elem_sz >= 24) cap.kind = AnimPropKind::StructVec3D;
-            else if (elem_sz >= 12) cap.kind = AnimPropKind::StructVec3F;
+            cur_struct = ReadAt<const void*>(cur_struct, prof.ustruct_super);
         }
+    });
+    if (!walked_ok) {
+        return nullptr;
     }
 
     std::lock_guard<std::mutex> lk(cache_mu_);
     if (anim_prop_cache_.size() >= 2048u) {
         for (auto it = anim_prop_cache_.begin(); it != anim_prop_cache_.end(); ) {
-            if (!refl_.ResolveWeak(it->second.cls_weak)) {
+            if (!it->second || !refl_.ResolveWeak(it->second->cls_weak)) {
                 it = anim_prop_cache_.erase(it);
                 ++stale_gc_evictions_;
             } else {
@@ -1093,16 +1238,20 @@ SpfUe54LiveBridge::CachedAnimProp SpfUe54LiveBridge::LookupCachedAnimProp(
         }
         if (anim_prop_cache_.size() >= 2048u) EvictHalfMap(anim_prop_cache_);
     }
-    auto& slot = anim_prop_cache_[uclass];
-    if (slot.cls_weak.expected_ptr != uclass || refl_.ResolveWeak(slot.cls_weak) != uclass) {
-        slot.cls_weak = refl_.MakeWeak(uclass);
-        slot.entries.clear();
+    anim_prop_cache_[uclass] = table;
+    return table;
+}
+
+SpfUe54LiveBridge::CachedAnimProp SpfUe54LiveBridge::LookupCachedAnimProp(
+    const void* uclass, std::string_view prop_name) {
+    if (!IsFastUserPtr(uclass) || prop_name.empty()) return {};
+    const auto table = GetOrBuildAnimClassProps(uclass);
+    if (!table) return {};
+    const uint64_t h = Ue54ReflectionReader::HashShortNameLowerFnv1a(prop_name);
+    if (auto it = table->by_hash.find(h); it != table->by_hash.end()) {
+        return it->second;
     }
-    for (const auto& kv : slot.entries) {
-        if (EqualsIgnoreCase(kv.first, prop_name)) return kv.second;
-    }
-    slot.entries.emplace_back(std::string(prop_name), cap);
-    return cap;
+    return {};
 }
 
 void SpfUe54LiveBridge::InvalidateComponentAnimCache(UeComponentHandle comp) {
@@ -1183,6 +1332,7 @@ void SpfUe54LiveBridge::RecordMidOwner(
     }
     auto& entry = mid_owner_map_[mid];
     entry.comp_weak = refl_.MakeWeak(owner_comp);
+    entry.mid_weak = refl_.MakeWeak(mid);
     entry.slot_index = slot_index;
     TrackCompMidPtrLocked(reinterpret_cast<UeComponentHandle>(owner_comp), mid);
     if (!source_mat_path.empty()) {
@@ -1195,7 +1345,9 @@ std::string SpfUe54LiveBridge::ResolveMidParentMaterialPath(void* mid) {
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
         if (auto it = mid_owner_map_.find(mid); it != mid_owner_map_.end() && !it->second.source_mat_path.empty()) {
-            return it->second.source_mat_path;
+            const bool mid_ok = !it->second.mid_weak.IsSet() || refl_.ResolveWeak(it->second.mid_weak) == mid;
+            if (mid_ok) return it->second.source_mat_path;
+            mid_owner_map_.erase(it);
         }
     }
     if (!mid_parent_prop_probed_) {
@@ -1840,13 +1992,18 @@ void SpfUe54LiveBridge::RebuildSavedSlotCompsBloomLocked() {
 }
 
 void SpfUe54LiveBridge::RebuildSavedNeedInitBloomLocked() {
-    uint64_t mask = 0;
+    uint64_t tmp[64]{};
     for (const auto& [comp, _] : saved_need_init_pp_) {
         const uintptr_t p = static_cast<uintptr_t>(comp);
         if (p == 0) continue;
-        mask |= (1ULL << static_cast<unsigned>(((p >> 4) ^ (p >> 13)) & 63u));
+        const size_t h0 = static_cast<size_t>(((p >> 4) ^ (p >> 17)) & 4095u);
+        const size_t h1 = static_cast<size_t>((((p >> 7) * 2654435761ULL) >> 20) & 4095u);
+        tmp[h0 >> 6] |= (1ULL << (h0 & 63u));
+        tmp[h1 >> 6] |= (1ULL << (h1 & 63u));
     }
-    saved_need_init_bloom_.store(mask, std::memory_order_release);
+    for (size_t i = 0; i < 64u; ++i) {
+        saved_need_init_bloom_[i].store(tmp[i], std::memory_order_release);
+    }
     saved_need_init_count_.store(static_cast<uint32_t>(saved_need_init_pp_.size()), std::memory_order_release);
 }
 
@@ -1866,11 +2023,8 @@ void SpfUe54LiveBridge::RegisterTrackedComponent(UeComponentHandle comp) {
 
 void SpfUe54LiveBridge::UnregisterTrackedComponent(UeComponentHandle comp) {
     if (comp == 0) return;
-    std::lock_guard<std::mutex> lk(cache_mu_);
-    if (component_weaks_.erase(comp) > 0) {
-        RebuildTrackedCompsBloomLocked();
-    RebuildSavedSlotCompsBloomLocked();
-    }
+    // Evict ALL per-component caches & unpin RF_RootSet original materials immediately on unregister/prune!
+    EvictComponentCaches(comp);
 }
 
 bool SpfUe54LiveBridge::IsComponentAlive(UeComponentHandle comp) const {
@@ -1981,20 +2135,42 @@ ComponentVisibilityStatus SpfUe54LiveBridge::QueryComponentVisibility(UeComponen
         return st;
     }
 
+    // Probe direct FProperty bitfield offsets ONCE so visibility checks avoid 3 redundant ProcessEvents per call!
+    if (!comp_vis_props_probed_) {
+        comp_vis_props_probed_ = true;
+        uint32_t off = 0;
+        if (const void* vf = refl_.FindPropertyField(obj, "bVisible", off, nullptr, false)) {
+            const BoolBitSpec bs = ExtractBoolBitSpec(refl_, vf);
+            if (bs.byte_mask != 0) {
+                off_scene_comp_visible_ = off;
+                scene_comp_visible_boff_ = bs.byte_off;
+                scene_comp_visible_bmask_ = bs.byte_mask;
+                scene_comp_visible_fmask_ = bs.field_mask;
+            }
+        }
+    }
+
     bool any_checked = false;
     bool comp_visible = true;
     bool has_vis = false;
-    if (InvokeReflectedFunction(
-            obj, "IsVisible", nullptr,
-            [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
-                for (const auto& p : ps) {
-                    if (p.is_return_param) {
-                        comp_visible = Ue54ReflectionReader::ReadBoolParam(buf, p);
-                        has_vis = true;
-                        break;
-                    }
-                }
-            }) && has_vis) {
+    if (off_scene_comp_visible_ != UINT32_MAX) {
+        comp_visible = ReadBoolBitSpec(
+            obj, off_scene_comp_visible_,
+            {scene_comp_visible_boff_, scene_comp_visible_bmask_, scene_comp_visible_fmask_});
+        has_vis = true;
+    } else if (InvokeReflectedFunction(
+                   obj, "IsVisible", nullptr,
+                   [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
+                       for (const auto& p : ps) {
+                           if (p.is_return_param) {
+                               comp_visible = Ue54ReflectionReader::ReadBoolParam(buf, p);
+                               has_vis = true;
+                               break;
+                           }
+                       }
+                   })) {
+    }
+    if (has_vis) {
         any_checked = true;
         if (!comp_visible) {
             st.supported = true;
@@ -2003,33 +2179,54 @@ ComponentVisibilityStatus SpfUe54LiveBridge::QueryComponentVisibility(UeComponen
     }
 
     bool owner_hidden = false;
-    void* owner = nullptr;
-    InvokeReflectedFunction(
-        obj, "GetOwner", nullptr,
-        [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
-            for (const auto& p : ps) {
-                if (p.is_return_param) {
-                    owner = Ue54ReflectionReader::ReadPtrParam(buf, p);
-                    break;
+    // Fast O(1) OuterPrivate read first (99.9% of UE SceneComponents have AActor as OuterPrivate — 0 ProcessEvents!)
+    void* owner = const_cast<void*>(refl_.GetObjectOuter(obj));
+    if (!owner || !refl_.IsObjectAlive(owner)) {
+        owner = nullptr;
+        InvokeReflectedFunction(
+            obj, "GetOwner", nullptr,
+            [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
+                for (const auto& p : ps) {
+                    if (p.is_return_param) {
+                        owner = Ue54ReflectionReader::ReadPtrParam(buf, p);
+                        break;
+                    }
                 }
-            }
-        });
-    if (!owner) {
-        owner = const_cast<void*>(refl_.GetObjectOuter(obj));
+            });
     }
     if (owner && refl_.IsObjectAlive(owner)) {
+        if (!actor_hidden_prop_probed_) {
+            actor_hidden_prop_probed_ = true;
+            uint32_t off = 0;
+            if (const void* hf = refl_.FindPropertyField(owner, "bHidden", off, nullptr, false)) {
+                const BoolBitSpec bs = ExtractBoolBitSpec(refl_, hf);
+                if (bs.byte_mask != 0) {
+                    off_actor_hidden_ = off;
+                    actor_hidden_boff_ = bs.byte_off;
+                    actor_hidden_bmask_ = bs.byte_mask;
+                    actor_hidden_fmask_ = bs.field_mask;
+                }
+            }
+        }
         bool has_hidden = false;
-        if (InvokeReflectedFunction(
-                owner, "IsHidden", nullptr,
-                [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
-                    for (const auto& p : ps) {
-                        if (p.is_return_param) {
-                            owner_hidden = Ue54ReflectionReader::ReadBoolParam(buf, p);
-                            has_hidden = true;
-                            break;
-                        }
-                    }
-                }) && has_hidden) {
+        if (off_actor_hidden_ != UINT32_MAX) {
+            owner_hidden = ReadBoolBitSpec(
+                owner, off_actor_hidden_,
+                {actor_hidden_boff_, actor_hidden_bmask_, actor_hidden_fmask_});
+            has_hidden = true;
+        } else if (InvokeReflectedFunction(
+                       owner, "IsHidden", nullptr,
+                       [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
+                           for (const auto& p : ps) {
+                               if (p.is_return_param) {
+                                   owner_hidden = Ue54ReflectionReader::ReadBoolParam(buf, p);
+                                   has_hidden = true;
+                                   break;
+                               }
+                           }
+                       })) {
+        }
+        if (has_hidden) {
             any_checked = true;
             if (owner_hidden) {
                 st.supported = true;
@@ -2110,7 +2307,33 @@ void* SpfUe54LiveBridge::FindKismetSystemLibraryCdo() {
     return nullptr;
 }
 
-void* SpfUe54LiveBridge::LoadAssetViaKismet(std::string_view ue_path, bool require_class) {
+void* SpfUe54LiveBridge::FindGameplayStaticsCdo() {
+    if (void* cached = refl_.ResolveWeak(cached_gps_cdo_weak_)) {
+        return cached;
+    }
+    void* cdo = nullptr;
+    if (refl_.Symbols().static_find_object) {
+        cdo = refl_.Symbols().static_find_object(
+            nullptr, nullptr, L"/Script/Engine.Default__GameplayStatics", false);
+    }
+    if (!cdo) {
+        cdo = refl_.FindLoadedObjectByPathOrName("Default__GameplayStatics", false);
+    }
+    if (!cdo) {
+        if (void* gps_cls = ResolveObjectByPath("/Script/Engine.GameplayStatics", false)) {
+            cdo = ResolveClassDefaultObjectFast(gps_cls);
+        }
+    }
+    if (cdo && refl_.IsObjectAlive(cdo)) {
+        cached_gps_cdo_weak_ = refl_.MakeWeak(cdo);
+        return cdo;
+    }
+    return nullptr;
+}
+
+void* SpfUe54LiveBridge::LoadAssetViaKismet(
+    std::string_view ue_path, bool require_class, bool* out_load_invoked) {
+    if (out_load_invoked) *out_load_invoked = false;
     if (ue_path.empty() || !refl_.Symbols().process_event) return nullptr;
     void* ksl = FindKismetSystemLibraryCdo();
     if (!ksl) return nullptr;
@@ -2197,7 +2420,7 @@ void* SpfUe54LiveBridge::LoadAssetViaKismet(std::string_view ue_path, bool requi
 
     void* loaded_obj = nullptr;
     const char* load_fn = require_class ? "LoadClassAsset_Blocking" : "LoadAsset_Blocking";
-    InvokeReflectedFunction(
+    const bool invoked = InvokeReflectedFunction(
         ksl, load_fn,
         [&](void* buf, const std::vector<ReflectedParamInfo>& ps) {
             for (const auto& p : ps) {
@@ -2216,6 +2439,7 @@ void* SpfUe54LiveBridge::LoadAssetViaKismet(std::string_view ue_path, bool requi
                 }
             }
         });
+    if (out_load_invoked) *out_load_invoked = invoked;
     return (loaded_obj && refl_.IsObjectAlive(loaded_obj)) ? loaded_obj : nullptr;
 }
 
@@ -2238,6 +2462,7 @@ void* SpfUe54LiveBridge::ResolveObjectByPath(std::string_view ue_path, bool requ
     }
 
     void* resolved = nullptr;
+    bool kismet_load_invoked = false;
     OwnedUeFString path_w(ue_path);
     if (refl_.Symbols().static_find_object) {
         resolved = refl_.Symbols().static_find_object(nullptr, nullptr, path_w.storage.c_str(), false);
@@ -2248,9 +2473,11 @@ void* SpfUe54LiveBridge::ResolveObjectByPath(std::string_view ue_path, bool requ
     }
     // Zero-RVA UE 5.4 native Pak asset loader via KismetSystemLibrary::LoadAsset_Blocking / LoadClassAsset_Blocking!
     if (!resolved && ue_path.front() == '/') {
-        resolved = LoadAssetViaKismet(ue_path, require_class);
+        resolved = LoadAssetViaKismet(ue_path, require_class, &kismet_load_invoked);
     }
-    if (!resolved) {
+    // Never fall back to a 400k+ GUObjectArray linear scan when LoadAsset_Blocking ALREADY ran StaticLoadObject
+    // for any UE rooted path (StaticLoadObject already checked UE's O(1) hash table + Pak/IoStore!).
+    if (!resolved && !(kismet_load_invoked && !ue_path.empty() && ue_path.front() == '/')) {
         resolved = refl_.FindLoadedObjectByPathOrName(ue_path, require_class);
     }
 
@@ -2414,6 +2641,12 @@ void* SpfUe54LiveBridge::FindPrimaryPlayerController() {
             cached_pc_weak_ = refl_.MakeWeak(pc);
             return pc;
         }
+        // In live UE games (>4096 UObjects), when UWorld is valid during map/title transitions and
+        // LocalPlayers[0]->PlayerController is legitimately null, DO NOT scan 600k UObjects!
+        // ContextNotify (ClientRestart/AcknowledgePossession) pushes the live PC in O(1) the instant it spawns.
+        if (CurrentGObjectsCount() > 4096) {
+            return nullptr;
+        }
     }
 
     if (!refl_.Symbols().gobjects || refl_.Profile().gobjects_chunk_size == 0) return nullptr;
@@ -2439,58 +2672,65 @@ void* SpfUe54LiveBridge::FindPrimaryPlayerController() {
     pc_full_scans_.fetch_add(1, std::memory_order_relaxed);
 
     constexpr uint32_t kSkipFlags = 0x00000010u | 0x00000020u | kUObjDeadFlagsMask; // CDO | Archetype | Dead
+    void* active_pc = nullptr;
     void* fallback_pc = nullptr;
-    for (int32_t i = 0; i < num_elems; ++i) {
-        const uint32_t cidx = static_cast<uint32_t>(i) / prof.gobjects_chunk_size;
-        if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) break;
-        const uint8_t* chunk = chunks[cidx];
-        if (!IsFastUserPtr(chunk)) continue;
-        const uint8_t* item = chunk + static_cast<size_t>(static_cast<uint32_t>(i) % prof.gobjects_chunk_size) * prof.fuobject_item_size;
-        void* obj = ReadAt<void*>(item, prof.fuobject_item_object);
-        const uint32_t flags = ReadAt<uint32_t>(item, prof.fuobject_item_flags);
-        if (!IsFastUserPtr(obj) || (flags & prof.garbage_flags_mask) != 0) continue;
-        int32_t uflags = 0;
-        if (!SafeReadInt32Raw(static_cast<const uint8_t*>(obj) + prof.uobj_flags, uflags)) continue;
-        if ((static_cast<uint32_t>(uflags) & kSkipFlags) != 0) continue;
+    InvokeWithSeh([&]() {
+        for (int32_t i = 0; i < num_elems; ++i) {
+            const uint32_t cidx = static_cast<uint32_t>(i) / prof.gobjects_chunk_size;
+            if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) break;
+            const uint8_t* chunk = chunks[cidx];
+            if (!IsFastUserPtr(chunk)) continue;
+            const uint8_t* item = chunk + static_cast<size_t>(static_cast<uint32_t>(i) % prof.gobjects_chunk_size) * prof.fuobject_item_size;
+            void* obj = ReadAt<void*>(item, prof.fuobject_item_object);
+            const uint32_t flags = ReadAt<uint32_t>(item, prof.fuobject_item_flags);
+            if (!IsFastUserPtr(obj) || (flags & prof.garbage_flags_mask) != 0) continue;
+            int32_t uflags = 0;
+            if (!SafeReadInt32Raw(static_cast<const uint8_t*>(obj) + prof.uobj_flags, uflags)) continue;
+            if ((static_cast<uint32_t>(uflags) & kSkipFlags) != 0) continue;
 
-        bool is_pc = false;
-        const void* obj_cls = refl_.GetObjectClass(obj);
-        if (!IsFastUserPtr(obj_cls)) continue;
-        if (player_controller_class_ != nullptr) {
-            // Zero-allocation O(depth) UClass* SuperStruct pointer walk (survives custom PC subclass names!)
-            const void* cur = obj_cls;
-            for (int depth = 0; IsFastUserPtr(cur) && depth < 16; ++depth) {
-                if (cur == player_controller_class_) {
-                    is_pc = true;
-                    break;
-                }
-                cur = ReadAt<const void*>(cur, prof.ustruct_super);
-            }
-        } else {
-            const std::string cname = refl_.GetClassName(obj);
-            is_pc = (cname.find("PlayerController") != std::string::npos);
-        }
-        if (!is_pc) continue;
-
-        // Prefer the active PlayerController that currently possesses a live Pawn (handles SeamlessTravel transitions!)
-        void* test_pawn = nullptr;
-        const bool has_get_pawn = InvokeReflectedFunction(
-            obj, "K2_GetPawn", nullptr,
-            [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
-                for (const auto& p : ps) {
-                    if (p.is_return_param) {
-                        test_pawn = Ue54ReflectionReader::ReadPtrParam(buf, p);
+            bool is_pc = false;
+            const void* obj_cls = refl_.GetObjectClass(obj);
+            if (!IsFastUserPtr(obj_cls)) continue;
+            if (player_controller_class_ != nullptr) {
+                // Zero-allocation O(depth) UClass* SuperStruct pointer walk (survives custom PC subclass names!)
+                const void* cur = obj_cls;
+                for (int depth = 0; IsFastUserPtr(cur) && depth < 16; ++depth) {
+                    if (cur == player_controller_class_) {
+                        is_pc = true;
                         break;
                     }
+                    cur = ReadAt<const void*>(cur, prof.ustruct_super);
                 }
-            });
-        if (has_get_pawn && test_pawn && refl_.IsObjectAlive(test_pawn)) {
-            NotifyLivePlayerController(obj);
-            return obj;
+            } else {
+                const std::string cname = refl_.GetClassName(obj);
+                is_pc = (cname.find("PlayerController") != std::string::npos);
+            }
+            if (!is_pc) continue;
+
+            // Prefer the active PlayerController that currently possesses a live Pawn (handles SeamlessTravel transitions!)
+            void* test_pawn = nullptr;
+            const bool has_get_pawn = InvokeReflectedFunction(
+                obj, "K2_GetPawn", nullptr,
+                [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
+                    for (const auto& p : ps) {
+                        if (p.is_return_param) {
+                            test_pawn = Ue54ReflectionReader::ReadPtrParam(buf, p);
+                            break;
+                        }
+                    }
+                });
+            if (has_get_pawn && test_pawn && refl_.IsObjectAlive(test_pawn)) {
+                active_pc = obj;
+                return;
+            }
+            if (!fallback_pc && (has_get_pawn || LookupCachedFunction(obj_cls, "ProjectWorldLocationToScreen") != nullptr)) {
+                fallback_pc = obj;
+            }
         }
-        if (!fallback_pc && (has_get_pawn || LookupCachedFunction(obj_cls, "ProjectWorldLocationToScreen") != nullptr)) {
-            fallback_pc = obj;
-        }
+    });
+    if (active_pc) {
+        NotifyLivePlayerController(active_pc);
+        return active_pc;
     }
     if (fallback_pc) NotifyLivePlayerController(fallback_pc);
     return fallback_pc;
@@ -2633,8 +2873,12 @@ void SpfUe54LiveBridge::QueryLiveGameContext(bool& out_in_cutscene, void*& out_p
         }
     }
 
-    const bool pc_changed = (pc != last_observed_pc_);
-    const bool pawn_changed = (pawn != last_observed_pawn_);
+    // ABA-safe weak comparison: even if UE allocates the new map's APlayerController at the exact same address
+    // after OpenLevel, its object_index/serial_number differs -> reliably triggers map_context_changed_!
+    const void* prev_pc = last_observed_pc_weak_.IsSet() ? refl_.ResolveWeak(last_observed_pc_weak_) : nullptr;
+    const void* prev_pawn = last_observed_pawn_weak_.IsSet() ? refl_.ResolveWeak(last_observed_pawn_weak_) : nullptr;
+    const bool pc_changed = (pc != prev_pc);
+    const bool pawn_changed = (pawn != prev_pawn) || (pawn == nullptr && last_observed_pawn_weak_.IsSet());
     const bool cut_changed = (in_cut != last_observed_cutscene_);
     if (!has_logged_context_ || pc_changed || pawn_changed || cut_changed) {
         const bool important_change = (!has_logged_context_ || pc_changed || cut_changed);
@@ -2645,8 +2889,8 @@ void SpfUe54LiveBridge::QueryLiveGameContext(bool& out_in_cutscene, void*& out_p
             player_pawn_changed_ = true;
         }
         has_logged_context_ = true;
-        last_observed_pc_ = pc;
-        last_observed_pawn_ = pawn;
+        last_observed_pc_weak_ = refl_.MakeWeak(pc);
+        last_observed_pawn_weak_ = pawn ? refl_.MakeWeak(pawn) : UeWeakObjectHandle{};
         last_observed_cutscene_ = in_cut;
         // Only log Info on initial/map/cutscene changes; demote routine combat 1/2/3/4 pawn switches to Debug!
         if (important_change) {

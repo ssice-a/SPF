@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 namespace spf {
 
@@ -50,6 +51,9 @@ private:
     static DWORD WINAPI ThreadMain(LPVOID param);
     static void RunLoop(const std::shared_ptr<SharedState>& state);
 
+    std::shared_ptr<SharedState> CopyState() const;
+
+    mutable std::mutex state_mu_;
     std::shared_ptr<SharedState> state_;
     HANDLE thread_ = nullptr;
 };

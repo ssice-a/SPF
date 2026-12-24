@@ -1,3 +1,4 @@
+#include "core/spf_config.h"
 #include "core/spf_core_internal.h"
 #include "core/spf_expression.h"
 #include "core/spf_ini_parser.h"
@@ -137,6 +138,14 @@ bool DetectPointerUsage(const ModProgram& prog) {
         }
         for (const auto& nc : at.niagara_colors) {
             for (const auto& ce : nc.rgba_exprs) {
+                if (ExprUsesPointerOrInteract(ce)) return true;
+            }
+        }
+        for (const auto& ms : at.niagara_override.mat_scalars) {
+            if (ExprUsesPointerOrInteract(ms.value_expr)) return true;
+        }
+        for (const auto& mc : at.niagara_override.mat_colors) {
+            for (const auto& ce : mc.rgba_exprs) {
                 if (ExprUsesPointerOrInteract(ce)) return true;
             }
         }
@@ -570,7 +579,8 @@ bool IsKnownSectionName(std::string_view name) {
 bool CompileModProgramFromIni(
     const IniDocument& doc,
     std::string_view mod_dir,
-    ModProgram& out_program) {
+    ModProgram& out_program,
+    const GameProfileConfig* game_profile) {
     out_program = ModProgram{};
     out_program.mod_dir = std::string(mod_dir);
     out_program.source_path = doc.source_path;
@@ -1103,13 +1113,31 @@ bool CompileModProgramFromIni(
             const std::string mode_s = ToLowerAscii(TrimCopy(sec.GetString("mode")));
             std::string default_prog = "DissolveAmount";
             if (mode_s == "dissolve_direct" || mode_s == "direct_dissolve") {
-                tr.dissolve_parent_path = "/Game/MasterMaterial/Shaders/MainMaterialInstance/Character/MIT_CharacterPBR_Emissive_DirectDissolve";
-                default_prog = "WeaponDissolve";
-                tr.edge_color_param = "WeaponDissolveEdgeColor";
+                tr.dissolve_parent_path =
+                    (game_profile && !game_profile->dissolve_direct_parent.empty())
+                        ? game_profile->dissolve_direct_parent
+                        : "/Game/MasterMaterial/Shaders/MainMaterialInstance/Character/MIT_CharacterPBR_Emissive_DirectDissolve";
+                default_prog =
+                    (game_profile && !game_profile->dissolve_direct_progress.empty())
+                        ? game_profile->dissolve_direct_progress
+                        : "WeaponDissolve";
+                tr.edge_color_param =
+                    (game_profile && !game_profile->dissolve_direct_edge_color.empty())
+                        ? game_profile->dissolve_direct_edge_color
+                        : "WeaponDissolveEdgeColor";
             } else if (mode_s == "dissolve_flowmap" || mode_s == "dissolve_rosy" || mode_s == "rosy_dissolve") {
-                tr.dissolve_parent_path = "/Game/MasterMaterial/MasterShader/VFX/MaterialVariation/Dissolve/MIT_CharacterPBR_Dissolve_FlowMap";
-                default_prog = "0-Time_DissolveOffset";
-                tr.edge_color_param = "1-EdgeColor";
+                tr.dissolve_parent_path =
+                    (game_profile && !game_profile->dissolve_flowmap_parent.empty())
+                        ? game_profile->dissolve_flowmap_parent
+                        : "/Game/MasterMaterial/MasterShader/VFX/MaterialVariation/Dissolve/MIT_CharacterPBR_Dissolve_FlowMap";
+                default_prog =
+                    (game_profile && !game_profile->dissolve_flowmap_progress.empty())
+                        ? game_profile->dissolve_flowmap_progress
+                        : "0-Time_DissolveOffset";
+                tr.edge_color_param =
+                    (game_profile && !game_profile->dissolve_flowmap_edge_color.empty())
+                        ? game_profile->dissolve_flowmap_edge_color
+                        : "1-EdgeColor";
             }
             const std::string custom_dp = NormalizeUePath(sec.GetString("dissolve_parent"));
             if (!custom_dp.empty()) tr.dissolve_parent_path = custom_dp;
@@ -1421,8 +1449,12 @@ bool CompileModProgramFromIni(
             base_mo.parent_match_patterns = SplitTrimmed(sec.GetString("parent.match", sec.GetString("parent_match")), ',');
             base_mo.material_ue_path = NormalizeUePath(sec.GetString("material"));
             base_mo.translucent_parent_path = NormalizeUePath(sec.GetString("translucent_parent"));
-            base_mo.opacity_param_name = TrimCopy(sec.GetString("opacity_param", "Opacity Translucent Value"));
-            if (base_mo.opacity_param_name.empty()) base_mo.opacity_param_name = "Opacity Translucent Value";
+            const std::string def_op_param =
+                (game_profile && !game_profile->opacity_param.empty())
+                    ? game_profile->opacity_param
+                    : "Opacity Translucent Value";
+            base_mo.opacity_param_name = TrimCopy(sec.GetString("opacity_param", def_op_param));
+            if (base_mo.opacity_param_name.empty()) base_mo.opacity_param_name = def_op_param;
             std::string err;
             if (!CompileExpression(sec.GetString("when"), var_lookup, nullptr, base_mo.when_expr, err, interact_lookup, anim_lookup)) {
                 out_program.diagnostics.push_back({sec.line, sec.name, "MaterialOverride when expr error: " + err});
@@ -1590,10 +1622,209 @@ bool CompileModProgramFromIni(
                     continue;
                 }
             }
-            // Native UE Niagara User Parameters: niagara.<Param>=<expr>, niagara.vec.<Param>=x,y,z, niagara.color.<Param>=r,g,b[,a]
+            // Native UE Niagara Template Overrides + User Parameters:
+            //   Template overrides: niagara.clone, niagara.clear_effect_type, niagara.emitter_index,
+            //                       niagara.sub_image, niagara.mat.parent, niagara.mat.tex.<P>,
+            //                       niagara.mat.scalar.<P>, niagara.mat.color.<P>,
+            //                       niagara.mesh, niagara.mesh_scales, niagara.mesh_cast_shadows
+            //   User parameters   : niagara.<Param>=<expr>, niagara.vec.<Param>=x,y,z, niagara.color.<Param>=r,g,b[,a]
             bool at_ok = true;
+            bool explicit_clone_key = false;
+            bool explicit_clear_effect_type = false;
+            bool any_template_override_key = false;
+            auto parse_bool_strict = [](std::string_view sv, bool& out_val) -> bool {
+                const std::string low = ToLowerAscii(TrimCopy(sv));
+                if (low == "true" || low == "1" || low == "yes" || low == "on") { out_val = true; return true; }
+                if (low == "false" || low == "0" || low == "no" || low == "off") { out_val = false; return true; }
+                return false;
+            };
             for (const auto& e : sec.entries) {
-                if (StartsWithIgnoreCase(e.key, "niagara.vec.") && e.key.size() > 12) {
+                if (EqualsIgnoreCase(e.key, "niagara.clone")) {
+                    bool bv = false;
+                    if (!parse_bool_strict(e.value, bv)) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.clone expects true/false"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_override.clone = bv;
+                    explicit_clone_key = true;
+                } else if (EqualsIgnoreCase(e.key, "niagara.clear_effect_type")) {
+                    bool bv = true;
+                    if (!parse_bool_strict(e.value, bv)) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.clear_effect_type expects true/false"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_override.clear_effect_type = bv;
+                    explicit_clear_effect_type = true;
+                    if (bv) any_template_override_key = true;
+                } else if (EqualsIgnoreCase(e.key, "niagara.emitter_index")) {
+                    int eidx = 0;
+                    if (!TryParseInt(e.value, eidx) || eidx < -1) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.emitter_index expects integer >= -1"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_override.emitter_index = eidx;
+                } else if (EqualsIgnoreCase(e.key, "niagara.sub_image")) {
+                    const auto comps = SplitTrimmed(e.value, ',');
+                    double sx = 0.0, sy = 0.0;
+                    if (comps.size() != 2 || !TryParseDouble(comps[0], sx) || !TryParseDouble(comps[1], sy) ||
+                        !std::isfinite(sx) || !std::isfinite(sy) || sx <= 0.0 || sy <= 0.0) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.sub_image expects 2 positive numbers: cols, rows"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_override.has_sub_image = true;
+                    at.niagara_override.sub_image = {static_cast<float>(sx), static_cast<float>(sy)};
+                    any_template_override_key = true;
+                } else if (EqualsIgnoreCase(e.key, "niagara.mat.parent")) {
+                    const std::string p = NormalizeUePath(e.value);
+                    if (p.empty()) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.mat.parent expects a non-empty UE material path"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_override.mat_parent_path = p;
+                    any_template_override_key = true;
+                } else if (StartsWithIgnoreCase(e.key, "niagara.mat.tex.") && e.key.size() > 16) {
+                    const std::string pname = TrimCopy(std::string_view(e.key).substr(16));
+                    const std::string tpath = NormalizeUePath(e.value);
+                    if (pname.empty() || tpath.empty()) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.mat.tex.<Param> expects a non-empty UE texture path"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_override.mat_textures.emplace_back(pname, tpath);
+                    any_template_override_key = true;
+                } else if (StartsWithIgnoreCase(e.key, "niagara.mat.scalar.") && e.key.size() > 19) {
+                    NiagaraTemplateOverrideDecl::ScalarExprItem ms;
+                    ms.param_name = TrimCopy(std::string_view(e.key).substr(19));
+                    if (ms.param_name.empty() ||
+                        !CompileExpression(e.value, var_lookup, nullptr, ms.value_expr, err, interact_lookup, anim_lookup)) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "Attach niagara.mat.scalar expr error: " + err});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_override.mat_scalars.push_back(std::move(ms));
+                    any_template_override_key = true;
+                } else if (StartsWithIgnoreCase(e.key, "niagara.mat.color.") && e.key.size() > 18) {
+                    NiagaraTemplateOverrideDecl::ColorExprItem mc;
+                    mc.param_name = TrimCopy(std::string_view(e.key).substr(18));
+                    const auto comps = SplitTopLevelCommas(e.value);
+                    if (mc.param_name.empty() || comps.size() < 3 || comps.size() > 4) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.mat.color expects r,g,b[,a]"});
+                        at_ok = false;
+                        continue;
+                    }
+                    bool col_ok = true;
+                    for (size_t ci = 0; ci < 4; ++ci) {
+                        const std::string expr_txt = (ci < comps.size()) ? comps[ci] : "1.0";
+                        if (!CompileExpression(expr_txt, var_lookup, nullptr, mc.rgba_exprs[ci], err, interact_lookup, anim_lookup)) {
+                            out_program.diagnostics.push_back({e.line, sec.name, "Attach niagara.mat.color expr error: " + err});
+                            col_ok = false;
+                            at_ok = false;
+                            break;
+                        }
+                    }
+                    if (col_ok) {
+                        at.niagara_override.mat_colors.push_back(std::move(mc));
+                        any_template_override_key = true;
+                    }
+                } else if (EqualsIgnoreCase(e.key, "niagara.mesh")) {
+                    const std::string mp = NormalizeUePath(e.value);
+                    if (mp.empty()) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.mesh expects a non-empty UE StaticMesh path"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_override.mesh_path = mp;
+                    any_template_override_key = true;
+                } else if (EqualsIgnoreCase(e.key, "niagara.mesh_scales")) {
+                    const auto toks = SplitTrimmed(e.value, ',');
+                    if (toks.empty() || toks.size() > 16) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.mesh_scales expects 1..16 positive numbers"});
+                        at_ok = false;
+                        continue;
+                    }
+                    std::vector<float> parsed;
+                    parsed.reserve(toks.size());
+                    bool scales_ok = true;
+                    for (const auto& tok : toks) {
+                        double sv = 0.0;
+                        if (!TryParseDouble(tok, sv) || !std::isfinite(sv) || sv <= 0.0) {
+                            out_program.diagnostics.push_back({e.line, sec.name, "niagara.mesh_scales values must be positive numbers"});
+                            scales_ok = false;
+                            at_ok = false;
+                            break;
+                        }
+                        parsed.push_back(static_cast<float>(sv));
+                    }
+                    if (scales_ok) {
+                        at.niagara_override.mesh_scales = std::move(parsed);
+                        any_template_override_key = true;
+                    }
+                } else if (EqualsIgnoreCase(e.key, "niagara.mesh_cast_shadows")) {
+                    bool bv = false;
+                    if (!parse_bool_strict(e.value, bv)) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.mesh_cast_shadows expects true/false"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_override.mesh_cast_shadows = bv;
+                    any_template_override_key = true;
+                } else if (StartsWithIgnoreCase(e.key, "niagara.curve_scale.") && e.key.size() > 20) {
+                    const std::string cname = TrimCopy(std::string_view(e.key).substr(20));
+                    double sv = 0.0;
+                    if (cname.empty() || !TryParseDouble(e.value, sv) || !std::isfinite(sv)) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.curve_scale.<Name> expects a finite number"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_override.curve_scales.emplace_back(cname, static_cast<float>(sv));
+                    any_template_override_key = true;
+                } else if (EqualsIgnoreCase(e.key, "niagara.ground_trace")) {
+                    bool bv = false;
+                    if (!parse_bool_strict(e.value, bv)) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.ground_trace expects true/false"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_ground_trace.enabled = bv;
+                } else if (EqualsIgnoreCase(e.key, "niagara.ground_trace_offset")) {
+                    const auto comps = SplitTopLevelCommas(e.value);
+                    if (comps.size() != 3) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.ground_trace_offset expects 3 expressions: x,y,z"});
+                        at_ok = false;
+                        continue;
+                    }
+                    bool off_ok = true;
+                    for (size_t ci = 0; ci < 3; ++ci) {
+                        if (!CompileExpression(comps[ci], var_lookup, nullptr, at.niagara_ground_trace.offset_exprs[ci], err, interact_lookup, anim_lookup)) {
+                            out_program.diagnostics.push_back({e.line, sec.name, "Attach niagara.ground_trace_offset expr error: " + err});
+                            off_ok = false;
+                            at_ok = false;
+                            break;
+                        }
+                    }
+                    if (off_ok) at.niagara_ground_trace.has_offset_expr = true;
+                } else if (EqualsIgnoreCase(e.key, "niagara.ground_trace_dist")) {
+                    double dv = 0.0;
+                    if (!TryParseDouble(e.value, dv) || !std::isfinite(dv) || dv <= 0.0) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.ground_trace_dist expects a positive number (cm)"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_ground_trace.max_dist = static_cast<float>(std::clamp(dv, 10.0, 5000.0));
+                } else if (EqualsIgnoreCase(e.key, "niagara.ground_trace_interval")) {
+                    double iv = 0.0;
+                    if (!TryParseDouble(e.value, iv) || !std::isfinite(iv) || iv <= 0.0) {
+                        out_program.diagnostics.push_back({e.line, sec.name, "niagara.ground_trace_interval expects a positive number (seconds)"});
+                        at_ok = false;
+                        continue;
+                    }
+                    at.niagara_ground_trace.interval = static_cast<float>(std::clamp(iv, 0.01, 2.0));
+                } else if (StartsWithIgnoreCase(e.key, "niagara.vec.") && e.key.size() > 12) {
                     AttachmentDecl::NiagaraVec3ExprItem nv;
                     nv.param_name = TrimCopy(std::string_view(e.key).substr(12));
                     const auto comps = SplitTopLevelCommas(e.value);
@@ -1642,6 +1873,19 @@ bool CompileModProgramFromIni(
                     }
                     at.niagara_scalars.push_back(std::move(ns));
                 }
+            }
+            // Spec §2: auto-enable clone=true when any template override is declared; clear_effect_type defaults to clone
+            if (any_template_override_key && !explicit_clone_key) {
+                at.niagara_override.clone = true;
+            }
+            if (at.niagara_override.clone && !explicit_clear_effect_type) {
+                at.niagara_override.clear_effect_type = true;
+            }
+            if (at.niagara_path.empty() &&
+                (at.niagara_override.HasAnyOverride() || at.niagara_ground_trace.enabled ||
+                 !at.niagara_scalars.empty() || !at.niagara_vectors.empty() || !at.niagara_colors.empty())) {
+                out_program.diagnostics.push_back({sec.line, sec.name, "[Attach*] niagara.* keys require 'niagara=<UE asset path>'"});
+                at_ok = false;
             }
             if (at_ok) out_program.attachments.push_back(std::move(at));
         } else if (StartsWithIgnoreCase(sec.name, "Section")) {
@@ -2305,6 +2549,15 @@ bool CompileModProgramFromIni(
             }
             for (const auto& nc : at.niagara_colors) {
                 for (const auto& ce : nc.rgba_exprs) mark_expr_dom(ce, kDomAttachments);
+            }
+            for (const auto& ms : at.niagara_override.mat_scalars) {
+                mark_expr_dom(ms.value_expr, kDomAttachments);
+            }
+            for (const auto& mc : at.niagara_override.mat_colors) {
+                for (const auto& ce : mc.rgba_exprs) mark_expr_dom(ce, kDomAttachments);
+            }
+            if (at.niagara_ground_trace.enabled && at.niagara_ground_trace.has_offset_expr) {
+                for (const auto& oe : at.niagara_ground_trace.offset_exprs) mark_expr_dom(oe, kDomAttachments);
             }
         }
         for (const auto& anim : out_program.animations) {

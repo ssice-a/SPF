@@ -258,6 +258,47 @@ struct SpringDecl {
     double max_value = 1.0;
 };
 
+struct NiagaraTemplateOverrideDecl {
+    struct ScalarExprItem {
+        std::string param_name;
+        CompiledExpression value_expr;
+    };
+    struct ColorExprItem {
+        std::string param_name;
+        std::array<CompiledExpression, 4> rgba_exprs;
+    };
+
+    bool clone = false;
+    bool clear_effect_type = false; // Auto-defaults to true whenever clone==true unless explicitly set false
+    int emitter_index = 0;          // 0 = first emitter, -1 = all emitters
+    bool has_sub_image = false;
+    std::array<float, 2> sub_image = {1.0f, 1.0f};
+    std::string mat_parent_path;
+    std::vector<std::pair<std::string, std::string>> mat_textures; // (param_name, normalized UE texture path)
+    std::vector<ScalarExprItem> mat_scalars;                       // niagara.mat.scalar.<Param>=<expr>
+    std::vector<ColorExprItem> mat_colors;                         // niagara.mat.color.<Param>=r,g,b[,a]
+    std::string mesh_path;                                         // Optional 3D UStaticMesh upgrade
+    std::vector<float> mesh_scales;                                // Optional per-slot scales for Meshes[]
+    bool mesh_cast_shadows = false;
+    std::vector<std::pair<std::string, float>> curve_scales;       // niagara.curve_scale.<Name>=<float> (scales ShaderLUT in-place)
+
+    bool HasMaterialOverride() const {
+        return !mat_parent_path.empty() || !mat_textures.empty() || !mat_scalars.empty() || !mat_colors.empty();
+    }
+    bool HasAnyOverride() const {
+        return clone || clear_effect_type || has_sub_image || HasMaterialOverride() ||
+               !mesh_path.empty() || !mesh_scales.empty() || mesh_cast_shadows || !curve_scales.empty();
+    }
+};
+
+struct NiagaraGroundTraceDecl {
+    bool enabled = false;
+    bool has_offset_expr = false;
+    std::array<CompiledExpression, 3> offset_exprs; // Local offset (cm) in Niagara component space (rotates with character)
+    float max_dist = 500.0f;                        // Downward trace distance in cm (clamped [10, 5000])
+    float interval = 0.05f;                         // Sampling interval in seconds (clamped [0.01, 2.0])
+};
+
 struct AttachmentDecl {
     std::string section_id;
     std::string id;
@@ -268,6 +309,8 @@ struct AttachmentDecl {
     std::string mesh_path;        // Independent UE USkeletalMesh (/Game/...)
     std::string static_mesh_path; // Lightweight UE UStaticMesh (/Game/...)
     std::string niagara_path;     // Native UE UNiagaraSystem (/Game/.../NS_xxx)
+    NiagaraTemplateOverrideDecl niagara_override;
+    NiagaraGroundTraceDecl niagara_ground_trace;
     std::string mount_bone;
     bool copy_pose = false;
     std::array<float, 9> offset = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f}; // loc, rot(deg), scale
@@ -624,10 +667,15 @@ struct ModProgram {
     bool MatchesMeshPath(std::string_view normalized_ue_path, std::string_view short_name = {}) const;
 };
 
+struct GameProfileConfig;
+
 // Compile mod.ini document into immutable validated ModProgram.
+// Pass external game_profile (loaded from _SPF\game_profile.ini) to resolve update-resilient
+// dissolve presets & default shader parameters without relying on C++ fallbacks.
 bool CompileModProgramFromIni(
     const IniDocument& doc,
     std::string_view mod_dir,
-    ModProgram& out_program);
+    ModProgram& out_program,
+    const GameProfileConfig* game_profile = nullptr);
 
 } // namespace spf

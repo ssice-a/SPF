@@ -753,14 +753,15 @@ bool X64Detour::Install(void* target, void* detour, void** out_trampoline, std::
     alloc_block_ = block;
     stolen_len_ = src_pos;
     used_near_jmp_ = use_near_jmp;
+    patched_ = true;
     installed_ = true;
     if (out_trampoline) *out_trampoline = tramp;
     return true;
 #endif
 }
 
-void X64Detour::Uninstall() {
-    if (!installed_) return;
+void X64Detour::UnpatchTarget() {
+    if (!patched_) return;
 #ifdef _WIN32
     if (target_ && stolen_len_ > 0) {
         const size_t prot_len = used_near_jmp_ ? 8u : stolen_len_;
@@ -782,18 +783,35 @@ void X64Detour::Uninstall() {
             FlushInstructionCache(GetCurrentProcess(), target_, prot_len);
         }
     }
+#endif
+    patched_ = false;
+    installed_ = false;
+    target_ = nullptr;
+    stolen_len_ = 0;
+    used_near_jmp_ = false;
+}
+
+void X64Detour::ReleaseTrampoline() {
+#ifdef _WIN32
     if (alloc_block_) {
-        // Brief grace period so any thread currently exiting the relay/trampoline finishes before releasing slot.
-        Sleep(1);
         FreeNearTrampolineSlot(alloc_block_);
     }
 #endif
-    installed_ = false;
-    used_near_jmp_ = false;
-    target_ = nullptr;
     trampoline_ = nullptr;
     alloc_block_ = nullptr;
-    stolen_len_ = 0;
+}
+
+void X64Detour::Uninstall() {
+    if (!installed_ && !patched_ && !alloc_block_) return;
+    const bool had_patch = patched_;
+    UnpatchTarget();
+#ifdef _WIN32
+    if (had_patch && alloc_block_) {
+        // Brief grace period so any thread currently exiting the relay/trampoline finishes before releasing slot.
+        Sleep(1);
+    }
+#endif
+    ReleaseTrampoline();
 }
 
 bool LooksLikeSecurityCheckCookie(

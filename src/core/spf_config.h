@@ -10,15 +10,68 @@
 
 namespace spf {
 
-// Update-resilient external game profile loaded from _SPF\game_profile.ini (zero C++ hardcoding!).
+// Update-resilient external game profile loaded from _SPF\game_profile.ini
+// (+ optional _SPF\game_profile.user.ini overlay — zero C++ hardcoding!).
+struct AntiFadeMpcRule {
+    std::string asset_path;
+    std::string param_name;
+    float disable_value = 0.0f;
+    float restore_value = 0.0f;
+};
+
+struct AntiFadeCvarRule {
+    std::string name;
+    std::string disable_value;
+    std::string restore_value;
+};
+
+struct AntiFadeFieldRule {
+    std::string system_class; // e.g. "NPCFlowManager"
+    std::string config_prop;  // e.g. "NPCFlowConfig"
+    std::string struct_prop;  // Optional nested UStruct property, e.g. "DPlayerCollisionData"
+    std::string field_prop;   // Float property name, e.g. "CollisionFadeRadius"
+    float target_value = 0.0f;
+};
+
+struct AntiFadeProfileConfig {
+    std::string ignore_dither_system;
+    std::string ignore_dither_func;
+    int64_t ignore_dither_reason = 3;
+    std::vector<AntiFadeFieldRule> field_rules;
+    std::vector<AntiFadeCvarRule> cvars;
+    std::vector<AntiFadeMpcRule> mpc_scalars;
+
+    static AntiFadeProfileConfig Defaults();
+};
+
+struct HideUidWidgetRule {
+    std::string widget_class;      // e.g. "UMG_Common_BottomPlayerInfo_C"
+    std::string child_widget;      // Empty = hide the root UUserWidget itself
+    uint8_t hidden_visibility = 1; // ESlateVisibility: 1=Collapsed, 2=Hidden
+};
+
+struct HideUidProfileConfig {
+    std::vector<HideUidWidgetRule> widget_rules;
+
+    static HideUidProfileConfig Defaults();
+};
+
 struct GameProfileConfig {
-    std::vector<std::pair<std::string, std::string>> character_names; // lower key -> display_zh
+    int profile_version = 0;
+    std::vector<std::pair<std::string, std::string>> character_names; // optional user alias: lower key -> display label
     std::vector<std::string> translucent_parents;
     std::string opacity_param;
     std::string opacity_masked_param;
     std::vector<std::pair<std::string, float>> translucent_reset_scalars; // e.g. ("Fresnel Rim Only", 0.0f)
+    uint32_t morph_usage_bit_override = 0; // 0 = auto / default 0x20
     std::string dissolve_direct_parent;
+    std::string dissolve_direct_progress;
+    std::string dissolve_direct_edge_color;
     std::string dissolve_flowmap_parent;
+    std::string dissolve_flowmap_progress;
+    std::string dissolve_flowmap_edge_color;
+    AntiFadeProfileConfig anti_fade = AntiFadeProfileConfig::Defaults();
+    HideUidProfileConfig hide_uid = HideUidProfileConfig::Defaults();
 };
 
 struct GlobalConfig {
@@ -52,6 +105,7 @@ struct GlobalConfig {
     bool enable_zero_flicker_guard = true;
     bool reset_physics_on_teleport = true;
     bool disable_camera_fade = true;
+    bool hide_uid = true;
     std::string log_level = "info";
 
     static GlobalConfig Defaults();
@@ -124,5 +178,11 @@ bool LoadCustomMeshProfileFromIni(const std::string& ini_path, CustomMeshProfile
 bool LoadGlobalConfig(const std::string& ini_path, GlobalConfig& out_cfg, std::string* out_error = nullptr);
 bool SaveGlobalConfig(const std::string& ini_path, const GlobalConfig& cfg, std::string* out_error = nullptr);
 bool LoadGameProfileConfig(const std::string& ini_path, GameProfileConfig& out_profile, std::string* out_error = nullptr);
+bool LoadGameProfileWithUserOverlay(
+    const std::string& base_ini_path,
+    GameProfileConfig& out_profile,
+    std::string* out_error = nullptr,
+    bool* out_loaded_user = nullptr);
+std::string ComputeUserGameProfilePath(const std::string& base_ini_path);
 
 } // namespace spf

@@ -74,18 +74,39 @@ bool SpfUe54ClassVTableHooker::AutoDiscoverSymbolsInImage(
                 pe_timestamp = nt->FileHeader.TimeDateStamp;
                 pe_size_of_image = nt->OptionalHeader.SizeOfImage;
                 pe_entry_point = nt->OptionalHeader.AddressOfEntryPoint;
+                auto append_readable_spans = [](const uint8_t* start, size_t total_sz, std::vector<MemRange>& dst) {
+                    const uintptr_t end_addr = reinterpret_cast<uintptr_t>(start) + total_sz;
+                    uintptr_t cur = reinterpret_cast<uintptr_t>(start);
+                    while (cur < end_addr) {
+                        MEMORY_BASIC_INFORMATION mbi{};
+                        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0) {
+                            break;
+                        }
+                        const uintptr_t reg_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                        const uintptr_t next = (reg_end > cur) ? std::min(reg_end, end_addr) : end_addr;
+                        const DWORD p = mbi.Protect & 0xFFu;
+                        const bool readable = (mbi.State == MEM_COMMIT) &&
+                                              ((mbi.Protect & PAGE_GUARD) == 0u) &&
+                                              (p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
+                                               p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY);
+                        if (readable && next > cur) {
+                            dst.push_back({reinterpret_cast<const uint8_t*>(cur), static_cast<size_t>(next - cur)});
+                        }
+                        cur = next;
+                    }
+                };
                 const auto* sec = IMAGE_FIRST_SECTION(nt);
                 for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
                     const size_t va = sec[i].VirtualAddress;
                     const size_t vsz = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
                     if (va == 0 || vsz == 0 || va + vsz > image_size) continue;
                     const uint8_t* sptr = raw_base + va;
-                    if (!IsReadable(sptr, std::min<size_t>(vsz, 64))) continue;
                     const DWORD ch = sec[i].Characteristics;
                     if (ch & IMAGE_SCN_MEM_EXECUTE) {
-                        exec_ranges.push_back({sptr, vsz});
-                    } else if ((ch & IMAGE_SCN_MEM_READ) && (ch & IMAGE_SCN_MEM_WRITE)) {
-                        data_ranges.push_back({sptr, vsz});
+                        append_readable_spans(sptr, vsz, exec_ranges);
+                    }
+                    if ((ch & IMAGE_SCN_MEM_READ) && (ch & IMAGE_SCN_MEM_WRITE)) {
+                        append_readable_spans(sptr, vsz, data_ranges);
                     }
                 }
             }
@@ -422,6 +443,7 @@ bool SpfUe54ClassVTableHooker::AutoDiscoverSymbolsInImage(
         }
     }
 
+    bridge.RefreshReadyFlag();
     return syms.gnames != nullptr && syms.gobjects != nullptr;
 }
 
@@ -523,6 +545,9 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
             } else if (!out_cdos.kismet_mat_lib_cdo && EqualsIgnoreCase(name, "Default__KismetMaterialLibrary")) {
                 out_cdos.kismet_mat_lib_cdo = obj;
                 bridge.CacheMaterialLibrary(obj);
+            } else if (!out_cdos.gameplay_statics_cdo && EqualsIgnoreCase(name, "Default__GameplayStatics")) {
+                out_cdos.gameplay_statics_cdo = obj;
+                bridge.CacheGameplayStatics(obj);
             } else if (!out_cdos.user_widget_cdo && EqualsIgnoreCase(name, "Default__UserWidget")) {
                 out_cdos.user_widget_cdo = obj;
             } else if (!out_cdos.widget_tree_cdo && EqualsIgnoreCase(name, "Default__WidgetTree")) {
@@ -577,6 +602,72 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
             }
         }
 
+        // 3a-0) Auto-calibrate UStruct::SuperStruct / Children / ChildProperties from known CoreUObject
+        //       inheritance chain (USkeletalMeshComponent -> USkinnedMeshComponent -> ... -> UObject).
+        //       Protects against future UE 5.5/5.6+ UStruct layout shifts with ZERO manual INI edits!
+        auto& mprof = refl.MutableProfile();
+        if (out_cdos.skeletal_mesh_cdo && out_cdos.skinned_mesh_cdo) {
+            const void* cls_skel = refl.GetObjectClass(out_cdos.skeletal_mesh_cdo);
+            const void* cls_skinned = refl.GetObjectClass(out_cdos.skinned_mesh_cdo);
+            const void* anc_prim = out_cdos.primitive_comp_cdo ? refl.GetObjectClass(out_cdos.primitive_comp_cdo) : nullptr;
+            const void* anc_scene = out_cdos.scene_comp_cdo ? refl.GetObjectClass(out_cdos.scene_comp_cdo) : nullptr;
+            const void* anc_actor = out_cdos.actor_comp_cdo ? refl.GetObjectClass(out_cdos.actor_comp_cdo) : nullptr;
+            if (cls_skel && cls_skinned && cls_skel != cls_skinned) {
+                auto verify_super_off = [&](uint32_t off) -> bool {
+                    if (!IsReadable(cls_skel, off + sizeof(void*))) return false;
+                    if (ReadField<const void*>(cls_skel, off) != cls_skinned) return false;
+                    if (!anc_prim && !anc_scene && !anc_actor) return true;
+                    const void* cur = cls_skinned;
+                    for (int hop = 0; cur && hop < 10; ++hop) {
+                        if (cur == anc_prim || cur == anc_scene || cur == anc_actor ||
+                            EqualsIgnoreCase(refl.GetObjectName(cur), "Object")) {
+                            return true;
+                        }
+                        if (!IsReadable(cur, off + sizeof(void*))) break;
+                        const void* nxt = ReadField<const void*>(cur, off);
+                        if (nxt == cur) break;
+                        cur = nxt;
+                    }
+                    return false;
+                };
+                uint32_t cal_super = mprof.ustruct_super;
+                bool super_found = verify_super_off(cal_super);
+                if (!super_found) {
+                    for (uint32_t cand = 0x30u; cand <= 0x78u; cand += 8u) {
+                        if (verify_super_off(cand)) {
+                            cal_super = cand;
+                            super_found = true;
+                            break;
+                        }
+                    }
+                }
+                if (super_found && cal_super != mprof.ustruct_super) {
+                    const uint32_t old_super = mprof.ustruct_super;
+                    mprof.ustruct_super = cal_super;
+                    // Verify Children / ChildProperties shifted in lockstep (standard UE5 UStruct layout:
+                    // SuperStruct (+0x00), Children (+0x08), ChildProperties (+0x10)).
+                    void* probe_fn = refl.FindFunction(out_cdos.skinned_mesh_cdo, "ShowMaterialSection", false);
+                    if (!probe_fn) probe_fn = refl.FindFunction(out_cdos.skinned_mesh_cdo, "SetMaterial", false);
+                    if (!probe_fn) {
+                        const uint32_t saved_ch = mprof.ustruct_children;
+                        const uint32_t saved_cp = mprof.ustruct_child_properties;
+                        mprof.ustruct_children = cal_super + 0x08u;
+                        mprof.ustruct_child_properties = cal_super + 0x10u;
+                        probe_fn = refl.FindFunction(out_cdos.skinned_mesh_cdo, "ShowMaterialSection", false);
+                        if (!probe_fn) probe_fn = refl.FindFunction(out_cdos.skinned_mesh_cdo, "SetMaterial", false);
+                        if (!probe_fn) {
+                            mprof.ustruct_children = saved_ch;
+                            mprof.ustruct_child_properties = saved_cp;
+                        }
+                    }
+                    SpfLogger::Instance().Log(
+                        LogLevel::Info, "UE54",
+                        "Calibrated UStruct ABI (shifted 0x%X -> 0x%X): SuperStruct=0x%X Children=0x%X ChildProperties=0x%X",
+                        old_super, cal_super, mprof.ustruct_super, mprof.ustruct_children, mprof.ustruct_child_properties);
+                }
+            }
+        }
+
         // Collect ALL CDOs deriving from USkinnedMeshComponent so game-custom C++ skeletal mesh subclasses
         // get ProcessEvent + OnRegister + OnUnregister + SetSkinnedAssetAndUpdate hooked ONCE at startup!
         if (out_cdos.skinned_mesh_cdo) {
@@ -589,8 +680,8 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
                             out_cdos.skinned_subclass_cdos.push_back(cdo);
                             break;
                         }
-                        if (!IsReadable(cls, prof.ustruct_super + sizeof(void*))) break;
-                        cls = ReadField<const void*>(cls, prof.ustruct_super);
+                        if (!IsReadable(cls, mprof.ustruct_super + sizeof(void*))) break;
+                        cls = ReadField<const void*>(cls, mprof.ustruct_super);
                     }
                 }
             }
@@ -598,7 +689,6 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
 
         // 3a) Auto-calibrate FField / FProperty ABI directly from live ShowMaterialSection UFunction!
         //     Handles both UE 5.3/5.4 compact 8-byte FFieldVariant (next=0x18, off=0x44) and 16-byte (next=0x20, off=0x4C).
-        auto& mprof = refl.MutableProfile();
         void* sk_primary = out_cdos.skinned_mesh_cdo ? out_cdos.skinned_mesh_cdo : out_cdos.skeletal_mesh_cdo;
         if (sk_primary) {
             void* show_fn = refl.FindFunction(sk_primary, "ShowMaterialSection", false);
@@ -923,6 +1013,53 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
             void** vt_prim = out_cdos.primitive_comp_cdo ? ReadField<void**>(out_cdos.primitive_comp_cdo, prof.uobj_vtable) : nullptr;
             void** vt_skinned = out_cdos.skinned_mesh_cdo ? ReadField<void**>(out_cdos.skinned_mesh_cdo, prof.uobj_vtable) : nullptr;
             void** vt_skeletal = out_cdos.skeletal_mesh_cdo ? ReadField<void**>(out_cdos.skeletal_mesh_cdo, prof.uobj_vtable) : nullptr;
+            void** vt_post_ref = out_cdos.widget_bp_lib_cdo
+                                     ? ReadField<void**>(out_cdos.widget_bp_lib_cdo, prof.uobj_vtable)
+                                     : (out_cdos.kismet_sys_lib_cdo
+                                            ? ReadField<void**>(out_cdos.kismet_sys_lib_cdo, prof.uobj_vtable)
+                                            : (out_cdos.button_cdo ? ReadField<void**>(out_cdos.button_cdo, prof.uobj_vtable) : nullptr));
+
+            // (0) Auto-calibrate UObject::PostLoad vtable slot via UE 5.4's 4-slot fingerprint:
+            //     [idx-2]=ResolveSubobject (ret false), [idx-1]=IsReadyForAsyncPostLoad (ret true),
+            //     [idx]=PostLoad (non-empty & distinct across CDOs), [idx+3]=IsReadyForFinishDestroy (ret true).
+            {
+                void** vt_post_a = vt_skinned ? vt_skinned : vt_skeletal;
+                if (vt_post_a && vt_post_ref && vt_post_a != vt_post_ref) {
+                    uint32_t matched_pl = UINT32_MAX;
+                    int match_cnt = 0;
+                    const uint32_t max_pl = std::min<uint32_t>(45u, mprof.vtable_process_event > 4u ? mprof.vtable_process_event - 4u : 45u);
+                    for (uint32_t idx = 10u; idx <= max_pl; ++idx) {
+                        if (!IsReadable(&vt_post_a[idx - 2u], 6u * sizeof(void*)) ||
+                            !IsReadable(&vt_post_ref[idx - 2u], 6u * sizeof(void*))) {
+                            break;
+                        }
+                        if (!is_returns_false_stub(vt_post_a[idx - 2u]) ||
+                            !is_returns_false_stub(vt_post_ref[idx - 2u])) {
+                            continue;
+                        }
+                        if (!is_returns_true_stub(vt_post_a[idx - 1u]) ||
+                            !is_returns_true_stub(vt_post_ref[idx - 1u])) {
+                            continue;
+                        }
+                        if (!vt_post_a[idx] || !vt_post_ref[idx] || vt_post_a[idx] == vt_post_ref[idx] ||
+                            is_empty_void_stub(vt_post_a[idx])) {
+                            continue;
+                        }
+                        if (!is_returns_true_stub(vt_post_ref[idx + 3u])) {
+                            continue;
+                        }
+                        matched_pl = idx;
+                        ++match_cnt;
+                    }
+                    if (match_cnt == 1 && matched_pl != UINT32_MAX) {
+                        mprof.vtable_post_load = matched_pl;
+                        SpfLogger::Instance().Log(
+                            LogLevel::Info, "UE54",
+                            "Calibrated UObject::PostLoad at vtable[%u]",
+                            matched_pl);
+                    }
+                }
+            }
 
             // (1) SetSkinnedAssetAndUpdate & SetSkeletalMesh vtable indices
             //     In UE 5.4, USkeletalMeshComponent::SetSkinnedAssetAndUpdate calls SetSkeletalMesh, while
@@ -1080,6 +1217,7 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
 
     rep.process_event_resolved = (syms.process_event != nullptr);
     rep.detail = rep.process_event_resolved ? "OK" : "GNames/GObjects verified; ProcessEvent not yet resolved";
+    bridge.RefreshReadyFlag();
     SpfLogger::Instance().Log(
         LogLevel::Info, "UE54",
         "VerifyAndDiscover: gnames=%d gobjects=%d(n=%d) cdos=%zu process_event=%d (%s)",

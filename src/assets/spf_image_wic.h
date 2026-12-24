@@ -48,5 +48,7 @@ bool LoadPrebakedDdsFile(const std::string& utf8_path, PrebakedDdsTexture& out_d
 // Decodes an external PNG/JPG/BMP fallback file from disk to RGBA8 using Windows WIC (windowscodecs.dll).
 // Zero third-party image decoders required and ZERO art embedded in SPF.asi.
 bool DecodeImageFileWic(const std::string& utf8_path, DecodedRgbaImage& out_img, std::string* out_error = nullptr);
+// Release thread-local IWICImagingFactory cleanly BEFORE calling CoUninitialize() on that thread!
+void ShutdownThreadLocalWic();
 
 } // namespace spf

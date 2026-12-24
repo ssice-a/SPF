@@ -45,6 +45,18 @@ bool ContainsIgnoreCase(std::string_view haystack, std::string_view needle) {
     return h.find(n) != std::string::npos;
 }
 
+// Always set an explicit wrap width inside ImGui tooltips!
+// Without PushTextWrapPos, ImGui::TextWrapped() wraps at ContentRegionMax (0px on auto-resize tooltips),
+// which breaks CJK text into 1-character vertical columns!
+void ShowWrappedTooltip(const char* text, float scale) {
+    if (!text || text[0] == '\0') return;
+    ImGui::BeginTooltip();
+    ImGui::PushTextWrapPos(std::max(280.0f, 380.0f * scale));
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
 bool IsHeroDelim(char c) {
     return c == '/' || c == '\\' || c == '_' || c == '-' || c == '.' || c == ' ' || c == ':';
 }
@@ -167,23 +179,41 @@ std::string FormatFriendlyCharacterName(
     std::string_view short_name,
     const GameProfileConfig* game_profile,
     bool english_only) {
-    if (std::string zh = LookupFriendlyZhCharacterName(short_name, game_profile, english_only); !zh.empty()) return zh;
-    if (std::string zh = LookupFriendlyZhCharacterName(asset_path, game_profile, english_only); !zh.empty()) return zh;
-    // Generic update-proof extraction from /Hero/<CharName>/ or SK_<CharName>...
+    if (std::string alias = LookupFriendlyZhCharacterName(short_name, game_profile, english_only); !alias.empty()) return alias;
+    if (std::string alias = LookupFriendlyZhCharacterName(asset_path, game_profile, english_only); !alias.empty()) return alias;
+    // Update-proof runtime extraction from UE asset path (/Hero/<Code>/ or /Character(s)/<Code>/)
+    // or mesh short name (SK_<Code>[Default]_...), requiring ZERO offline character dictionary!
     const std::string low_p = ToLowerAscii(asset_path);
-    const size_t hpos = low_p.find("/hero/");
-    if (hpos != std::string::npos && hpos + 6 < asset_path.size()) {
-        const size_t start = hpos + 6;
-        const size_t end = asset_path.find('/', start);
-        const std::string seg(asset_path.substr(start, end == std::string::npos ? std::string::npos : end - start));
-        if (!seg.empty()) return seg;
+    static constexpr std::string_view kDirMarkers[] = {"/hero/", "/characters/", "/character/"};
+    for (std::string_view marker : kDirMarkers) {
+        const size_t hpos = low_p.find(marker);
+        if (hpos != std::string::npos && hpos + marker.size() < asset_path.size()) {
+            const size_t start = hpos + marker.size();
+            const size_t end = asset_path.find('/', start);
+            const std::string seg(asset_path.substr(start, end == std::string::npos ? std::string::npos : end - start));
+            if (!seg.empty() && !EqualsIgnoreCase(seg, "hero") && !EqualsIgnoreCase(seg, "default")) {
+                return seg;
+            }
+        }
     }
     std::string nm(short_name);
-    if (nm.size() > 3 && (nm.rfind("SK_", 0) == 0 || nm.rfind("sk_", 0) == 0)) {
+    if (nm.size() > 4 && EqualsIgnoreCase(std::string_view(nm).substr(0, 4), "SKM_")) {
+        nm = nm.substr(4);
+    } else if (nm.size() > 3 && EqualsIgnoreCase(std::string_view(nm).substr(0, 3), "SK_")) {
         nm = nm.substr(3);
     }
     const size_t us = nm.find('_');
     if (us != std::string::npos && us >= 2) nm.resize(us);
+    // Strip trailing variant suffixes like "Default" when a clean code name remains (e.g. "RosyDefault" -> "Rosy")
+    static constexpr std::string_view kStripTails[] = {"default", "combat", "normal"};
+    const std::string low_nm = ToLowerAscii(nm);
+    for (std::string_view tail : kStripTails) {
+        if (low_nm.size() >= tail.size() + 2u &&
+            low_nm.compare(low_nm.size() - tail.size(), tail.size(), tail) == 0) {
+            nm.resize(nm.size() - tail.size());
+            break;
+        }
+    }
     return nm.empty() ? std::string(short_name) : nm;
 }
 
@@ -628,9 +658,6 @@ void SpfModHubPanel::Render(
             const EntityCountSummary counts = (cit != entity_counts.end()) ? cit->second : EntityCountSummary{};
             RenderModSubHeader(*prog, *st, resources, counts, s, out_events);
 
-            SectionAppearanceState app_state;
-            store.EvaluateAppearance(prog->mod_id, env_ctx, app_state);
-
             std::unordered_set<int> covered;
             for (const auto& g : prog->toggle_groups) covered.insert(g.param_index);
             for (const auto& m : prog->morph_bindings) covered.insert(m.param_index);
@@ -680,6 +707,8 @@ void SpfModHubPanel::Render(
                     RenderToggleGroups(*prog, *st, store, resources, s, out_events);
                 }
                 if (!prog->attachments.empty()) {
+                    SectionAppearanceState app_state;
+                    store.EvaluateAppearance(prog->mod_id, env_ctx, app_state);
                     RenderPhysicsAndControls(*prog, *st, app_state, resources, env_ctx, s, out_events);
                 } else if (prog->toggle_groups.empty() && has_overlay_widget) {
                     ImGui::TextColored(palette_.text_secondary, "%s",
@@ -770,6 +799,8 @@ void SpfModHubPanel::Render(
                 if (!prog->morph_bindings.empty()) {
                     RenderMorphSliders(*prog, *st, resources, s, out_events);
                 }
+                SectionAppearanceState app_state;
+                store.EvaluateAppearance(prog->mod_id, env_ctx, app_state);
                 RenderPhysicsAndControls(*prog, *st, app_state, resources, env_ctx, s, out_events);
             } else if (inner_tab_ == SpfModInnerTab::Animations) {
                 if (!prog->animations.empty()) {
@@ -908,9 +939,7 @@ void SpfModHubPanel::RenderHeaderBar(
         out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::BeginTooltip();
-        ImGui::TextUnformatted(L("切换界面语言 (中文 / English)", "Switch UI language (中文 / English)"));
-        ImGui::EndTooltip();
+        ShowWrappedTooltip(L("切换界面语言 (中文 / English)", "Switch UI language (中文 / English)"), s);
     }
 
     // Left drag area: :::  MOD HUB  SPF 面板  (also shows paused badge if F11 active)
@@ -1465,11 +1494,10 @@ void SpfModHubPanel::RenderModSubHeader(
                                   i_on ? 0.0 : 1.0, {}, {}});
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::BeginTooltip();
-            ImGui::TextUnformatted(i_on
+            ShowWrappedTooltip(i_on
                 ? L("已启用此 Mod 的 3D 鼠标交互热区（点击关闭）", "3D mouse interaction zones enabled (click to disable)")
-                : L("已关闭此 Mod 的 3D 鼠标交互热区（零命中开销，点击开启）", "3D mouse interaction zones disabled (zero overhead, click to enable)"));
-            ImGui::EndTooltip();
+                : L("已关闭此 Mod 的 3D 鼠标交互热区（零命中开销，点击开启）", "3D mouse interaction zones disabled (zero overhead, click to enable)"),
+                s);
         }
     }
 
@@ -2046,12 +2074,14 @@ void SpfModHubPanel::RenderMorphSliders(
         }
         if (ImGui::IsItemHovered()) {
             ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(std::max(280.0f, 380.0f * s));
             ImGui::Text("%s (%s)", m.label.c_str(), pdecl.variable.c_str());
             ImGui::TextDisabled(L("设定值: %.3f  |  生效值: %.3f", "Configured: %.3f  |  Effective: %.3f"),
                                 st.configured[static_cast<size_t>(m.param_index)],
                                 st.effective[static_cast<size_t>(m.param_index)]);
             ImGui::TextDisabled(L("形态键通道: %s  |  范围: [%.2f, %.2f]", "Morph Channel: %s  |  Range: [%.2f, %.2f]"),
                                 m.channel.c_str(), min_v, max_v);
+            ImGui::PopTextWrapPos();
             ImGui::EndTooltip();
         }
 
@@ -2322,6 +2352,7 @@ void SpfModHubPanel::RenderPhysicsAndControls(
                 }
                 if (ImGui::IsItemHovered()) {
                     ImGui::BeginTooltip();
+                    ImGui::PushTextWrapPos(std::max(280.0f, 380.0f * s));
                     ImGui::Text("%s (%s)", p.label.c_str(), p.variable.c_str());
                     ImGui::TextDisabled(L("设定值: %.3f  |  生效值: %.3f", "Configured: %.3f  |  Effective: %.3f"),
                                         st.configured[pi], st.effective[pi]);
@@ -2330,7 +2361,8 @@ void SpfModHubPanel::RenderPhysicsAndControls(
                                            L("驱动源: 动画通道覆盖中 (拖动可接管)",
                                              "Source: Overridden by animation curve (drag to take control)"));
                     }
-                    if (!p.description.empty()) ImGui::TextWrapped("%s", p.description.c_str());
+                    if (!p.description.empty()) ImGui::TextUnformatted(p.description.c_str());
+                    ImGui::PopTextWrapPos();
                     ImGui::EndTooltip();
                 }
 
@@ -3420,9 +3452,7 @@ void SpfModHubPanel::RenderSettingsTab(
         dl->AddRect(bp0, ImVec2(bp0.x + bw, bp0.y + bh), ToCol32(palette_.pill_outline), 6.0f * s, 0, 1.0f);
         dl->AddText(ImVec2(bp0.x + (bw - bts.x) * 0.5f, cy - bts.y * 0.5f), ToCol32(palette_.text_primary), btxt);
         if (hov && tooltip_txt && tooltip_txt[0] != '\0') {
-            ImGui::BeginTooltip();
-            ImGui::TextWrapped("%s", tooltip_txt);
-            ImGui::EndTooltip();
+            ShowWrappedTooltip(tooltip_txt, s);
         }
         ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 7.0f * s));
         return clicked;
@@ -3460,6 +3490,17 @@ void SpfModHubPanel::RenderSettingsTab(
             L("默认开启：内置关闭主控角色近镜头虚化、NPC/路人贴近镜头虚化，以及角色互相靠太近时的虚化（零每帧轮询，关闭后自动还原原版数值）。",
               "On by default: prevents close-camera fade on characters/NPCs/passersby and character-to-character proximity fade (zero per-frame polling, cleanly restores vanilla values when disabled)."))) {
         config.disable_camera_fade = !config.disable_camera_fade;
+        out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+    }
+
+    if (draw_setting_toggle(
+            "##ToggleHideUid",
+            L("隐藏游戏 UID", "Hide Game UID"),
+            L("已隐藏", "Hidden"), L("显示中", "Visible"),
+            config.hide_uid,
+            L("隐藏画面可见 UID（左下角常驻 UID、个人资料页 UID、拍照分享 UID），保留网络延迟显示。\n零每帧轮询，关闭后无损恢复原版显示；不受 F11 暂停影响，防止切回原版模型时泄露 UID。\n如需追加隐藏测试提示等控件，可在 game_profile.user.ini 的 [HideUid] 中添加 widget.add.0=...。",
+              "Hides visible in-game UID widgets (bottom HUD UID, Profile UID, Photo Mode Share UID) while preserving the network ping indicator.\nZero per-frame polling; cleanly restores original visibility when disabled; stays active during F11 pause.\nAdd custom rules in game_profile.user.ini under [HideUid] via widget.add.0=..."))) {
+        config.hide_uid = !config.hide_uid;
         out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
     }
 
@@ -3568,10 +3609,12 @@ void SpfModHubPanel::RenderSettingsTab(
                 }
                 if (ImGui::IsItemHovered()) {
                     ImGui::BeginTooltip();
-                    ImGui::TextWrapped(
+                    ImGui::PushTextWrapPos(std::max(280.0f, 380.0f * s));
+                    ImGui::Text(
                         L("检测到后处理动画蓝图 (%s)。勾选后将在导入时生成 [PhysicsLayer0]，使该物理在剧情与编队界面同样生效。",
                           "Detected PostProcess AnimBP (%s). Enable to emit [PhysicsLayer0] so physics also runs in cutscenes & party menus."),
                         pak.physics_abp_hint.empty() ? "ABP" : pak.physics_abp_hint.c_str());
+                    ImGui::PopTextWrapPos();
                     ImGui::EndTooltip();
                 }
             }

@@ -7,7 +7,11 @@ Usage:
   1) Inside UnrealEditor-Cmd.exe:
        UnrealEditor-Cmd.exe <Project.uproject> -ExecutePythonScript=extract_modhub_icons.py
   2) Standalone wrapper (auto-invokes UnrealEditor-Cmd.exe):
-       python extract_modhub_icons.py [uproject] [dst_dir]
+       python extract_modhub_icons.py <Project.uproject> [dst_dir]
+     Environment variables (optional):
+       UE54_EDITOR_CMD : path to UnrealEditor-Cmd.exe (defaults to UnrealEditor-Cmd.exe in PATH)
+       SPF_UPROJECT    : default .uproject path when omitted on CLI
+       SPF_ICON_OUT_DIR: output icon directory (defaults to <repo>/assets/icons/builtin)
 """
 
 from __future__ import annotations
@@ -16,9 +20,11 @@ import os
 import subprocess
 import sys
 
-DEFAULT_UE_CMD = r"E:\UE_5.4\Engine\Binaries\Win64\UnrealEditor-Cmd.exe"
-DEFAULT_UPROJECT = r"D:\UEModStudio\ue_projects\SilverPalace\SilverPalace.uproject"
-DEFAULT_DST = r"E:\vscode\SPF\assets\icons\builtin"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
+DEFAULT_UE_CMD = os.environ.get("UE54_EDITOR_CMD", "UnrealEditor-Cmd.exe")
+DEFAULT_UPROJECT = os.environ.get("SPF_UPROJECT", "")
+DEFAULT_DST = os.path.join(REPO_ROOT, "assets", "icons", "builtin")
 
 
 def run_inside_unreal(dst_dir: str) -> int:
@@ -69,6 +75,12 @@ def main() -> int:
         return 0
 
     uproject = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_UPROJECT
+    if not uproject:
+        print(
+            "[SPF] Usage: python extract_modhub_icons.py <Path/To/Project.uproject> [dst_dir]\n"
+            "      Or set SPF_UPROJECT (and optionally UE54_EDITOR_CMD) environment variables."
+        )
+        return 1
     dst_dir = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DST
     env = dict(os.environ)
     env["SPF_ICON_OUT_DIR"] = os.path.abspath(dst_dir)

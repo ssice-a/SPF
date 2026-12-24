@@ -451,55 +451,30 @@ label=Step Int
         return 1;
     }
 
-    // Verify zero hardcoded C++ dictionary: when game_profile is nullptr, generic fallback extracts clean asset code!
-    if (FormatFriendlyCharacterName("/Game/Characters/Hero/Rosy/SK_RosyDefault_C_Body01", "SK_RosyDefault_C_Body01", nullptr) != "Rosy") {
-        std::printf("[FAIL] Expected update-proof generic fallback 'Rosy' when game_profile is nullptr\n");
-        return 1;
-    }
-    if (FormatFriendlyCharacterName("/Game/Characters/Hero/Alf/SK_AlfDefault_C_Body01", "SK_AlfDefault_C_Body01", &game_profile, true) != "Alf") {
-        std::printf("[FAIL] Expected English-only name 'Alf' when english_only=true\n");
+    // Verify config\game_profile.ini ships ZERO offline character dictionary (100% update-proof!)
+    // and provides versioned MaterialDefaults + AntiFade + HideUid rules!
+    if (game_profile.profile_version < 3 || !game_profile.character_names.empty() ||
+        game_profile.translucent_parents.empty() || game_profile.anti_fade.field_rules.empty() ||
+        game_profile.anti_fade.mpc_scalars.empty() || game_profile.hide_uid.widget_rules.empty()) {
+        std::printf("[FAIL] Expected versioned update-proof game_profile.ini with 0 offline character names\n");
         return 1;
     }
 
-    // Verify official Silver Palace names loaded dynamically from config\game_profile.ini + token-boundary safety
+    // Verify zero-dictionary runtime extraction across arbitrary UE paths & future character codes
     struct NameExpect {
         const char* path;
         const char* short_name;
         const char* expected;
     };
-    const NameExpect kOfficialNames[] = {
-        {"/Game/Characters/Hero/Rosy/SK_RosyDefault_C_Body01",     "SK_RosyDefault_C_Body01",     "红蔷薇 · Rosy"},
-        {"/Game/Characters/Hero/Alf/SK_AlfDefault_C_Body01",       "SK_AlfDefault_C_Body01",      "阿芙 · Alf"},
-        {"/Game/Characters/Hero/Munin/SK_MuninDefault_C_Body01",   "SK_MuninDefault_C_Body01",    "雾宁 · Munin"},
-        {"/Game/Characters/Hero/Hugin/SK_HuginDefault_C_Body01",   "SK_HuginDefault_C_Body01",    "海基 · Hugin"},
-        {"/Game/Characters/Hero/Lisa/SK_LisaDefault_C_Body01",     "SK_LisaDefault_C_Body01",     "咯噔队长 · Lisa"},
-        {"/Game/Characters/Hero/Ashely/SK_AshelyDefault_C_Body01", "SK_AshelyDefault_C_Body01",   "厄什栗 · Ashely"},
-        {"/Game/Characters/Hero/Ashley/SK_Ashley_Body01",          "SK_Ashley_Body01",            "厄什栗 · Ashley"},
-        {"/Game/Characters/Hero/Gratia/SK_GratiaDefault_C_Body01", "SK_GratiaDefault_C_Body01",   "库拉蒂 · Gratia"},
-        {"/Game/Characters/Hero/Firtho/SK_FirthoDefault_C_Body01", "SK_FirthoDefault_C_Body01",   "法索 · Firtho"},
-        {"/Game/Characters/Hero/Cynthia/SK_CynthiaDefault_Body",   "SK_CynthiaDefault_Body",      "馨西亚二世 · Cynthia"},
-        {"/Game/Characters/Hero/Morgane/SK_MorganeDefault_Body",   "SK_MorganeDefault_Body",      "摩戈 · Morgane"},
-        {"/Game/Characters/Hero/Tinsley/SK_TinsleyDefault_Body",   "SK_TinsleyDefault_Body",      "汀思黎 · Tinsley"},
-        {"/Game/Characters/Hero/Faessy/SK_FaessyDefault_Body",     "SK_FaessyDefault_Body",       "菲斯 · Faessy"},
-        {"/Game/Characters/Hero/Feys/SK_FeysDefault_Body",         "SK_FeysDefault_Body",         "菲斯 · Feys"},
-        {"/Game/Characters/Hero/Guna/SK_GunaDefault_Body",         "SK_GunaDefault_Body",         "古科 · Guna"},
-        {"/Game/Characters/Hero/Gucia/SK_GuciaDefault_Body",       "SK_GuciaDefault_Body",        "古科 · Gucia"},
-        {"/Game/Characters/Hero/Rex/SK_RexDefault_Body",           "SK_RexDefault_Body",          "雷可司 · Rex"},
-        {"/Game/Characters/Hero/Bunsen/SK_BunsenDefault_Body",     "SK_BunsenDefault_Body",       "绊生 · Bunsen"},
-        {"/Game/Characters/Hero/Skink/SK_SkinkDefault_Body",       "SK_SkinkDefault_Body",        "蓝舌 · Skink"},
-        {"/Game/Characters/Hero/Cordelia/SK_CordeliaDefault_Body", "SK_CordeliaDefault_Body",     "考狄莱 · Cordelia"},
-        {"/Game/Characters/Hero/Susan/SK_SusanDefault_Body",       "SK_SusanDefault_Body",        "梭闪 · Susan"},
-        {"/Game/Characters/Hero/Lorin/SK_LorinDefault_Body",       "SK_LorinDefault_Body",        "劳伦 · Lorin"},
-        {"/Game/Characters/Hero/Argos/SK_ArgosDefault_Body",       "SK_ArgosDefault_Body",        "尔阁 · Argos"},
-        {"/Game/Characters/Hero/Bentham/SK_BenthamDefault_Body",   "SK_BenthamDefault_Body",      "边沁 · Bentham"},
-        {"/Game/Characters/Hero/Grimm/SK_GrimmDefault_Body",       "SK_GrimmDefault_Body",        "格林 · Grimm"},
-        // Negative boundary checks (must NOT match Alf / Rex or invented aliases)
+    const NameExpect kDynamicNames[] = {
+        {"/Game/Characters/Hero/Rosy/SK_RosyDefault_C_Body01",     "SK_RosyDefault_C_Body01",     "Rosy"},
+        {"/Game/ArtRes/CharRes/Hero/NewHero2027/SK_NewHero2027_B", "SK_NewHero2027_B",            "NewHero2027"},
+        {"/Game/CustomMod/SK_ValkyrieDefault_C_Body01",            "SK_ValkyrieDefault_C_Body01", "Valkyrie"},
+        {"/Game/CustomMod/SKM_AstraCombat_Mesh",                   "SKM_AstraCombat_Mesh",        "Astra"},
         {"/Game/Props/SK_HalfArmor_Body",                          "SK_HalfArmor_Body",           "HalfArmor"},
         {"/Game/Props/SM_TorexProp",                               "SM_TorexProp",                "SM"},
-        {"/Game/Props/SM_RexonWeapon",                             "SM_RexonWeapon",              "SM"},
-        {"/Game/Characters/Hero/Serena/SK_Serena_Body",            "SK_Serena_Body",              "Serena"},
     };
-    for (const auto& tc : kOfficialNames) {
+    for (const auto& tc : kDynamicNames) {
         const std::string got = FormatFriendlyCharacterName(tc.path, tc.short_name, &game_profile);
         if (got != tc.expected) {
             std::printf("[FAIL] FormatFriendlyCharacterName(%s) got '%s', expected '%s'\n",
@@ -508,7 +483,26 @@ label=Step Int
         }
     }
 
-    std::printf("[SPF UI Smoke] PASS frames=%d external_icons_uploaded=%zu official_names=%zu id_conflicts=0\n",
-                total_frames, uploaded_icons, sizeof(kOfficialNames) / sizeof(kOfficialNames[0]));
+    // Optional user alias override (simulating game_profile.user.ini) + negative token-boundary safety
+    GameProfileConfig user_alias_profile = game_profile;
+    user_alias_profile.character_names.emplace_back("valkyrie", "女武神");
+    if (FormatFriendlyCharacterName("/Game/CustomMod/SK_ValkyrieDefault_Body", "SK_ValkyrieDefault_Body",
+                                    &user_alias_profile, false) != "女武神 · Valkyrie") {
+        std::printf("[FAIL] Optional user alias override did not format zh display label\n");
+        return 1;
+    }
+    if (FormatFriendlyCharacterName("/Game/CustomMod/SK_ValkyrieDefault_Body", "SK_ValkyrieDefault_Body",
+                                    &user_alias_profile, true) != "Valkyrie") {
+        std::printf("[FAIL] Optional user alias override did not honor english_only=true\n");
+        return 1;
+    }
+    if (FormatFriendlyCharacterName("/Game/Props/SK_HalfValkyriex_Body", "SK_HalfValkyriex_Body",
+                                    &user_alias_profile, false) != "HalfValkyriex") {
+        std::printf("[FAIL] User alias matched across invalid token boundary\n");
+        return 1;
+    }
+
+    std::printf("[SPF UI Smoke] PASS frames=%d external_icons_uploaded=%zu dynamic_names=%zu offline_char_table=0 id_conflicts=0\n",
+                total_frames, uploaded_icons, sizeof(kDynamicNames) / sizeof(kDynamicNames[0]));
     return 0;
 }

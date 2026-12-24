@@ -13,22 +13,26 @@ if errorlevel 1 (
 )
 
 set "ERRORLEVEL="
-if not exist "bin\obj" mkdir "bin\obj"
+if not exist "bin" mkdir "bin"
+if not exist "bin\tools" mkdir "bin\tools"
+if not exist "build\obj" mkdir "build\obj"
+if not exist "build\symbols" mkdir "build\symbols"
+if not exist "build\tests" mkdir "build\tests"
 
-set "SPF_CORE_OBJS=bin\obj\spf_ini_parser.obj bin\obj\spf_expr_vm.obj bin\obj\spf_program_compiler.obj bin\obj\spf_state_store.obj"
-set "SPF_UE_BRIDGE_OBJS=bin\obj\spf_ue54_reflection.obj bin\obj\spf_ue54_material_bridge.obj bin\obj\spf_ue54_physics_bridge.obj bin\obj\spf_ue54_live_bridge.obj"
-set "SPF_UE_HOOK_OBJS=bin\obj\spf_ue54_discovery.obj bin\obj\spf_ue54_hooks.obj bin\obj\spf_x64_detour.obj"
+set "SPF_CORE_OBJS=build\obj\spf_ini_parser.obj build\obj\spf_expr_vm.obj build\obj\spf_program_compiler.obj build\obj\spf_state_store.obj"
+set "SPF_UE_BRIDGE_OBJS=build\obj\spf_ue54_reflection.obj build\obj\spf_ue54_material_bridge.obj build\obj\spf_ue54_physics_bridge.obj build\obj\spf_ue54_live_bridge.obj"
+set "SPF_UE_HOOK_OBJS=build\obj\spf_ue54_discovery.obj build\obj\spf_ue54_hooks.obj build\obj\spf_x64_detour.obj"
 
 echo [1/5] Ensuring static ImGui library...
-call tools\build_imgui.bat %~1
+call tools\scripts\build_imgui.bat %~1
 if %errorlevel% neq 0 goto :failed
 
 echo [2/5] Compiling SPF modular production objects (/MT /W4 /WX /std:c++17 — ZERO DX12 hook)...
 cl /nologo /MP /FS /utf-8 /c /O2 /Oi /Gy /Gw /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /DSPF_BUILD_PRODUCTION=1 ^
   /Isrc /Ideps\imgui /Ideps\imgui\backends ^
-  /Fo"bin\obj\\" ^
-  /Fd"bin\spf_compile.pdb" ^
+  /Fo"build\obj\\" ^
+  /Fd"build\obj\spf_compile.pdb" ^
   src\core\spf_ini_parser.cpp ^
   src\core\spf_expr_vm.cpp ^
   src\core\spf_program_compiler.cpp ^
@@ -50,177 +54,189 @@ cl /nologo /MP /FS /utf-8 /c /O2 /Oi /Gy /Gw /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   src\entry\spf_dll_main.cpp
 if %errorlevel% neq 0 goto :failed
 
-echo [3/5] Linking bin\SPF.asi (pure code, ZERO embedded art assets, ZERO DX12/DXGI imports)...
+echo [3/5] Linking production bin\SPF.asi (symbols -> build\symbols\SPF.pdb)...
 link /nologo /DLL /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO /NODEFAULTLIB:MSVCRT ^
   /OUT:"bin\SPF.asi" ^
-  /PDB:"bin\SPF.pdb" ^
+  /PDB:"build\symbols\SPF.pdb" ^
+  /IMPLIB:"build\symbols\SPF.lib" ^
   %SPF_CORE_OBJS% ^
-  bin\obj\spf_assets.obj ^
-  bin\obj\spf_iostore_scanner.obj ^
-  bin\obj\spf_ui_panel.obj ^
-  bin\obj\spf_ui_orchestrator.obj ^
-  bin\obj\spf_ue_adapter.obj ^
+  build\obj\spf_assets.obj ^
+  build\obj\spf_iostore_scanner.obj ^
+  build\obj\spf_ui_panel.obj ^
+  build\obj\spf_ui_orchestrator.obj ^
+  build\obj\spf_ue_adapter.obj ^
   %SPF_UE_BRIDGE_OBJS% ^
   %SPF_UE_HOOK_OBJS% ^
-  bin\obj\spf_overlay_window.obj ^
-  bin\obj\spf_win32_input.obj ^
-  bin\obj\spf_dll_main.obj ^
-  bin\spf_imgui.lib ^
+  build\obj\spf_overlay_window.obj ^
+  build\obj\spf_win32_input.obj ^
+  build\obj\spf_dll_main.obj ^
+  build\imgui\spf_imgui.lib ^
   d3d11.lib windowscodecs.lib ole32.lib user32.lib gdi32.lib
 if %errorlevel% neq 0 goto :failed
 
-echo [4/5] Building standalone DX12 previewer, CLI validator, and Pak converter...
+echo [4/5] Building CLI tools and offline DX12 previewer (bin\tools\*)...
 cl /nologo /utf-8 /c /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /Isrc /Ideps\imgui /Ideps\imgui\backends ^
-  /Fo"bin\obj\spf_dx12_overlay.obj" src\entry\spf_dx12_overlay.cpp
+  /Fo"build\obj\spf_dx12_overlay.obj" ^
+  /Fd"build\obj\spf_dx12_overlay.pdb" ^
+  src\entry\spf_dx12_overlay.cpp
 if %errorlevel% neq 0 goto :failed
 
 cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /Isrc ^
-  /Fo"bin\obj\spf_validate.obj" ^
-  tools\spf_validate.cpp ^
+  /Fo"build\obj\spf_validate.obj" ^
+  /Fd"build\obj\spf_validate.pdb" ^
+  tools\cli\spf_validate.cpp ^
   %SPF_CORE_OBJS% ^
-  bin\obj\spf_assets.obj ^
-  /Fe"bin\spf_validate.exe" ^
-  /link /NODEFAULTLIB:MSVCRT windowscodecs.lib ole32.lib user32.lib
+  build\obj\spf_assets.obj ^
+  /Fe"bin\tools\spf_validate.exe" ^
+  /link /INCREMENTAL:NO /PDB:"build\symbols\spf_validate.pdb" /NODEFAULTLIB:MSVCRT windowscodecs.lib ole32.lib user32.lib
 if %errorlevel% neq 0 goto :failed
 
 cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /Isrc ^
-  /Fo"bin\obj\spf_convert.obj" ^
-  tools\spf_convert.cpp ^
+  /Fo"build\obj\spf_convert.obj" ^
+  /Fd"build\obj\spf_convert.pdb" ^
+  tools\cli\spf_convert.cpp ^
   %SPF_CORE_OBJS% ^
-  bin\obj\spf_iostore_scanner.obj ^
-  /Fe"bin\spf_convert.exe" ^
-  /link /NODEFAULTLIB:MSVCRT user32.lib
+  build\obj\spf_iostore_scanner.obj ^
+  /Fe"bin\tools\spf_convert.exe" ^
+  /link /INCREMENTAL:NO /PDB:"build\symbols\spf_convert.pdb" /NODEFAULTLIB:MSVCRT user32.lib
 if %errorlevel% neq 0 goto :failed
 
 cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /Isrc /Ideps\imgui /Ideps\imgui\backends ^
-  /Fo"bin\obj\spf_ui_preview.obj" ^
-  tools\spf_ui_preview.cpp ^
+  /Fo"build\obj\spf_ui_preview.obj" ^
+  /Fd"build\obj\spf_ui_preview.pdb" ^
+  tools\cli\spf_ui_preview.cpp ^
   %SPF_CORE_OBJS% ^
-  bin\obj\spf_assets.obj ^
-  bin\obj\spf_ui_panel.obj ^
-  bin\obj\spf_ui_orchestrator.obj ^
-  bin\obj\spf_ue_adapter.obj ^
-  bin\obj\spf_dx12_overlay.obj ^
-  bin\spf_imgui.lib ^
-  /Fe"bin\spf_ui_preview.exe" ^
-  /link /NODEFAULTLIB:MSVCRT d3d12.lib dxgi.lib windowscodecs.lib ole32.lib user32.lib
+  build\obj\spf_assets.obj ^
+  build\obj\spf_ui_panel.obj ^
+  build\obj\spf_ui_orchestrator.obj ^
+  build\obj\spf_ue_adapter.obj ^
+  build\obj\spf_dx12_overlay.obj ^
+  build\imgui\spf_imgui.lib ^
+  /Fe"bin\tools\spf_ui_preview.exe" ^
+  /link /INCREMENTAL:NO /PDB:"build\symbols\spf_ui_preview.pdb" /NODEFAULTLIB:MSVCRT d3d12.lib dxgi.lib windowscodecs.lib ole32.lib user32.lib
 if %errorlevel% neq 0 goto :failed
 
-echo [5/5] Building and running all verification suites...
+echo [5/5] Building and running all verification suites (build\tests\*)...
 cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /Isrc /Ideps\imgui /Ideps\imgui\backends ^
-  /Fo"bin\obj\test_spf_core.obj" ^
+  /Fo"build\obj\test_spf_core.obj" ^
+  /Fd"build\obj\test_spf_core.pdb" ^
   tests\test_spf_core.cpp ^
   %SPF_CORE_OBJS% ^
-  bin\obj\spf_assets.obj ^
-  bin\obj\spf_iostore_scanner.obj ^
-  bin\obj\spf_ui_orchestrator.obj ^
-  bin\obj\spf_ue_adapter.obj ^
+  build\obj\spf_assets.obj ^
+  build\obj\spf_iostore_scanner.obj ^
+  build\obj\spf_ui_orchestrator.obj ^
+  build\obj\spf_ue_adapter.obj ^
   %SPF_UE_BRIDGE_OBJS% ^
   %SPF_UE_HOOK_OBJS% ^
-  /Fe"bin\test_spf_core.exe" ^
-  /link /NODEFAULTLIB:MSVCRT windowscodecs.lib ole32.lib user32.lib
+  /Fe"build\tests\test_spf_core.exe" ^
+  /link /INCREMENTAL:NO /PDB:"build\symbols\test_spf_core.pdb" /NODEFAULTLIB:MSVCRT windowscodecs.lib ole32.lib user32.lib
 if %errorlevel% neq 0 goto :failed
 
 cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /Isrc /Ideps\imgui /Ideps\imgui\backends ^
-  /Fo"bin\obj\test_spf_perf.obj" ^
+  /Fo"build\obj\test_spf_perf.obj" ^
+  /Fd"build\obj\test_spf_perf.pdb" ^
   tests\test_spf_perf.cpp ^
   %SPF_CORE_OBJS% ^
-  bin\obj\spf_assets.obj ^
-  bin\obj\spf_iostore_scanner.obj ^
-  bin\obj\spf_ui_orchestrator.obj ^
-  bin\obj\spf_ue_adapter.obj ^
+  build\obj\spf_assets.obj ^
+  build\obj\spf_iostore_scanner.obj ^
+  build\obj\spf_ui_orchestrator.obj ^
+  build\obj\spf_ue_adapter.obj ^
   %SPF_UE_BRIDGE_OBJS% ^
   %SPF_UE_HOOK_OBJS% ^
-  /Fe"bin\test_spf_perf.exe" ^
-  /link /NODEFAULTLIB:MSVCRT windowscodecs.lib ole32.lib user32.lib
+  /Fe"build\tests\test_spf_perf.exe" ^
+  /link /INCREMENTAL:NO /PDB:"build\symbols\test_spf_perf.pdb" /NODEFAULTLIB:MSVCRT windowscodecs.lib ole32.lib user32.lib
 if %errorlevel% neq 0 goto :failed
 
 cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /DSPF_UI_TEST=1 ^
   /Isrc /Ideps\imgui /Ideps\imgui\backends ^
-  /Fo"bin\obj\test_spf_ui_smoke.obj" ^
+  /Fo"build\obj\test_spf_ui_smoke.obj" ^
+  /Fd"build\obj\test_spf_ui_smoke.pdb" ^
   tests\test_spf_ui_smoke.cpp ^
   %SPF_CORE_OBJS% ^
-  bin\obj\spf_assets.obj ^
-  bin\obj\spf_ui_panel.obj ^
-  bin\obj\spf_ui_orchestrator.obj ^
-  bin\obj\spf_ue_adapter.obj ^
-  bin\spf_imgui.lib ^
-  /Fe"bin\test_spf_ui_smoke.exe" ^
-  /link /NODEFAULTLIB:MSVCRT d3d12.lib dxgi.lib windowscodecs.lib ole32.lib user32.lib
+  build\obj\spf_assets.obj ^
+  build\obj\spf_ui_panel.obj ^
+  build\obj\spf_ui_orchestrator.obj ^
+  build\obj\spf_ue_adapter.obj ^
+  build\imgui\spf_imgui.lib ^
+  /Fe"build\tests\test_spf_ui_smoke.exe" ^
+  /link /INCREMENTAL:NO /PDB:"build\symbols\test_spf_ui_smoke.pdb" /NODEFAULTLIB:MSVCRT d3d12.lib dxgi.lib windowscodecs.lib ole32.lib user32.lib
 if %errorlevel% neq 0 goto :failed
 
 cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /Isrc /Ideps\imgui /Ideps\imgui\backends ^
-  /Fo"bin\obj\test_spf_dx12_hook.obj" ^
+  /Fo"build\obj\test_spf_dx12_hook.obj" ^
+  /Fd"build\obj\test_spf_dx12_hook.pdb" ^
   tests\test_spf_dx12_hook.cpp ^
   %SPF_CORE_OBJS% ^
-  bin\obj\spf_assets.obj ^
-  bin\obj\spf_iostore_scanner.obj ^
-  bin\obj\spf_ui_panel.obj ^
-  bin\obj\spf_ui_orchestrator.obj ^
-  bin\obj\spf_ue_adapter.obj ^
+  build\obj\spf_assets.obj ^
+  build\obj\spf_iostore_scanner.obj ^
+  build\obj\spf_ui_panel.obj ^
+  build\obj\spf_ui_orchestrator.obj ^
+  build\obj\spf_ue_adapter.obj ^
   %SPF_UE_BRIDGE_OBJS% ^
   %SPF_UE_HOOK_OBJS% ^
-  bin\obj\spf_overlay_window.obj ^
-  bin\obj\spf_win32_input.obj ^
-  bin\obj\spf_dll_main.obj ^
-  bin\spf_imgui.lib ^
-  /Fe"bin\test_spf_dx12_hook.exe" ^
-  /link /NODEFAULTLIB:MSVCRT d3d11.lib windowscodecs.lib ole32.lib user32.lib gdi32.lib
+  build\obj\spf_overlay_window.obj ^
+  build\obj\spf_win32_input.obj ^
+  build\obj\spf_dll_main.obj ^
+  build\imgui\spf_imgui.lib ^
+  /Fe"build\tests\test_spf_dx12_hook.exe" ^
+  /link /INCREMENTAL:NO /PDB:"build\symbols\test_spf_dx12_hook.pdb" /IMPLIB:"build\symbols\test_spf_dx12_hook.lib" /NODEFAULTLIB:MSVCRT d3d11.lib windowscodecs.lib ole32.lib user32.lib gdi32.lib
 if %errorlevel% neq 0 goto :failed
 
 echo --- Running test_spf_core.exe ---
-bin\test_spf_core.exe
+build\tests\test_spf_core.exe
 if %errorlevel% neq 0 goto :failed
 
 echo --- Running test_spf_perf.exe (Phase 1 DAG, Multi-Mod, MPC, Dissolve, 20k-INI Perf ^& 100-Map Leak) ---
-bin\test_spf_perf.exe
+build\tests\test_spf_perf.exe
 if %errorlevel% neq 0 goto :failed
 
 echo --- Running test_spf_ui_smoke.exe ---
-bin\test_spf_ui_smoke.exe
+build\tests\test_spf_ui_smoke.exe
 if %errorlevel% neq 0 goto :failed
 
 echo --- Running test_spf_dx12_hook.exe (Production Host + Layered Overlay + Input + Watcher) ---
-bin\test_spf_dx12_hook.exe
+build\tests\test_spf_dx12_hook.exe
 if %errorlevel% neq 0 goto :failed
 
 echo --- Validating all example mod.ini files ---
-bin\spf_validate.exe examples\Alf_Deluxe\mod.ini
+bin\tools\spf_validate.exe examples\Alf_Deluxe\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_validate.exe examples\Hand_Interaction\mod.ini
+bin\tools\spf_validate.exe examples\Hand_Interaction\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_validate.exe examples\Alf_Interactive\mod.ini
+bin\tools\spf_validate.exe examples\Alf_Interactive\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_validate.exe examples\SPF_Global_MaterialOverride\mod.ini
+bin\tools\spf_validate.exe examples\SPF_Global_MaterialOverride\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_validate.exe examples\SPF_Global_MaterialWetGloss\mod.ini
+bin\tools\spf_validate.exe examples\SPF_Global_MaterialWetGloss\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_validate.exe examples\SPF_Shell_ModHub\mod.ini
+bin\tools\spf_validate.exe examples\SPF_Shell_ModHub\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_validate.exe examples\Alf_CustomUI\mod.ini
+bin\tools\spf_validate.exe examples\Alf_CustomUI\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_validate.exe examples\Mimino_Showcase\mod.ini
+bin\tools\spf_validate.exe examples\Mimino_Showcase\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_validate.exe examples\SPF_Global_NiagaraEffect\mod.ini
+bin\tools\spf_validate.exe examples\SPF_Global_NiagaraEffect\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_validate.exe examples\Stocking_Interactive\mod.ini
+bin\tools\spf_validate.exe examples\Stocking_Interactive\mod.ini
 if %errorlevel% neq 0 goto :failed
-bin\spf_convert.exe --help >nul
+bin\tools\spf_validate.exe examples\Rosy_Interact\mod.ini
+if %errorlevel% neq 0 goto :failed
+bin\tools\spf_convert.exe --help >nul
 if %errorlevel% neq 0 goto :failed
 
 echo --- Running real DX12 preview smoke (5 frames) ---
-bin\spf_ui_preview.exe --smoke-frames 5
+bin\tools\spf_ui_preview.exe --smoke-frames 5
 if %errorlevel% neq 0 goto :failed
 
-echo [OK] SPF.asi, spf_ui_preview.exe, and all verification tests PASSED.
+echo [OK] Production bin\SPF.asi, bin\tools\*, and all verification tests PASSED.
 popd
 exit /b 0
 

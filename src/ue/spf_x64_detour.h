@@ -42,6 +42,12 @@ public:
     X64Detour& operator=(const X64Detour&) = delete;
 
     bool Install(void* target, void* detour, void** out_trampoline, std::string* out_error = nullptr);
+    // Two-phase safe teardown:
+    //   1) UnpatchTarget() atomically restores original prologue bytes while keeping the trampoline executable
+    //      for any concurrent in-flight hook callers.
+    //   2) ReleaseTrampoline() frees the trampoline slab ONLY after the caller confirms in-flight drain == 0.
+    void UnpatchTarget();
+    void ReleaseTrampoline();
     void Uninstall();
 
     bool IsInstalled() const { return installed_; }
@@ -50,6 +56,7 @@ public:
 
 private:
     bool installed_ = false;
+    bool patched_ = false;
     bool used_near_jmp_ = false;
     void* target_ = nullptr;
     void* trampoline_ = nullptr;

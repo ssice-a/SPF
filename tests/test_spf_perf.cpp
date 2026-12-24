@@ -26,8 +26,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -422,7 +424,7 @@ vector.Opacity Sphere Center Offset=0.0, 0.0, 10.0, 1.0
           "camera_anti_fade_restores_defaults_cleanly");
 
     // Default enabled + config round-trip for disable_camera_fade (both false & true)
-    const std::string tmp_cfg = "bin\\test_phase1_spf.ini";
+    const std::string tmp_cfg = "build\\tests\\test_phase1_spf.ini";
     GlobalConfig cfg = GlobalConfig::Defaults();
     Check(cfg.disable_camera_fade == true, "disable_camera_fade_enabled_by_default");
     cfg.disable_camera_fade = false;
@@ -756,7 +758,7 @@ void Test100MapTransitionZeroLeakAnd64MbLru() {
     Check(bridge.TrackedCacheEntryCount() == 0, "100_map_transitions_zero_cache_leak");
 
     // Part B: SpfResourceManager bounded LRU VRAM budget + zero GPU texture leak
-    const std::string tmp_dir = "bin\\test_lru_icons";
+    const std::string tmp_dir = "build\\tests\\test_lru_icons";
     std::error_code ec;
     std::filesystem::create_directories(tmp_dir, ec);
     MockLruUploader uploader;
@@ -1194,10 +1196,889 @@ void TestStartupDiscoveryZeroColdTextAndZeroMapScanGuardrails() {
 #endif
 }
 
+// ============================================================================
+// Multi-Scenario Real-Bridge Performance Regression Suite:
+//   Scenario 1: Rosy-class 31-slot first bind (0 GetMaterial ProcessEvents!) +
+//               600x 60Hz ticks (curve anim + 13 springs + 35 AnimVars + 8 Morphs)
+//   Scenario 2: 5-zone+capsule [Interact*] hidden-cursor fast-exit (0 PE) &
+//               tiered BoneProjectionMode ProcessEvent budget (22 PE vs 36 PE) + drag upgrade
+//   Scenario 3: Built-in anti-fade 1,000x dungeon re-assert (missing NPCFlow/NPCCrowd) +
+//               PurgeStaleCaches() teleport backup preservation + late NPCFlow discovery
+//   Scenario 4: City-crowd 2,000-mesh lock-free lifecycle fast-skip burst
+// ============================================================================
+struct PerfUe54Mem {
+    struct FakeNamePool {
+        uint8_t header[0x10]{};
+        uint8_t* blocks[8192]{};
+    } name_pool{};
+
+    std::vector<uint8_t> name_block0;
+    uint32_t name_cursor = 0;
+    std::unordered_map<std::string, UeFName> name_map;
+    std::vector<std::unique_ptr<uint8_t[]>> allocs;
+    std::vector<void*> all_objs;
+
+    PerfUe54Mem() {
+        name_block0.assign(65536, 0);
+        name_pool.blocks[0] = name_block0.data();
+        AllocName("None");
+    }
+
+    UeFName AllocName(const std::string& s) {
+        if (auto it = name_map.find(s); it != name_map.end()) return it->second;
+        const uint32_t idx = name_cursor;
+        const uint32_t byte_off = idx * 2u;
+        const uint16_t hdr = static_cast<uint16_t>(s.size() << 6);
+        std::memcpy(name_block0.data() + byte_off, &hdr, 2);
+        std::memcpy(name_block0.data() + byte_off + 2, s.data(), s.size());
+        const uint32_t total_bytes = static_cast<uint32_t>(2 + s.size());
+        name_cursor += (total_bytes + 1u) / 2u;
+        const uint32_t byte_cursor = name_cursor * 2u;
+        std::memcpy(name_pool.header + 0x0C, &byte_cursor, sizeof(uint32_t));
+        UeFName fn{static_cast<int32_t>(idx), 0};
+        name_map[s] = fn;
+        return fn;
+    }
+
+    void* AllocBlob(size_t sz) {
+        auto ptr = std::make_unique<uint8_t[]>(sz);
+        std::memset(ptr.get(), 0, sz);
+        void* raw = ptr.get();
+        allocs.push_back(std::move(ptr));
+        return raw;
+    }
+
+    template <typename T>
+    static void Put(void* base, uint32_t off, const T& val) {
+        std::memcpy(static_cast<uint8_t*>(base) + off, &val, sizeof(T));
+    }
+
+    template <typename T>
+    static T Get(const void* base, uint32_t off) {
+        T val{};
+        std::memcpy(&val, static_cast<const uint8_t*>(base) + off, sizeof(T));
+        return val;
+    }
+
+    void* MakeObject(const Ue54OffsetsProfile& prof, void* cls, void* outer, const std::string& name, size_t sz = 0x100) {
+        void* o = AllocBlob(sz);
+        Put<void*>(o, prof.uobj_class, cls);
+        Put<UeFName>(o, prof.uobj_name, AllocName(name));
+        Put<void*>(o, prof.uobj_outer, outer);
+        all_objs.push_back(o);
+        return o;
+    }
+
+    std::unordered_map<std::string, void*> fclass_cache;
+    void* GetFieldClass(const std::string& fcls_name) {
+        if (auto it = fclass_cache.find(fcls_name); it != fclass_cache.end()) return it->second;
+        void* fc = AllocBlob(0x40);
+        Put<UeFName>(fc, 0, AllocName(fcls_name));
+        fclass_cache[fcls_name] = fc;
+        return fc;
+    }
+
+    void* MakeProp(
+        const Ue54OffsetsProfile& prof,
+        const std::string& name,
+        uint32_t off,
+        int32_t elem_size,
+        uint64_t prop_flags,
+        void* next_prop,
+        const std::string& fcls_name) {
+        void* fp = AllocBlob(0xA0);
+        Put<void*>(fp, prof.ffield_class, GetFieldClass(fcls_name));
+        Put<void*>(fp, prof.ffield_next, next_prop);
+        Put<UeFName>(fp, prof.ffield_name, AllocName(name));
+        Put<int32_t>(fp, prof.fprop_element_size, elem_size);
+        Put<uint64_t>(fp, prof.fprop_flags, prop_flags);
+        Put<uint32_t>(fp, prof.fprop_offset_internal, off);
+        return fp;
+    }
+
+    void* MakeFunction(
+        const Ue54OffsetsProfile& prof,
+        void* cls_func,
+        void* outer_cls,
+        const std::string& name,
+        void* child_props,
+        uint16_t parms_size,
+        void* next_field) {
+        void* fn = MakeObject(prof, cls_func, outer_cls, name, 0x100);
+        Put<void*>(fn, 0x28, next_field);
+        Put<void*>(fn, prof.ustruct_child_properties, child_props);
+        Put<uint16_t>(fn, prof.ufunc_parms_size, parms_size);
+        return fn;
+    }
+};
+
+struct PerfScenarioPeState {
+    const Ue54ReflectionReader* refl = nullptr;
+    int get_num_mats_calls = 0;
+    int get_mat_calls = 0;
+    int set_morph_calls = 0;
+    int get_morph_calls = 0;
+    int get_socket_transform_calls = 0;
+    int get_socket_none_calls = 0;
+    int project_world_calls = 0;
+    int deproject_calls = 0;
+    int set_ignore_dither_calls = 0;
+    int mpc_set_scalar_calls = 0;
+    int exec_console_calls = 0;
+    int last_morph_fname_idx = -1;
+    float last_morph_val = 0.0f;
+    std::unordered_map<int32_t, float> morph_weights;
+    double bone_screen_x = 500.0;
+    double bone_screen_y = 500.0;
+};
+
+PerfScenarioPeState* g_perf_pe = nullptr;
+
+void __fastcall PerfScenarioProcessEvent(void* /*obj*/, void* ufunc, void* params) {
+    if (!g_perf_pe || !g_perf_pe->refl || !ufunc) return;
+    const std::string fn = g_perf_pe->refl->GetObjectName(ufunc);
+    if (fn == "GetNumMaterials") {
+        ++g_perf_pe->get_num_mats_calls;
+        if (params) {
+            const int32_t n = 31;
+            std::memcpy(params, &n, 4);
+        }
+    } else if (fn == "GetMaterial") {
+        ++g_perf_pe->get_mat_calls;
+    } else if (fn == "SetMorphTarget") {
+        ++g_perf_pe->set_morph_calls;
+        if (params) {
+            UeFName mfn{};
+            float val = 0.0f;
+            std::memcpy(&mfn, params, sizeof(UeFName));
+            std::memcpy(&val, static_cast<const uint8_t*>(params) + 8, sizeof(float));
+            g_perf_pe->last_morph_fname_idx = mfn.comparison_index;
+            g_perf_pe->last_morph_val = val;
+            g_perf_pe->morph_weights[mfn.comparison_index] = val;
+        }
+    } else if (fn == "GetMorphTarget") {
+        ++g_perf_pe->get_morph_calls;
+        if (params) {
+            UeFName mfn{};
+            std::memcpy(&mfn, params, sizeof(UeFName));
+            const float val = g_perf_pe->morph_weights[mfn.comparison_index];
+            std::memcpy(static_cast<uint8_t*>(params) + 8, &val, sizeof(float));
+        }
+    } else if (fn == "GetSocketTransform") {
+        ++g_perf_pe->get_socket_transform_calls;
+        if (params) {
+            UeFName sfn{};
+            std::memcpy(&sfn, params, sizeof(UeFName));
+            if (sfn.IsNone()) ++g_perf_pe->get_socket_none_calls;
+            // Write identity LWC double FTransform (96B) at offset 0x10: quat(0,0,0,1), trans(10,20,100), scale(1,1,1)
+            double tr[12] = {0.0, 0.0, 0.0, 1.0, 10.0, 20.0, 100.0, 0.0, 1.0, 1.0, 1.0, 0.0};
+            std::memcpy(static_cast<uint8_t*>(params) + 0x10, tr, sizeof(tr));
+        }
+    } else if (fn == "ProjectWorldLocationToScreen") {
+        ++g_perf_pe->project_world_calls;
+        if (params) {
+            double w[3]{};
+            std::memcpy(w, params, sizeof(w));
+            // Simple linear screen projection: 5 px/cm on X and Z, 2 px/cm on Y
+            const double sx = g_perf_pe->bone_screen_x + (w[0] - 10.0) * 5.0 + (w[1] - 20.0) * 1.5;
+            const double sy = g_perf_pe->bone_screen_y - (w[2] - 100.0) * 5.0 + (w[1] - 20.0) * 1.0;
+            std::memcpy(static_cast<uint8_t*>(params) + 0x18, &sx, sizeof(double));
+            std::memcpy(static_cast<uint8_t*>(params) + 0x20, &sy, sizeof(double));
+            const uint8_t ok = 1u;
+            std::memcpy(static_cast<uint8_t*>(params) + 0x29, &ok, 1);
+        }
+    } else if (fn == "DeprojectScreenPositionToWorld") {
+        ++g_perf_pe->deproject_calls;
+        if (params) {
+            double org[3] = {10.0, -200.0, 100.0};
+            double dir[3] = {0.0, 1.0, 0.0};
+            std::memcpy(static_cast<uint8_t*>(params) + 0x08, org, sizeof(org));
+            std::memcpy(static_cast<uint8_t*>(params) + 0x20, dir, sizeof(dir));
+            const uint8_t ok = 1u;
+            std::memcpy(static_cast<uint8_t*>(params) + 0x38, &ok, 1);
+        }
+    } else if (fn == "SetIgnoreDither") {
+        ++g_perf_pe->set_ignore_dither_calls;
+    } else if (fn == "SetScalarParameterValue") {
+        ++g_perf_pe->mpc_set_scalar_calls;
+    } else if (fn == "ExecuteConsoleCommand") {
+        ++g_perf_pe->exec_console_calls;
+    }
+}
+
+void TestMultiScenarioPerfRegressions() {
+    Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+    prof.skinned_mesh_asset = 0x200;
+    PerfUe54Mem mem;
+
+    constexpr int32_t kMaxObjs = 1024;
+    void* gobj_array = mem.AllocBlob(0x40);
+    void* chunk0 = mem.AllocBlob(static_cast<size_t>(kMaxObjs) * prof.fuobject_item_size);
+    void** chunks = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 2));
+    chunks[0] = chunk0;
+    PerfUe54Mem::Put<void*>(gobj_array, prof.gobjects_objects_ptr, chunks);
+    PerfUe54Mem::Put<int32_t>(gobj_array, prof.gobjects_num_elements - 4, kMaxObjs);
+    PerfUe54Mem::Put<int32_t>(gobj_array, prof.gobjects_num_chunks, 1);
+    PerfUe54Mem::Put<int32_t>(gobj_array, prof.gobjects_num_chunks - 4, 1);
+    int32_t next_idx = 0;
+    auto reg_obj = [&](void* obj) {
+        if (!obj) return;
+        const int32_t idx = next_idx++;
+        PerfUe54Mem::Put<int32_t>(obj, prof.uobj_internal_index, idx);
+        uint8_t* item = static_cast<uint8_t*>(chunk0) + static_cast<size_t>(idx) * prof.fuobject_item_size;
+        PerfUe54Mem::Put<void*>(item, prof.fuobject_item_object, obj);
+        PerfUe54Mem::Put<uint32_t>(item, prof.fuobject_item_flags, 0u);
+        PerfUe54Mem::Put<int32_t>(item, prof.fuobject_item_serial, 9000 + idx);
+        PerfUe54Mem::Put<int32_t>(gobj_array, prof.gobjects_num_elements, next_idx);
+    };
+
+    const uint32_t pay_off = prof.fprop_offset_internal + 0x2Cu;
+    auto make_struct_prop = [&](const std::string& name, uint32_t off, int32_t esz, void* inner_struct, void* next) {
+        void* fp = mem.MakeProp(prof, name, off, esz, 0x0ULL, next, "StructProperty");
+        PerfUe54Mem::Put<void*>(fp, pay_off, inner_struct);
+        return fp;
+    };
+    auto make_arr_prop = [&](const std::string& name, uint32_t off, void* inner_prop, void* next) {
+        void* fp = mem.MakeProp(prof, name, off, 16, 0x0ULL, next, "ArrayProperty");
+        PerfUe54Mem::Put<void*>(fp, pay_off + 8u, inner_prop); // UE 5.4 FArrayProperty::Inner
+        return fp;
+    };
+    auto make_bool_prop = [&](const std::string& name, uint32_t off, uint8_t boff, uint8_t bmask, uint8_t fmask, void* next) {
+        void* fp = mem.MakeProp(prof, name, off, 1, 0x0ULL, next, "BoolProperty");
+        PerfUe54Mem::Put<uint8_t>(fp, pay_off + 0u, 1u);
+        PerfUe54Mem::Put<uint8_t>(fp, pay_off + 1u, boff);
+        PerfUe54Mem::Put<uint8_t>(fp, pay_off + 2u, bmask);
+        PerfUe54Mem::Put<uint8_t>(fp, pay_off + 3u, fmask);
+        return fp;
+    };
+
+    void* cls_class = mem.MakeObject(prof, nullptr, nullptr, "Class", 0x100);
+    PerfUe54Mem::Put<void*>(cls_class, prof.uobj_class, cls_class);
+    void* cls_func = mem.MakeObject(prof, cls_class, nullptr, "Function", 0x100);
+
+    // ---- Scenario 1 & 2 UE objects: 31-slot USkeletalMesh + OverrideMaterials + 200-prop MainABP + 35-AnimVar PPABP ----
+    // Base UMaterial + UMaterialInstanceConstant (31 slots + 2 override MIDs)
+    void* cls_mat = mem.MakeObject(prof, cls_class, nullptr, "Material", 0x100);
+    void* fp_mat_skel = make_bool_prop("bUsedWithSkeletalMesh", 0x60, 0, 0x01u, 0x01u, nullptr);
+    void* fp_mat_morph = make_bool_prop("bUsedWithMorphTargets", 0x60, 0, 0x02u, 0x02u, fp_mat_skel);
+    void* fp_mat_static = make_bool_prop("bUsedWithStaticLighting", 0x60, 0, 0x04u, 0x04u, fp_mat_morph);
+    PerfUe54Mem::Put<void*>(cls_mat, prof.ustruct_child_properties, fp_mat_static);
+    void* obj_base_mat = mem.MakeObject(prof, cls_mat, nullptr, "M_CharacterMaster", 0x80);
+    PerfUe54Mem::Put<uint8_t>(obj_base_mat, 0x60, 0x05u); // skeletal + static, NO morph bit yet!
+
+    void* st_bpo = mem.MakeObject(prof, cls_class, nullptr, "MaterialInstanceBasePropertyOverrides", 0x100);
+    void* fp_bpo_ov = mem.MakeProp(prof, "OverrideUsageFlags", 0x04, 4, 0x0ULL, nullptr, "IntProperty");
+    void* fp_bpo_uf = mem.MakeProp(prof, "UsageFlags", 0x00, 4, 0x0ULL, fp_bpo_ov, "IntProperty");
+    PerfUe54Mem::Put<void*>(st_bpo, prof.ustruct_child_properties, fp_bpo_uf);
+
+    void* cls_mi = mem.MakeObject(prof, cls_class, nullptr, "MaterialInstanceConstant", 0x100);
+    void* fp_mi_parent = mem.MakeProp(prof, "Parent", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+    void* fp_mi_bpo = make_struct_prop("BasePropertyOverrides", 0x48, 0x10, st_bpo, fp_mi_parent);
+    PerfUe54Mem::Put<void*>(cls_mi, prof.ustruct_child_properties, fp_mi_bpo);
+
+    std::vector<void*> slot_mis;
+    for (int i = 0; i < 31; ++i) {
+        void* mi = mem.MakeObject(prof, cls_mi, nullptr, "MI_Rosy_Slot_" + std::to_string(i), 0x80);
+        PerfUe54Mem::Put<void*>(mi, 0x40, obj_base_mat);
+        PerfUe54Mem::Put<uint32_t>(mi, 0x48, 0x01000001u); // Skel+Static, missing Morph (0x20)
+        PerfUe54Mem::Put<uint32_t>(mi, 0x4C, 0x01000001u);
+        slot_mis.push_back(mi);
+    }
+    void* ov_mid0 = mem.MakeObject(prof, cls_mi, nullptr, "MID_Rosy_Skin_0", 0x80);
+    PerfUe54Mem::Put<void*>(ov_mid0, 0x40, slot_mis[0]);
+    PerfUe54Mem::Put<uint32_t>(ov_mid0, 0x48, 0x01000001u);
+    PerfUe54Mem::Put<uint32_t>(ov_mid0, 0x4C, 0x01000001u);
+
+    // USkeletalMesh: Materials[31], MorphTargets[8], LODInfo[1]
+    void* st_lod = mem.MakeObject(prof, cls_class, nullptr, "SkeletalMeshLODInfo", 0x100);
+    void* fp_lod_scu = mem.MakeProp(prof, "SkinCacheUsage", 0x04, 1, 0x0ULL, nullptr, "EnumProperty");
+    PerfUe54Mem::Put<void*>(st_lod, prof.ustruct_child_properties, fp_lod_scu);
+
+    void* st_skel_mat = mem.MakeObject(prof, cls_class, nullptr, "SkeletalMaterial", 0x100);
+    void* fp_sm_if = mem.MakeProp(prof, "MaterialInterface", 0x00, 8, 0x0ULL, nullptr, "ObjectProperty");
+    PerfUe54Mem::Put<void*>(st_skel_mat, prof.ustruct_child_properties, fp_sm_if);
+
+    void* cls_morph = mem.MakeObject(prof, cls_class, nullptr, "MorphTarget", 0x100);
+    void* cls_skel_mesh = mem.MakeObject(prof, cls_class, nullptr, "SkeletalMesh", 0x100);
+    void* fp_lod_in = make_struct_prop("LODInfo", 0x00, 0x10, st_lod, nullptr);
+    void* fp_sm_in = make_struct_prop("Materials", 0x00, 0x20, st_skel_mat, nullptr);
+    void* fp_mt_in = mem.MakeProp(prof, "MorphTargets", 0x00, 8, 0x0ULL, nullptr, "ObjectProperty");
+    void* fp_mesh_mt = make_arr_prop("MorphTargets", 0x70, fp_mt_in, nullptr);
+    void* fp_mesh_mats = make_arr_prop("Materials", 0x58, fp_sm_in, fp_mesh_mt);
+    void* fp_mesh_lods = make_arr_prop("LODInfo", 0x40, fp_lod_in, fp_mesh_mats);
+    PerfUe54Mem::Put<void*>(cls_skel_mesh, prof.ustruct_child_properties, fp_mesh_lods);
+
+    void* pkg_rosy = mem.MakeObject(prof, nullptr, nullptr, "/Game/Character/Rosy/SK_Rosy_Body", 0x40);
+    void* obj_rosy_mesh = mem.MakeObject(prof, cls_skel_mesh, pkg_rosy, "SK_Rosy_Body", 0xA0);
+    void* lod_buf = mem.AllocBlob(0x10);
+    PerfUe54Mem::Put<uint8_t>(lod_buf, 0x04, 0u); // Auto -> must become 1 (Enabled)
+    PerfUe54Mem::Put<void*>(obj_rosy_mesh, 0x40, lod_buf);
+    PerfUe54Mem::Put<int32_t>(obj_rosy_mesh, 0x48, 1);
+    PerfUe54Mem::Put<int32_t>(obj_rosy_mesh, 0x4C, 1);
+
+    auto* mats_buf = static_cast<uint8_t*>(mem.AllocBlob(31u * 0x20u));
+    for (int i = 0; i < 31; ++i) {
+        PerfUe54Mem::Put<void*>(mats_buf + static_cast<size_t>(i) * 0x20u, 0x00, slot_mis[static_cast<size_t>(i)]);
+    }
+    PerfUe54Mem::Put<void*>(obj_rosy_mesh, 0x58, mats_buf);
+    PerfUe54Mem::Put<int32_t>(obj_rosy_mesh, 0x60, 31);
+    PerfUe54Mem::Put<int32_t>(obj_rosy_mesh, 0x64, 31);
+
+    void** morph_buf = static_cast<void**>(mem.AllocBlob(8u * sizeof(void*)));
+    std::vector<UeFName> morph_fnames;
+    for (int i = 0; i < 8; ++i) {
+        void* mt = mem.MakeObject(prof, cls_morph, obj_rosy_mesh, "Rosy_Morph_" + std::to_string(i), 0x40);
+        morph_buf[i] = mt;
+        morph_fnames.push_back(PerfUe54Mem::Get<UeFName>(mt, prof.uobj_name));
+    }
+    PerfUe54Mem::Put<void*>(obj_rosy_mesh, 0x70, morph_buf);
+    PerfUe54Mem::Put<int32_t>(obj_rosy_mesh, 0x78, 8);
+    PerfUe54Mem::Put<int32_t>(obj_rosy_mesh, 0x7C, 8);
+
+    // Main AnimInstance (ABP_CharacterBase_C) with 200 unrelated FProperties (real UE bloat!)
+    void* cls_main_abp = mem.MakeObject(prof, cls_class, nullptr, "ABP_CharacterBase_C", 0x100);
+    void* main_chain = nullptr;
+    for (int i = 0; i < 200; ++i) {
+        main_chain = mem.MakeProp(prof, "VanillaStateVar_" + std::to_string(i),
+                                  0x40u + static_cast<uint32_t>(i) * 4u, 4, 0x0ULL, main_chain, "FloatProperty");
+    }
+    PerfUe54Mem::Put<void*>(cls_main_abp, prof.ustruct_child_properties, main_chain);
+    void* obj_main_abp = mem.MakeObject(prof, cls_main_abp, nullptr, "ABP_CharacterBase_C_0", 0x400);
+
+    // PostProcess AnimInstance (ABP_Rosy_PP_C) with 40 dummy props + 20 scalar AnimVars + 15 FVector AnimVars (35 total!)
+    void* cls_pp_abp = mem.MakeObject(prof, cls_class, nullptr, "ABP_Rosy_PP_C", 0x100);
+    void* pp_chain = nullptr;
+    for (int i = 0; i < 40; ++i) {
+        pp_chain = mem.MakeProp(prof, "InternalDummy_" + std::to_string(i),
+                                0x40u + static_cast<uint32_t>(i) * 4u, 4, 0x0ULL, pp_chain, "FloatProperty");
+    }
+    const uint32_t kScalarBaseOff = 0x100u;
+    for (int i = 0; i < 20; ++i) {
+        pp_chain = mem.MakeProp(prof, "SpfScalar_" + std::to_string(i),
+                                kScalarBaseOff + static_cast<uint32_t>(i) * 4u, 4, 0x0ULL, pp_chain, "FloatProperty");
+    }
+    const uint32_t kVecBaseOff = 0x200u;
+    for (int i = 0; i < 15; ++i) {
+        pp_chain = mem.MakeProp(prof, "SpfVec_" + std::to_string(i),
+                                kVecBaseOff + static_cast<uint32_t>(i) * 24u, 24, 0x0ULL, pp_chain, "StructProperty");
+    }
+    PerfUe54Mem::Put<void*>(cls_pp_abp, prof.ustruct_child_properties, pp_chain);
+    void* obj_pp_abp = mem.MakeObject(prof, cls_pp_abp, nullptr, "ABP_Rosy_PP_C_0", 0x400);
+
+    // USkeletalMeshComponent class: OverrideMaterials, bDisableMorphTarget, AnimScriptInstance, PostProcessAnimInstance
+    // + functions: GetNumMaterials, GetMaterial, SetMorphTarget, GetMorphTarget, GetSocketTransform
+    void* cls_smc = mem.MakeObject(prof, cls_class, nullptr, "SkeletalMeshComponent", 0x100);
+    void* fp_ov_in = mem.MakeProp(prof, "OverrideMaterials", 0x00, 8, 0x0ULL, nullptr, "ObjectProperty");
+    void* fp_smc_pp = mem.MakeProp(prof, "PostProcessAnimInstance", 0x98, 8, 0x0ULL, nullptr, "ObjectProperty");
+    void* fp_smc_ma = mem.MakeProp(prof, "AnimScriptInstance", 0x90, 8, 0x0ULL, fp_smc_pp, "ObjectProperty");
+    void* fp_smc_dm = make_bool_prop("bDisableMorphTarget", 0x80, 0, 0x01u, 0x01u, fp_smc_ma);
+    void* fp_smc_ov = make_arr_prop("OverrideMaterials", 0x60, fp_ov_in, fp_smc_dm);
+    PerfUe54Mem::Put<void*>(cls_smc, prof.ustruct_child_properties, fp_smc_ov);
+
+    // Functions on USkeletalMeshComponent
+    void* p_gnm_ret = mem.MakeProp(prof, "ReturnValue", 0x00, 4, 0x480ULL, nullptr, "IntProperty");
+    void* fn_gnm = mem.MakeFunction(prof, cls_func, cls_smc, "GetNumMaterials", p_gnm_ret, 0x04, nullptr);
+    void* p_gm_ret = mem.MakeProp(prof, "ReturnValue", 0x08, 8, 0x480ULL, nullptr, "ObjectProperty");
+    void* p_gm_idx = mem.MakeProp(prof, "ElementIndex", 0x00, 4, 0x80ULL, p_gm_ret, "IntProperty");
+    void* fn_gm = mem.MakeFunction(prof, cls_func, cls_smc, "GetMaterial", p_gm_idx, 0x10, fn_gnm);
+    void* p_smt_rm = make_bool_prop("bRemoveZeroWeight", 0x0C, 0, 1, 1, nullptr);
+    PerfUe54Mem::Put<uint64_t>(p_smt_rm, prof.fprop_flags, 0x80ULL);
+    void* p_smt_val = mem.MakeProp(prof, "Value", 0x08, 4, 0x80ULL, p_smt_rm, "FloatProperty");
+    void* p_smt_nm = mem.MakeProp(prof, "MorphTargetName", 0x00, 8, 0x80ULL, p_smt_val, "NameProperty");
+    void* fn_smt = mem.MakeFunction(prof, cls_func, cls_smc, "SetMorphTarget", p_smt_nm, 0x10, fn_gm);
+    void* p_gmt_ret = mem.MakeProp(prof, "ReturnValue", 0x08, 4, 0x480ULL, nullptr, "FloatProperty");
+    void* p_gmt_nm = mem.MakeProp(prof, "MorphTargetName", 0x00, 8, 0x80ULL, p_gmt_ret, "NameProperty");
+    void* fn_gmt = mem.MakeFunction(prof, cls_func, cls_smc, "GetMorphTarget", p_gmt_nm, 0x0C, fn_smt);
+    void* p_gst_ret = mem.MakeProp(prof, "ReturnValue", 0x10, 96, 0x480ULL, nullptr, "StructProperty");
+    void* p_gst_sp = mem.MakeProp(prof, "TransformSpace", 0x08, 1, 0x80ULL, p_gst_ret, "EnumProperty");
+    void* p_gst_nm = mem.MakeProp(prof, "InSocketName", 0x00, 8, 0x80ULL, p_gst_sp, "NameProperty");
+    void* fn_gst = mem.MakeFunction(prof, cls_func, cls_smc, "GetSocketTransform", p_gst_nm, 0x70, fn_gmt);
+    PerfUe54Mem::Put<void*>(cls_smc, prof.ustruct_children, fn_gst);
+
+    void* obj_rosy_comp = mem.MakeObject(prof, cls_smc, nullptr, "RosyMeshComp_0", 0x240);
+    void** ov_arr = static_cast<void**>(mem.AllocBlob(31u * sizeof(void*)));
+    ov_arr[0] = ov_mid0;
+    PerfUe54Mem::Put<void*>(obj_rosy_comp, 0x60, ov_arr);
+    PerfUe54Mem::Put<int32_t>(obj_rosy_comp, 0x68, 31);
+    PerfUe54Mem::Put<int32_t>(obj_rosy_comp, 0x6C, 31);
+    PerfUe54Mem::Put<uint8_t>(obj_rosy_comp, 0x80, 0x01u); // bDisableMorphTarget = true -> must clear!
+    PerfUe54Mem::Put<void*>(obj_rosy_comp, 0x90, obj_main_abp);
+    PerfUe54Mem::Put<void*>(obj_rosy_comp, 0x98, obj_pp_abp);
+    PerfUe54Mem::Put<void*>(obj_rosy_comp, prof.skinned_mesh_asset, obj_rosy_mesh);
+
+    // PlayerController with ProjectWorldLocationToScreen + DeprojectScreenPositionToWorld
+    void* cls_pc = mem.MakeObject(prof, cls_class, nullptr, "PlayerController", 0x100);
+    void* p_proj_ret = make_bool_prop("ReturnValue", 0x29, 0, 1, 1, nullptr);
+    PerfUe54Mem::Put<uint64_t>(p_proj_ret, prof.fprop_flags, 0x480ULL);
+    void* p_proj_rel = make_bool_prop("bPlayerViewportRelative", 0x28, 0, 1, 1, p_proj_ret);
+    PerfUe54Mem::Put<uint64_t>(p_proj_rel, prof.fprop_flags, 0x80ULL);
+    void* p_proj_scr = mem.MakeProp(prof, "ScreenLocation", 0x18, 16, 0x180ULL, p_proj_rel, "StructProperty");
+    void* p_proj_w = mem.MakeProp(prof, "WorldLocation", 0x00, 24, 0x80ULL, p_proj_scr, "StructProperty");
+    void* fn_proj = mem.MakeFunction(prof, cls_func, cls_pc, "ProjectWorldLocationToScreen", p_proj_w, 0x30, nullptr);
+
+    void* p_dep_ret = make_bool_prop("ReturnValue", 0x38, 0, 1, 1, nullptr);
+    PerfUe54Mem::Put<uint64_t>(p_dep_ret, prof.fprop_flags, 0x480ULL);
+    void* p_dep_dir = mem.MakeProp(prof, "WorldDirection", 0x20, 24, 0x180ULL, p_dep_ret, "StructProperty");
+    void* p_dep_org = mem.MakeProp(prof, "WorldLocation", 0x08, 24, 0x180ULL, p_dep_dir, "StructProperty");
+    void* p_dep_y = mem.MakeProp(prof, "ScreenY", 0x04, 4, 0x80ULL, p_dep_org, "FloatProperty");
+    void* p_dep_x = mem.MakeProp(prof, "ScreenX", 0x00, 4, 0x80ULL, p_dep_y, "FloatProperty");
+    void* fn_dep = mem.MakeFunction(prof, cls_func, cls_pc, "DeprojectScreenPositionToWorld", p_dep_x, 0x40, fn_proj);
+    PerfUe54Mem::Put<void*>(cls_pc, prof.ustruct_children, fn_dep);
+    void* obj_pc = mem.MakeObject(prof, cls_pc, nullptr, "PlayerController_0", 0x80);
+
+    // Pre-allocate bone names in FNamePool so ResolveBoneFName finds them cleanly
+    for (const char* bn : {"breast_l", "breast_r", "pelvis", "thigh_l", "calf_l", "head"}) {
+        mem.AllocName(bn);
+    }
+
+    // ---- Scenario 3 UE objects: Dungeon SPGameSystemManager (missing NPCFlow/NPCCrowd initially!) ----
+    void* cls_ksl = mem.MakeObject(prof, cls_class, nullptr, "KismetSystemLibrary", 0x100);
+    void* p_cmd_pc = mem.MakeProp(prof, "SpecificPlayer", 0x18, 8, 0x80ULL, nullptr, "ObjectProperty");
+    void* p_cmd_str = mem.MakeProp(prof, "Command", 0x08, static_cast<int32_t>(sizeof(UeFString)), 0x80ULL, p_cmd_pc, "StrProperty");
+    void* p_cmd_w = mem.MakeProp(prof, "WorldContextObject", 0x00, 8, 0x80ULL, p_cmd_str, "ObjectProperty");
+    void* fn_exec_cmd = mem.MakeFunction(prof, cls_func, cls_ksl, "ExecuteConsoleCommand", p_cmd_w, 0x20, nullptr);
+    PerfUe54Mem::Put<void*>(cls_ksl, prof.ustruct_children, fn_exec_cmd);
+    void* ksl_cdo = mem.MakeObject(prof, cls_ksl, nullptr, "Default__KismetSystemLibrary", 0x60);
+
+    void* cls_kml = mem.MakeObject(prof, cls_class, nullptr, "KismetMaterialLibrary", 0x100);
+    void* p_ms_val = mem.MakeProp(prof, "ParameterValue", 0x18, 4, 0x80ULL, nullptr, "FloatProperty");
+    void* p_ms_nam = mem.MakeProp(prof, "ParameterName", 0x10, static_cast<int32_t>(sizeof(UeFName)), 0x80ULL, p_ms_val, "NameProperty");
+    void* p_ms_col = mem.MakeProp(prof, "Collection", 0x08, 8, 0x80ULL, p_ms_nam, "ObjectProperty");
+    void* p_ms_w = mem.MakeProp(prof, "WorldContextObject", 0x00, 8, 0x80ULL, p_ms_col, "ObjectProperty");
+    void* fn_set_mpc = mem.MakeFunction(prof, cls_func, cls_kml, "SetScalarParameterValue", p_ms_w, 0x20, nullptr);
+    PerfUe54Mem::Put<void*>(cls_kml, prof.ustruct_children, fn_set_mpc);
+    void* kml_cdo = mem.MakeObject(prof, cls_kml, nullptr, "Default__KismetMaterialLibrary", 0x60);
+
+    void* cls_cam_sys = mem.MakeObject(prof, cls_class, nullptr, "SPCameraGameSystem", 0x100);
+    void* p_reason = mem.MakeProp(prof, "Reason", 0x01, 1, 0x80ULL, nullptr, "EnumProperty");
+    void* p_ign = mem.MakeProp(prof, "In_IgnoreDither", 0x00, 1, 0x80ULL, p_reason, "BoolProperty");
+    void* fn_ign = mem.MakeFunction(prof, cls_func, cls_cam_sys, "SetIgnoreDither", p_ign, 0x04, nullptr);
+    PerfUe54Mem::Put<void*>(cls_cam_sys, prof.ustruct_children, fn_ign);
+    void* obj_cam_sys = mem.MakeObject(prof, cls_cam_sys, nullptr, "SPCameraGameSystem_0", 0x80);
+
+    void* cls_role_cfg = mem.MakeObject(prof, cls_class, nullptr, "RoleManagerConfig", 0x100);
+    void* fp_rc2 = mem.MakeProp(prof, "DitherTriggerDistanceMax", 0x44, 4, 0x0ULL, nullptr, "FloatProperty");
+    void* fp_rc1 = mem.MakeProp(prof, "DitherTriggerDistanceMin", 0x40, 4, 0x0ULL, fp_rc2, "FloatProperty");
+    PerfUe54Mem::Put<void*>(cls_role_cfg, prof.ustruct_child_properties, fp_rc1);
+    void* obj_role_cfg = mem.MakeObject(prof, cls_role_cfg, nullptr, "DA_RoleManagerConfig", 0x80);
+    PerfUe54Mem::Put<float>(obj_role_cfg, 0x40, 150.0f);
+    PerfUe54Mem::Put<float>(obj_role_cfg, 0x44, 400.0f);
+    void* cls_role_sys = mem.MakeObject(prof, cls_class, nullptr, "SPRoleManagerSystem", 0x100);
+    void* fp_rm_cfg = mem.MakeProp(prof, "RoleManagerConfig", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+    PerfUe54Mem::Put<void*>(cls_role_sys, prof.ustruct_child_properties, fp_rm_cfg);
+    void* obj_role_sys = mem.MakeObject(prof, cls_role_sys, nullptr, "SPRoleManagerSystem_0", 0x80);
+    PerfUe54Mem::Put<void*>(obj_role_sys, 0x40, obj_role_cfg);
+
+    void* st_dplayer_col = mem.MakeObject(prof, cls_class, nullptr, "DPlayerCollisionData", 0x100);
+    void* fp_dp2 = mem.MakeProp(prof, "Opacity", 0x04, 4, 0x0ULL, nullptr, "FloatProperty");
+    void* fp_dp1 = mem.MakeProp(prof, "CollisionFadeRadius", 0x00, 4, 0x0ULL, fp_dp2, "FloatProperty");
+    PerfUe54Mem::Put<void*>(st_dplayer_col, prof.ustruct_child_properties, fp_dp1);
+    void* cls_scen_cfg = mem.MakeObject(prof, cls_class, nullptr, "ScenarioConfig", 0x100);
+    void* fp_sc_dp = make_struct_prop("DPlayerCollisionData", 0x40, 0x10, st_dplayer_col, nullptr);
+    PerfUe54Mem::Put<void*>(cls_scen_cfg, prof.ustruct_child_properties, fp_sc_dp);
+    void* obj_scen_cfg = mem.MakeObject(prof, cls_scen_cfg, nullptr, "DA_ScenarioConfig", 0x80);
+    PerfUe54Mem::Put<float>(obj_scen_cfg, 0x40, 75.0f);
+    PerfUe54Mem::Put<float>(obj_scen_cfg, 0x44, 0.20f);
+    void* cls_scen_mgr = mem.MakeObject(prof, cls_class, nullptr, "ScenarioPlayerManager", 0x100);
+    void* fp_sm_cfg = mem.MakeProp(prof, "ScenarioConfig", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+    PerfUe54Mem::Put<void*>(cls_scen_mgr, prof.ustruct_child_properties, fp_sm_cfg);
+    void* obj_scen_mgr = mem.MakeObject(prof, cls_scen_mgr, nullptr, "ScenarioPlayerManager_0", 0x80);
+    PerfUe54Mem::Put<void*>(obj_scen_mgr, 0x40, obj_scen_cfg);
+
+    // 112-property NPCFlowConfig (mirrors real Silver Palace NPCFlowConfig size!) for late-spawn test
+    void* cls_flow_cfg = mem.MakeObject(prof, cls_class, nullptr, "NPCFlowConfig", 0x100);
+    void* flow_chain = mem.MakeProp(prof, "StopedNPCFadeDelay", 0x58, 4, 0x0ULL, nullptr, "FloatProperty");
+    flow_chain = mem.MakeProp(prof, "CollisionFadeRatio", 0x54, 4, 0x0ULL, flow_chain, "FloatProperty");
+    flow_chain = mem.MakeProp(prof, "HorseCollisionFadeRadius", 0x50, 4, 0x0ULL, flow_chain, "FloatProperty");
+    flow_chain = mem.MakeProp(prof, "CollisionFadeRadius", 0x4C, 4, 0x0ULL, flow_chain, "FloatProperty");
+    flow_chain = mem.MakeProp(prof, "CameraHideFadeRatio", 0x48, 4, 0x0ULL, flow_chain, "FloatProperty");
+    flow_chain = mem.MakeProp(prof, "CameraHideCheckRadius", 0x44, 4, 0x0ULL, flow_chain, "FloatProperty");
+    flow_chain = mem.MakeProp(prof, "CameraAroundCheckRadius", 0x40, 4, 0x0ULL, flow_chain, "FloatProperty");
+    for (int i = 0; i < 105; ++i) {
+        flow_chain = mem.MakeProp(prof, "FlowPadding_" + std::to_string(i),
+                                  0x60u + static_cast<uint32_t>(i) * 4u, 4, 0x0ULL, flow_chain, "FloatProperty");
+    }
+    PerfUe54Mem::Put<void*>(cls_flow_cfg, prof.ustruct_child_properties, flow_chain);
+    void* obj_flow_cfg = mem.MakeObject(prof, cls_flow_cfg, nullptr, "NPCFlowConfig", 0x240);
+    PerfUe54Mem::Put<float>(obj_flow_cfg, 0x40, 200.0f);
+    PerfUe54Mem::Put<float>(obj_flow_cfg, 0x44, 120.0f);
+    PerfUe54Mem::Put<float>(obj_flow_cfg, 0x48, 0.30f);
+    PerfUe54Mem::Put<float>(obj_flow_cfg, 0x4C, 80.0f);
+    PerfUe54Mem::Put<float>(obj_flow_cfg, 0x50, 110.0f);
+    PerfUe54Mem::Put<float>(obj_flow_cfg, 0x54, 0.25f);
+    PerfUe54Mem::Put<float>(obj_flow_cfg, 0x58, 3.5f);
+    void* cls_flow_mgr = mem.MakeObject(prof, cls_class, nullptr, "NPCFlowManager", 0x100);
+    void* fp_fm_cfg = mem.MakeProp(prof, "NPCFlowConfig", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+    PerfUe54Mem::Put<void*>(cls_flow_mgr, prof.ustruct_child_properties, fp_fm_cfg);
+    void* obj_flow_mgr = mem.MakeObject(prof, cls_flow_mgr, nullptr, "NPCFlowManager_0", 0x80);
+    PerfUe54Mem::Put<void*>(obj_flow_mgr, 0x40, obj_flow_cfg);
+
+    struct FakeMapElem {
+        void* key;
+        void* val;
+        int32_t hash_next;
+        int32_t hash_idx;
+    };
+    auto* map_elems = static_cast<FakeMapElem*>(mem.AllocBlob(sizeof(FakeMapElem) * 4));
+    map_elems[0] = {cls_cam_sys, obj_cam_sys, -1, 0};
+    map_elems[1] = {cls_role_sys, obj_role_sys, -1, 1};
+    map_elems[2] = {cls_scen_mgr, obj_scen_mgr, -1, 2};
+    map_elems[3] = {cls_flow_mgr, obj_flow_mgr, -1, 3}; // Initially excluded (ArrayNum=3 -> Dungeon!)
+
+    void* cls_gsm = mem.MakeObject(prof, cls_class, nullptr, "SPGameSystemManager", 0x100);
+    void* fp_gsm_map = mem.MakeProp(prof, "m_mapGameSystem", 0x40, 0x50, 0x0ULL, nullptr, "MapProperty");
+    PerfUe54Mem::Put<void*>(cls_gsm, prof.ustruct_child_properties, fp_gsm_map);
+    void* obj_gsm = mem.MakeObject(prof, cls_gsm, nullptr, "SPGameSystemManager_0", 0xC0);
+    PerfUe54Mem::Put<void*>(obj_gsm, 0x40 + 0x00, map_elems);
+    PerfUe54Mem::Put<int32_t>(obj_gsm, 0x40 + 0x08, 3); // Only 3 systems (NPCFlow/NPCCrowd absent!)
+    PerfUe54Mem::Put<int32_t>(obj_gsm, 0x40 + 0x0C, 4);
+    PerfUe54Mem::Put<uint32_t>(obj_gsm, 0x40 + 0x10, 0x07u);
+    PerfUe54Mem::Put<int32_t>(obj_gsm, 0x40 + 0x28, 3);
+    PerfUe54Mem::Put<int32_t>(obj_gsm, 0x40 + 0x2C, 128);
+
+    void* cls_gi = mem.MakeObject(prof, cls_class, nullptr, "SPLuaGameInstance", 0x100);
+    void* fp_gi_gsm = mem.MakeProp(prof, "GameSystemManager", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+    PerfUe54Mem::Put<void*>(cls_gi, prof.ustruct_child_properties, fp_gi_gsm);
+    void* obj_gi = mem.MakeObject(prof, cls_gi, nullptr, "SPLuaGameInstance_0", 0x80);
+    PerfUe54Mem::Put<void*>(obj_gi, 0x40, obj_gsm);
+
+    void* cls_world = mem.MakeObject(prof, cls_class, nullptr, "World", 0x100);
+    void* fp_w_gi = mem.MakeProp(prof, "OwningGameInstance", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+    PerfUe54Mem::Put<void*>(cls_world, prof.ustruct_child_properties, fp_w_gi);
+    void* obj_world = mem.MakeObject(prof, cls_world, nullptr, "DungeonWorld", 0x80);
+    PerfUe54Mem::Put<void*>(obj_world, 0x40, obj_gi);
+
+    // 64 unmodded city crowd meshes for Scenario 4
+    std::vector<void*> city_meshes;
+    city_meshes.reserve(64);
+    for (int i = 0; i < 64; ++i) {
+        city_meshes.push_back(mem.MakeObject(prof, cls_skel_mesh, nullptr, "SK_NPC_Passerby_" + std::to_string(i), 0x60));
+    }
+
+    for (void* o : mem.all_objs) reg_obj(o);
+
+    SpfUe54LiveBridge bridge;
+    Ue54SymbolTable syms{};
+    syms.gnames = &mem.name_pool;
+    syms.gobjects = gobj_array;
+    syms.gworld_ptr = &obj_world;
+    syms.process_event = &PerfScenarioProcessEvent;
+    bridge.Configure(prof, syms);
+    bridge.SetPlayerControllerClass(cls_pc);
+    bridge.NotifyLivePlayerController(obj_pc);
+    bridge.CacheKismetLibrary(ksl_cdo);
+    bridge.CacheMaterialLibrary(kml_cdo);
+
+    PerfScenarioPeState pe_state;
+    pe_state.refl = &bridge.Reflection();
+    g_perf_pe = &pe_state;
+
+    // Build a realistic Rosy_Interact-scale INI: 8 Morphs, 13 Springs, 35 AnimVars (20 scalar + 15 FVector),
+    // 5 Interacts (4 spheres + 1 capsule), and 1 active 60Hz sine curve animation!
+    std::string rosy_ini = R"(
+[Mod]
+format=1
+id=Rosy_Perf_Bench
+name=Rosy Perf
+type=mod
+[TargetRosy]
+meshes=/Game/Character/Rosy/SK_Rosy_Body
+[ParameterAnimSwitch]
+variable=$anim_on
+type=int
+default=1
+min=0
+max=1
+[ParameterDrive]
+variable=$drive
+type=float
+default=0.0
+min=-1.0
+max=1.0
+[AnimationBreath]
+autoplay=true
+loop=true
+duration=2.0
+when=$anim_on == 1
+track.0=$drive
+track.0.wave=sine(-1.0, 1.0)
+[InteractBreastL]
+bone=breast_l
+radius=6.0
+require_cursor=true
+capture=drag
+[InteractBreastR]
+bone=breast_r
+radius=6.0
+require_cursor=true
+capture=drag
+[InteractPelvis]
+bone=pelvis
+radius=7.0
+require_cursor=true
+capture=drag
+[InteractHead]
+bone=head
+radius=6.0
+require_cursor=true
+capture=drag
+[InteractLegL]
+bone=thigh_l
+bone_b=calf_l
+radius=6.0
+require_cursor=true
+capture=drag
+)";
+    for (int i = 0; i < 13; ++i) {
+        rosy_ini += "[SpringS" + std::to_string(i) + "]\nvariable=$sp_" + std::to_string(i) +
+                    "\ninput=$drive * " + std::to_string(0.2 + 0.05 * i) +
+                    " + interact.BreastL.x * 0.1\nstiffness=180\ndamping=10\nmin=-2.0\nmax=2.0\n";
+    }
+    for (int i = 0; i < 8; ++i) {
+        rosy_ini += "[MorphM" + std::to_string(i) + "]\nchannel=Rosy_Morph_" + std::to_string(i) +
+                    "\nvalue=clamp(abs($sp_" + std::to_string(i) + "), 0.0, 1.0)\n";
+    }
+    for (int i = 0; i < 20; ++i) {
+        rosy_ini += "[AnimVarSc" + std::to_string(i) + "]\nproperty=SpfScalar_" + std::to_string(i) +
+                    "\nvalue=$sp_" + std::to_string(i % 13) + " * 1.5\n";
+    }
+    for (int i = 0; i < 15; ++i) {
+        rosy_ini += "[AnimVarVc" + std::to_string(i) + "]\nproperty=SpfVec_" + std::to_string(i) +
+                    "\nvector=$sp_" + std::to_string(i % 13) + ", $drive * 2.0, -$sp_" + std::to_string((i + 3) % 13) + "\n";
+    }
+
+    IniDocument rdoc;
+    ModProgram rprog;
+    Check(ParseIniText(rosy_ini, "rosy_perf.ini", rdoc) && CompileModProgramFromIni(rdoc, "", rprog),
+          "perf_scenario1_rosy_ini_compiles");
+
+    SpfStateStore store;
+    store.PublishGeneration({rprog});
+    SpfUeRuntime rt;
+    rt.SetBackend(&bridge);
+    ExprEvalContext env;
+
+    // ---- Scenario 1A: 31-slot First Bind + Direct-Memory Morph Compat ----
+    const UeComponentHandle rosy_comp = reinterpret_cast<UeComponentHandle>(obj_rosy_comp);
+    bridge.RegisterTrackedComponent(rosy_comp);
+    pe_state.get_num_mats_calls = 0;
+    pe_state.get_mat_calls = 0;
+    const auto bind_t0 = std::chrono::steady_clock::now();
+    Check(rt.OnComponentMeshBound(rosy_comp, "/Game/Character/Rosy/SK_Rosy_Body", "SK_Rosy_Body",
+                                  EntitySource::World, false, true, store, env),
+          "perf_scenario1_rosy_bind_ok");
+    bridge.EnsureMorphTargetCompatible(rosy_comp);
+    const double bind_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - bind_t0).count();
+    Check(pe_state.get_num_mats_calls == 0 && pe_state.get_mat_calls == 0,
+          "perf_scenario1_31slot_morph_compat_zero_get_material_pe");
+    // Verify bDisableMorphTarget cleared, LOD SkinCache enabled, base mat morph bit set, override MID unlocked!
+    Check((PerfUe54Mem::Get<uint8_t>(obj_rosy_comp, 0x80) & 0x01u) == 0u,
+          "perf_scenario1_cleared_disable_morph_target");
+    Check(PerfUe54Mem::Get<uint8_t>(lod_buf, 0x04) == 1u,
+          "perf_scenario1_enabled_lod_skin_cache");
+    Check((PerfUe54Mem::Get<uint8_t>(obj_base_mat, 0x60) & 0x02u) != 0u &&
+              (PerfUe54Mem::Get<uint32_t>(ov_mid0, 0x48) & 0x20u) != 0u &&
+              (PerfUe54Mem::Get<uint32_t>(slot_mis[30], 0x48) & 0x20u) != 0u,
+          "perf_scenario1_unlocked_all_31_slots_and_override_mid");
+
+    // ---- Scenario 1B: 600 ticks (10 simulated seconds @ 60Hz) heavy curve + 13 springs + 35 AnimVars + 8 Morphs ----
+    std::vector<double> tick_us;
+    tick_us.reserve(600);
+    std::vector<RuntimeCommand> cmds;
+    cmds.reserve(8);
+    // Warm up frame 1 (first non-zero morph triggers one-time diagnostic readback)
+    store.StepCurveAnimations(1.0 / 60.0, env, cmds);
+    store.StepSpringsAndInteracts(1.0 / 60.0, env, &cmds);
+    rt.ApplyCommands(cmds, store, env);
+
+    const auto s1_t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < 600; ++f) {
+        cmds.clear();
+        const auto ft0 = std::chrono::steady_clock::now();
+        store.StepCurveAnimations(1.0 / 60.0, env, cmds);
+        store.StepSpringsAndInteracts(1.0 / 60.0, env, &cmds);
+        rt.ApplyCommands(cmds, store, env);
+        tick_us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ft0).count());
+    }
+    const double total_10s_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s1_t0).count();
+    std::sort(tick_us.begin(), tick_us.end());
+    const double s1_p50 = tick_us[tick_us.size() / 2];
+    const double s1_p95 = tick_us[(tick_us.size() * 95) / 100];
+    const double s1_p99 = tick_us[(tick_us.size() * 99) / 100];
+
+    // Confirm all 35 AnimVars (both floats and 3D double FVectors) actually reached live PPABP memory!
+    const float sc19 = PerfUe54Mem::Get<float>(obj_pp_abp, kScalarBaseOff + 19u * 4u);
+    const double vc14_y = PerfUe54Mem::Get<double>(obj_pp_abp, kVecBaseOff + 14u * 24u + 8u);
+    Check(std::isfinite(sc19) && std::fabs(sc19) > 1e-3f && std::isfinite(vc14_y),
+          "perf_scenario1_35_animvars_written_via_batch_to_ppabp");
+    Check(pe_state.set_morph_calls > 100 && pe_state.morph_weights.size() == 8u,
+          "perf_scenario1_all_8_morphs_driven_with_reflected_fnames");
+    std::printf("[PERF] Rosy 60Hz (31 slots, 13 springs, 35 AnimVars, 8 Morphs): bind=%.1f us | 600-tick=%.2f ms | p50=%.2f us, p95=%.2f us, p99=%.2f us\n",
+                bind_us, total_10s_ms, s1_p50, s1_p95, s1_p99);
+    Check(bind_us < 5000.0 && s1_p99 < 200.0 && total_10s_ms < 40.0,
+          "perf_scenario1_rosy_60hz_within_strict_budget");
+
+    // Stationary springs after stopping curve animation: skip RecomputeEffective completely!
+    cmds.clear();
+    store.SetParameterValue("Rosy_Perf_Bench", rprog.FindVar("$anim_on"), 0.0, EventSource::Panel, env, cmds);
+    for (int f = 0; f < 300; ++f) {
+        cmds.clear();
+        store.StepCurveAnimations(1.0 / 60.0, env, cmds);
+        store.StepSpringsAndInteracts(1.0 / 60.0, env, &cmds);
+    }
+    int stationary_cmds = 0;
+    const auto st_t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < 1000; ++f) {
+        cmds.clear();
+        store.StepSpringsAndInteracts(1.0 / 60.0, env, &cmds);
+        stationary_cmds += static_cast<int>(cmds.size());
+    }
+    const double st_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st_t0).count();
+    Check(stationary_cmds == 0 && st_ms < 15.0, "perf_scenario1_stationary_springs_zero_recompute_fast");
+
+    // ---- Scenario 2: 5-zone + capsule [Interact*] Hidden-Cursor Fast-Exit & Tiered BoneProjectionMode ----
+    MouseInputSnapshot hidden_mouse{};
+    hidden_mouse.over_viewport = true;
+    hidden_mouse.cursor_visible = false;
+    hidden_mouse.x = 500.0;
+    hidden_mouse.y = 500.0;
+    pe_state.get_socket_transform_calls = 0;
+    pe_state.project_world_calls = 0;
+    const auto hid_t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 1000; ++i) {
+        cmds.clear();
+        rt.TickPointerInteracts(hidden_mouse, true, store, env, cmds);
+    }
+    const double hid_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hid_t0).count();
+    Check(pe_state.get_socket_transform_calls == 0 && pe_state.project_world_calls == 0 && hid_ms < 5.0,
+          "perf_scenario2_hidden_cursor_zero_pe_fast_exit");
+
+    // Hover empty space with visible cursor: 5 bone_a (ScreenAndScale=4 PE each) + 1 bone_b (ScreenPointOnly=2 PE) = 22 PE (vs 36 PE!)
+    MouseInputSnapshot hover_miss{};
+    hover_miss.over_viewport = true;
+    hover_miss.cursor_visible = true;
+    hover_miss.x = 1800.0;
+    hover_miss.y = 900.0;
+    pe_state.get_socket_transform_calls = 0;
+    pe_state.get_socket_none_calls = 0;
+    pe_state.project_world_calls = 0;
+    cmds.clear();
+    rt.TickPointerInteracts(hover_miss, true, store, env, cmds);
+    const int hover_miss_pe = pe_state.get_socket_transform_calls + pe_state.project_world_calls;
+    Check(pe_state.get_socket_none_calls == 0 && hover_miss_pe == 22,
+          "perf_scenario2_hover_miss_tiered_projection_22pe_instead_of_36pe");
+
+    // Hover hit + LMB press: upgrades ONLY winning zone to Full (populates comp_frame + 3-axis Jacobian) & begins drag!
+    MouseInputSnapshot hover_press{};
+    hover_press.over_viewport = true;
+    hover_press.cursor_visible = true;
+    hover_press.x = 500.0;
+    hover_press.y = 500.0;
+    hover_press.lmb = true;
+    pe_state.get_socket_none_calls = 0;
+    cmds.clear();
+    const uint8_t cap_mask = rt.TickPointerInteracts(hover_press, true, store, env, cmds);
+    Check(cap_mask == 1u && rt.IsPointerDragging() && pe_state.get_socket_none_calls == 1,
+          "perf_scenario2_hover_hit_upgrades_single_winner_to_full_basis");
+    // Release drag cleanly
+    hover_press.lmb = false;
+    rt.TickPointerInteracts(hover_press, true, store, env, cmds);
+    Check(!rt.IsPointerDragging(), "perf_scenario2_drag_releases_cleanly");
+    std::printf("[PERF] Interact 5-zone+capsule: hidden-1000x=%.2f ms (PE=0) | hover-miss PE=%d/tick (vs 36) | winner-upgrade=1\n",
+                hid_ms, hover_miss_pe);
+
+    // ---- Scenario 3: Anti-Fade 1,000x Dungeon Re-Assert + PurgeStaleCaches() Teleport Backup Preservation ----
+    Check(bridge.ApplyNativeCameraAntiFade(true), "perf_scenario3_antifade_enable_dungeon");
+    Check(std::fabs(PerfUe54Mem::Get<float>(obj_role_cfg, 0x40)) < 1e-4f &&
+              std::fabs(PerfUe54Mem::Get<float>(obj_scen_cfg, 0x40)) < 1e-4f,
+          "perf_scenario3_antifade_patched_role_and_scenario");
+
+    // Simulate map transition (PurgeStaleCaches): persistent DataAssets stay alive -> backups MUST NOT be wiped!
+    bridge.PurgeStaleCaches();
+    Check(bridge.ApplyNativeCameraAntiFade(false), "perf_scenario3_restore_after_purge_stale_caches_ok");
+    Check(std::fabs(PerfUe54Mem::Get<float>(obj_role_cfg, 0x40) - 150.0f) < 1e-4f &&
+              std::fabs(PerfUe54Mem::Get<float>(obj_role_cfg, 0x44) - 400.0f) < 1e-4f &&
+              std::fabs(PerfUe54Mem::Get<float>(obj_scen_cfg, 0x40) - 75.0f) < 1e-4f &&
+              std::fabs(PerfUe54Mem::Get<float>(obj_scen_cfg, 0x44) - 0.20f) < 1e-4f,
+          "perf_scenario3_purge_stale_caches_preserves_antifade_backups");
+
+    // Re-enable via SpfUeRuntime and stress 1,000x ReassertCameraAntiFade() with missing NPCFlow/NPCCrowd!
+    rt.ApplyCameraAntiFade(true);
+    PerfUe54Mem::Put<float>(obj_role_cfg, 0x44, 400.0f); // Simulate game resetting a float
+    pe_state.mpc_set_scalar_calls = 0;
+    const auto af_t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 1000; ++i) {
+        rt.ReassertCameraAntiFade();
+    }
+    const double af_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - af_t0).count();
+    Check(pe_state.mpc_set_scalar_calls == 0 &&
+              std::fabs(PerfUe54Mem::Get<float>(obj_role_cfg, 0x44)) < 1e-4f &&
+              af_ms < 25.0,
+          "perf_scenario3_1000x_dungeon_reassert_fast_zero_extra_mpc_and_heals_drift");
+
+    // Late-spawn 112-property NPCFlowManager into an EXISTING freed sparse TMap slot (ArrayNum unchanged = 4,
+    // only AllocationFlags bit flips!) to prove TSparseArray free-list reuse is detected cleanly!
+    PerfUe54Mem::Put<int32_t>(obj_gsm, 0x40 + 0x08, 4);
+    PerfUe54Mem::Put<uint32_t>(obj_gsm, 0x40 + 0x10, 0x07u); // slot 3 freed while ArrayNum == 4
+    PerfUe54Mem::Put<int32_t>(obj_gsm, 0x40 + 0x28, 4);
+    rt.ReassertCameraAntiFade(); // caches signature with ArrayNum=4, AllocationFlags=0x07
+    PerfUe54Mem::Put<uint32_t>(obj_gsm, 0x40 + 0x10, 0x0Fu); // slot 3 reused WITHOUT changing ArrayNum!
+    rt.ReassertCameraAntiFade();
+    Check(std::fabs(PerfUe54Mem::Get<float>(obj_flow_cfg, 0x40)) < 1e-4f &&
+              std::fabs(PerfUe54Mem::Get<float>(obj_flow_cfg, 0x48) - 1.0f) < 1e-4f &&
+              PerfUe54Mem::Get<float>(obj_flow_cfg, 0x58) >= 999999.0f,
+          "perf_scenario3_late_npcflow_detected_on_sparse_slot_reuse");
+    std::printf("[PERF] AntiFade 1000x dungeon re-assert: total=%.2f ms (avg=%.2f us, extra_mpc=0) | PurgeStaleCaches=OK | late-NPCFlow=OK\n",
+                af_ms, (af_ms * 1000.0) / 1000.0);
+
+    // ---- Scenario 4: City-Crowd 2,000-Mesh Burst Lock-Free Lifecycle Fast-Skip ----
+    {
+        SpfUiOrchestrator dummy_ui;
+        GlobalConfig dummy_cfg = GlobalConfig::Defaults();
+        LiveBridgeContext lb_ctx{store, rt, dummy_ui, dummy_cfg, nullptr};
+        SpfUe54ClassVTableHooker hooker;
+        // Bind bridge_ & ctx_ via a throwaway fake vtable object so ShouldFastSkipAssetLockFree reads live FNames!
+        void* fake_vt[128]{};
+        void* dummy_vobj = mem.AllocBlob(0x40);
+        PerfUe54Mem::Put<void*>(dummy_vobj, prof.uobj_vtable, fake_vt);
+        hooker.HookObjectVTable(dummy_vobj, &bridge, &lb_ctx, false);
+        hooker.RebuildModTargetWhitelist(store, rt);
+        Check(hooker.IsModWhitelistActive(), "perf_scenario4_whitelist_active");
+        Check(!hooker.ShouldFastSkipAssetLockFree(obj_rosy_mesh), "perf_scenario4_modded_rosy_not_skipped");
+
+        int skipped = 0;
+        const auto cc_t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 2000; ++i) {
+            void* m = city_meshes[static_cast<size_t>(i & 63)];
+            if (hooker.ShouldFastSkipAssetLockFree(m) && hooker.ShouldFastSkipPreHookAssetLockFree(m)) {
+                ++skipped;
+            }
+        }
+        const double cc_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - cc_t0).count();
+        hooker.UninstallAll();
+        std::printf("[PERF] City-crowd 2,000 lifecycle fast-skips: total=%.1f us (avg=%.1f ns/mesh, skipped=%d/2000)\n",
+                    cc_us, (cc_us * 1000.0) / 2000.0, skipped);
+        Check(skipped == 2000 && cc_us < 1000.0, "perf_scenario4_city_crowd_2000_fast_skips_under_1ms");
+    }
+
+    bridge.RestoreAntiFadeMemoryOnly();
+    bridge.RestoreMorphTargetCompatMemoryOnly();
+    g_perf_pe = nullptr;
+}
+
 } // namespace
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef _WIN32
+    // Opt out of Windows 11 background-shell EcoQoS E-core throttling during microbenchmarks
+    // so p99 timing assertions reflect actual code latency rather than hybrid-CPU efficiency parking.
+    PROCESS_POWER_THROTTLING_STATE ppts{};
+    ppts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    ppts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    ppts.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &ppts, sizeof(ppts));
+#endif
     TestVmTernaryAndMathBuiltins();
     TestOrderIndependentToggleGroupAndMultiModStacking();
     TestSilverPalaceDissolveMpcAndCameraAntiFade();
@@ -1206,6 +2087,7 @@ int main() {
     Test100MapTransitionZeroLeakAnd64MbLru();
     TestPhase2ParentMatchGlobalNiagaraAndConverter();
     TestStartupDiscoveryZeroColdTextAndZeroMapScanGuardrails();
+    TestMultiScenarioPerfRegressions();
 
     std::printf("[SPF Phase 1+2 Perf & Regression Tests] PASS=%d  FAIL=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

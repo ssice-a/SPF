@@ -66,7 +66,7 @@ constexpr KeyNameRow kKeyTable[] = {
     {"pageup", 0x21, "PgUp"}, {"pagedown", 0x22, "PgDn"},
     {"leftbracket", 0xDB, "["}, {"[", 0xDB, "["},
     {"rightbracket", 0xDD, "]"}, {"]", 0xDD, "]"},
-    {"semicolon", 0xBA, ";"}, {";", 0xBA, ";"},
+    {"semicolon", 0xBA, "Semicolon"}, {";", 0xBA, "Semicolon"},
     {"comma", 0xBC, ","}, {",", 0xBC, ","},
     {"period", 0xBE, "."}, {".", 0xBE, "."},
     {"slash", 0xBF, "/"}, {"/", 0xBF, "/"},
@@ -460,6 +460,7 @@ bool LoadGlobalConfig(const std::string& ini_path, GlobalConfig& out_cfg, std::s
         out_cfg.enable_zero_flicker_guard = s->GetBool("enable_zero_flicker_guard", out_cfg.enable_zero_flicker_guard);
         out_cfg.reset_physics_on_teleport = s->GetBool("reset_physics_on_teleport", out_cfg.reset_physics_on_teleport);
         out_cfg.disable_camera_fade = s->GetBool("disable_camera_fade", out_cfg.disable_camera_fade);
+        out_cfg.hide_uid = s->GetBool("hide_uid", out_cfg.hide_uid);
         out_cfg.log_level = s->GetString("log_level", out_cfg.log_level);
     }
     return true;
@@ -499,8 +500,276 @@ bool SaveGlobalConfig(const std::string& ini_path, const GlobalConfig& cfg, std:
     ofs << "enable_zero_flicker_guard=" << (cfg.enable_zero_flicker_guard ? "true" : "false") << "\n";
     ofs << "reset_physics_on_teleport=" << (cfg.reset_physics_on_teleport ? "true" : "false") << "\n";
     ofs << "disable_camera_fade=" << (cfg.disable_camera_fade ? "true" : "false") << "\n";
+    ofs << "hide_uid=" << (cfg.hide_uid ? "true" : "false") << "\n";
     ofs << "log_level=" << cfg.log_level << "\n";
     return WriteTextFileAtomic(ini_path, ofs.str(), out_error);
+}
+
+AntiFadeProfileConfig AntiFadeProfileConfig::Defaults() {
+    AntiFadeProfileConfig cfg;
+    cfg.ignore_dither_system = "SPCameraGameSystem";
+    cfg.ignore_dither_func = "SetIgnoreDither";
+    cfg.ignore_dither_reason = 3;
+    cfg.field_rules = {
+        {"SPRoleManagerSystem", "RoleManagerConfig", "", "DitherTriggerDistanceMin", 0.0f},
+        {"SPRoleManagerSystem", "RoleManagerConfig", "", "DitherTriggerDistanceMax", 0.0f},
+        {"SPRoleManagerSystem", "RoleManagerConfig", "", "DitherTriggerDistanceDynamicRatio", 0.0f},
+        {"SPRoleManagerSystem", "RoleManagerConfig", "CameraDitherRadiusWSConfig", "DitherRadiusWSDefaultCoefficient", 0.0f},
+        {"NPCFlowManager", "NPCFlowConfig", "", "CameraAroundCheckRadius", 0.0f},
+        {"NPCFlowManager", "NPCFlowConfig", "", "CameraHideCheckRadius", 0.0f},
+        {"NPCFlowManager", "NPCFlowConfig", "", "CameraHideFadeRatio", 1.0f},
+        {"NPCFlowManager", "NPCFlowConfig", "", "CollisionFadeRadius", 0.0f},
+        {"NPCFlowManager", "NPCFlowConfig", "", "HorseCollisionFadeRadius", 0.0f},
+        {"NPCFlowManager", "NPCFlowConfig", "", "CollisionFadeRatio", 1.0f},
+        {"NPCFlowManager", "NPCFlowConfig", "", "StopedNPCFadeDelay", 1000000.0f},
+        {"NPCCrowdManager", "CrowdConfig", "", "CameraHideFadeRatio", 1.0f},
+        {"NPCCrowdManager", "CrowdConfig", "", "CameraHideFadeTimeDelay", 1000000.0f},
+        {"ScenarioPlayerManager", "ScenarioConfig", "DPlayerCollisionData", "CollisionFadeRadius", 0.0f},
+        {"ScenarioPlayerManager", "ScenarioConfig", "DPlayerCollisionData", "HorseCollisionFadeRadius", 0.0f},
+        {"ScenarioPlayerManager", "ScenarioConfig", "DPlayerCollisionData", "Opacity", 1.0f},
+    };
+    cfg.cvars = {
+        {"r.DitherByCamera", "0", "1"},
+        {"r.DitherByCamera.TriggerDistance", "0", "400"},
+    };
+    cfg.mpc_scalars = {
+        {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather", "CameraDitherRadiusWS", 0.0f, 100.0f},
+        {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather_Local", "DitherByCameraDistance", 0.0f, 200.0f},
+        {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character", "Opacity Sphere Num", 0.0f, 0.0f},
+        {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character", "Opacity Sphere Radius", 0.0f, 30.0f},
+        {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character", "Opacity Sphere Value", 1.0f, 0.0f},
+    };
+    return cfg;
+}
+
+HideUidProfileConfig HideUidProfileConfig::Defaults() {
+    HideUidProfileConfig cfg;
+    cfg.widget_rules = {
+        {"UMG_Common_BottomPlayerInfo_C", "Txt_UIDDesc", 1u},
+        {"UMG_Common_BottomPlayerInfo_C", "Txt_UIDContent", 1u},
+        {"UMG_Common_BottomPlayerInfo_C", "Img_Line", 1u},
+        {"UMG_Profile_PlayerUID_C", "Text_UID", 1u},
+        {"UMG_PhotoUI_Share_Content_C", "SPTextBlock_UID", 1u},
+    };
+    return cfg;
+}
+
+namespace {
+
+bool ParseProfileUint32(std::string_view sv, uint32_t& out) {
+    const std::string s = TrimCopy(sv);
+    if (s.empty()) return false;
+    try {
+        size_t pos = 0;
+        const unsigned long val = std::stoul(s, &pos, 0);
+        if (pos != s.size()) return false;
+        out = static_cast<uint32_t>(val);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void ApplyGameProfileDocument(const IniDocument& doc, GameProfileConfig& profile, bool is_overlay) {
+    if (const auto* m = doc.FindSection("Meta")) {
+        const int pv = m->GetInt("profile_version", profile.profile_version);
+        if (pv > 0) profile.profile_version = pv;
+    }
+    if (const auto* s = doc.FindSection("CharacterNames")) {
+        for (const auto& e : s->entries) {
+            const std::string key = ToLowerAscii(TrimCopy(e.key));
+            const std::string val = TrimCopy(e.value);
+            if (key.empty() || val.empty()) continue;
+            bool replaced = false;
+            for (auto& existing : profile.character_names) {
+                if (existing.first == key) {
+                    existing.second = val;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) profile.character_names.emplace_back(key, val);
+        }
+    }
+    if (const auto* s = doc.FindSection("MaterialDefaults")) {
+        if (s->FindFirst("translucent_parents")) {
+            std::vector<std::string> tp;
+            for (const auto& tok : SplitTrimmed(s->GetString("translucent_parents"), ',')) {
+                const std::string norm = NormalizeUePath(tok);
+                if (!norm.empty()) tp.push_back(norm);
+            }
+            if (!tp.empty() || !is_overlay) profile.translucent_parents = std::move(tp);
+        }
+        if (s->FindFirst("opacity_param")) {
+            const std::string v = TrimCopy(s->GetString("opacity_param"));
+            if (!v.empty() || !is_overlay) profile.opacity_param = v;
+        }
+        if (s->FindFirst("opacity_masked_param")) {
+            const std::string v = TrimCopy(s->GetString("opacity_masked_param"));
+            if (!v.empty() || !is_overlay) profile.opacity_masked_param = v;
+        }
+        if (s->FindFirst("translucent_reset_scalars")) {
+            std::vector<std::pair<std::string, float>> rs;
+            for (const auto& tok : SplitTrimmed(s->GetString("translucent_reset_scalars"), ',')) {
+                const size_t colon = tok.find(':');
+                if (colon != std::string::npos) {
+                    const std::string pname = TrimCopy(std::string_view(tok).substr(0, colon));
+                    double v = 0.0;
+                    if (!pname.empty() && TryParseDouble(std::string_view(tok).substr(colon + 1), v)) {
+                        rs.emplace_back(pname, static_cast<float>(v));
+                    }
+                }
+            }
+            if (!rs.empty() || !is_overlay) profile.translucent_reset_scalars = std::move(rs);
+        }
+        if (s->FindFirst("morph_usage_bit")) {
+            uint32_t bit = 0;
+            if (ParseProfileUint32(s->GetString("morph_usage_bit"), bit)) {
+                profile.morph_usage_bit_override = bit;
+            }
+        }
+        // Backward compatibility with v1 game_profile.ini dissolve keys inside [MaterialDefaults]
+        if (s->FindFirst("dissolve_direct_parent")) {
+            const std::string v = NormalizeUePath(TrimCopy(s->GetString("dissolve_direct_parent")));
+            if (!v.empty()) profile.dissolve_direct_parent = v;
+        }
+        if (s->FindFirst("dissolve_flowmap_parent")) {
+            const std::string v = NormalizeUePath(TrimCopy(s->GetString("dissolve_flowmap_parent")));
+            if (!v.empty()) profile.dissolve_flowmap_parent = v;
+        }
+    }
+    if (const auto* s = doc.FindSection("TransitionDefaults")) {
+        auto read_opt = [&](const char* k, std::string& dst, bool norm_path) {
+            if (!s->FindFirst(k)) return;
+            std::string v = TrimCopy(s->GetString(k));
+            if (norm_path) v = NormalizeUePath(v);
+            if (!v.empty() || !is_overlay) dst = std::move(v);
+        };
+        read_opt("dissolve_direct_parent", profile.dissolve_direct_parent, true);
+        read_opt("dissolve_direct_progress", profile.dissolve_direct_progress, false);
+        read_opt("dissolve_direct_edge_color", profile.dissolve_direct_edge_color, false);
+        read_opt("dissolve_flowmap_parent", profile.dissolve_flowmap_parent, true);
+        read_opt("dissolve_flowmap_progress", profile.dissolve_flowmap_progress, false);
+        read_opt("dissolve_flowmap_edge_color", profile.dissolve_flowmap_edge_color, false);
+    }
+    if (const auto* s = doc.FindSection("AntiFade")) {
+        auto& af = profile.anti_fade;
+        if (s->FindFirst("ignore_dither_system")) af.ignore_dither_system = TrimCopy(s->GetString("ignore_dither_system"));
+        if (s->FindFirst("ignore_dither_func")) af.ignore_dither_func = TrimCopy(s->GetString("ignore_dither_func"));
+        if (s->FindFirst("ignore_dither_reason")) af.ignore_dither_reason = s->GetInt("ignore_dither_reason", static_cast<int>(af.ignore_dither_reason));
+
+        std::vector<AntiFadeFieldRule> repl_fields, add_fields;
+        std::vector<AntiFadeCvarRule> repl_cvars, add_cvars;
+        std::vector<AntiFadeMpcRule> repl_mpcs, add_mpcs;
+        bool has_field_repl = false, has_cvar_repl = false, has_mpc_repl = false;
+
+        auto split_pipe_preserve_empty = [](std::string_view sv) {
+            std::vector<std::string> parts;
+            size_t start = 0;
+            while (true) {
+                const size_t p = sv.find('|', start);
+                if (p == std::string_view::npos) {
+                    parts.push_back(TrimCopy(sv.substr(start)));
+                    break;
+                }
+                parts.push_back(TrimCopy(sv.substr(start, p - start)));
+                start = p + 1;
+            }
+            return parts;
+        };
+
+        for (const auto& e : s->entries) {
+            const std::string k = ToLowerAscii(TrimCopy(e.key));
+            if (StartsWithIgnoreCase(k, "field.")) {
+                const bool is_add = StartsWithIgnoreCase(k, "field.add.");
+                if (!is_add) has_field_repl = true;
+                const auto p = split_pipe_preserve_empty(e.value);
+                double tv = 0.0;
+                if (p.size() >= 5 && !p[0].empty() && !p[1].empty() && !p[3].empty() && TryParseDouble(p[4], tv)) {
+                    AntiFadeFieldRule r{p[0], p[1], p[2], p[3], static_cast<float>(tv)};
+                    (is_add ? add_fields : repl_fields).push_back(std::move(r));
+                }
+            } else if (StartsWithIgnoreCase(k, "cvar.")) {
+                const bool is_add = StartsWithIgnoreCase(k, "cvar.add.");
+                if (!is_add) has_cvar_repl = true;
+                const auto p = split_pipe_preserve_empty(e.value);
+                if (p.size() >= 3 && !p[0].empty() && !p[1].empty() && !p[2].empty()) {
+                    AntiFadeCvarRule r{p[0], p[1], p[2]};
+                    (is_add ? add_cvars : repl_cvars).push_back(std::move(r));
+                }
+            } else if (StartsWithIgnoreCase(k, "mpc.")) {
+                const bool is_add = StartsWithIgnoreCase(k, "mpc.add.");
+                if (!is_add) has_mpc_repl = true;
+                const auto p = split_pipe_preserve_empty(e.value);
+                double dv = 0.0, rv = 0.0;
+                if (p.size() >= 4 && !p[0].empty() && !p[1].empty() &&
+                    TryParseDouble(p[2], dv) && TryParseDouble(p[3], rv)) {
+                    AntiFadeMpcRule r{NormalizeUePath(p[0]), p[1], static_cast<float>(dv), static_cast<float>(rv)};
+                    (is_add ? add_mpcs : repl_mpcs).push_back(std::move(r));
+                }
+            }
+        }
+        if (has_field_repl) af.field_rules = std::move(repl_fields);
+        for (auto& r : add_fields) af.field_rules.push_back(std::move(r));
+        if (has_cvar_repl) af.cvars = std::move(repl_cvars);
+        for (auto& r : add_cvars) af.cvars.push_back(std::move(r));
+        if (has_mpc_repl) af.mpc_scalars = std::move(repl_mpcs);
+        for (auto& r : add_mpcs) af.mpc_scalars.push_back(std::move(r));
+    }
+    if (const auto* s = doc.FindSection("HideUid")) {
+        auto& hu = profile.hide_uid;
+        std::vector<HideUidWidgetRule> repl_rules, add_rules;
+        bool has_repl = false;
+
+        auto split_pipe_preserve_empty = [](std::string_view sv) {
+            std::vector<std::string> parts;
+            size_t start = 0;
+            while (true) {
+                const size_t p = sv.find('|', start);
+                if (p == std::string_view::npos) {
+                    parts.push_back(TrimCopy(sv.substr(start)));
+                    break;
+                }
+                parts.push_back(TrimCopy(sv.substr(start, p - start)));
+                start = p + 1;
+            }
+            return parts;
+        };
+
+        auto parse_vis = [](std::string_view sv) -> uint8_t {
+            const std::string low = ToLowerAscii(TrimCopy(sv));
+            if (low == "hidden" || low == "2") return 2u;
+            return 1u; // Collapsed (default)
+        };
+
+        for (const auto& e : s->entries) {
+            const std::string k = ToLowerAscii(TrimCopy(e.key));
+            if (!StartsWithIgnoreCase(k, "widget.")) continue;
+            const bool is_add = StartsWithIgnoreCase(k, "widget.add.");
+            if (!is_add) has_repl = true;
+            const auto p = split_pipe_preserve_empty(e.value);
+            if (p.empty() || p[0].empty()) continue;
+            HideUidWidgetRule rule;
+            rule.widget_class = p[0];
+            if (p.size() >= 2) rule.child_widget = p[1];
+            if (p.size() >= 3) rule.hidden_visibility = parse_vis(p[2]);
+            (is_add ? add_rules : repl_rules).push_back(std::move(rule));
+        }
+        if (has_repl) hu.widget_rules = std::move(repl_rules);
+        for (auto& r : add_rules) hu.widget_rules.push_back(std::move(r));
+    }
+}
+
+} // namespace
+
+std::string ComputeUserGameProfilePath(const std::string& base_ini_path) {
+    if (base_ini_path.empty()) return {};
+    const size_t dot = base_ini_path.rfind('.');
+    const size_t slash = base_ini_path.find_last_of("\\/");
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        return base_ini_path.substr(0, dot) + ".user" + base_ini_path.substr(dot);
+    }
+    return base_ini_path + ".user.ini";
 }
 
 bool LoadGameProfileConfig(const std::string& ini_path, GameProfileConfig& out_profile, std::string* out_error) {
@@ -510,36 +779,32 @@ bool LoadGameProfileConfig(const std::string& ini_path, GameProfileConfig& out_p
         if (out_error && !doc.diagnostics.empty()) *out_error = doc.diagnostics.front().message;
         return false;
     }
-    if (const auto* s = doc.FindSection("CharacterNames")) {
-        for (const auto& e : s->entries) {
-            const std::string key = ToLowerAscii(TrimCopy(e.key));
-            const std::string val = TrimCopy(e.value);
-            if (!key.empty() && !val.empty()) {
-                out_profile.character_names.emplace_back(key, val);
-            }
-        }
-    }
-    if (const auto* s = doc.FindSection("MaterialDefaults")) {
-        for (const auto& tok : SplitTrimmed(s->GetString("translucent_parents"), ',')) {
-            const std::string norm = NormalizeUePath(tok);
-            if (!norm.empty()) out_profile.translucent_parents.push_back(norm);
-        }
-        out_profile.opacity_param = TrimCopy(s->GetString("opacity_param"));
-        out_profile.opacity_masked_param = TrimCopy(s->GetString("opacity_masked_param"));
-        for (const auto& tok : SplitTrimmed(s->GetString("translucent_reset_scalars"), ',')) {
-            const size_t colon = tok.find(':');
-            if (colon != std::string::npos) {
-                const std::string pname = TrimCopy(std::string_view(tok).substr(0, colon));
-                double v = 0.0;
-                if (!pname.empty() && TryParseDouble(std::string_view(tok).substr(colon + 1), v)) {
-                    out_profile.translucent_reset_scalars.emplace_back(pname, static_cast<float>(v));
-                }
-            }
-        }
-        out_profile.dissolve_direct_parent = NormalizeUePath(TrimCopy(s->GetString("dissolve_direct_parent")));
-        out_profile.dissolve_flowmap_parent = NormalizeUePath(TrimCopy(s->GetString("dissolve_flowmap_parent")));
-    }
+    ApplyGameProfileDocument(doc, out_profile, false);
     return true;
+}
+
+bool LoadGameProfileWithUserOverlay(
+    const std::string& base_ini_path,
+    GameProfileConfig& out_profile,
+    std::string* out_error,
+    bool* out_loaded_user) {
+    if (out_loaded_user) *out_loaded_user = false;
+    const bool base_ok = LoadGameProfileConfig(base_ini_path, out_profile, out_error);
+    const std::string user_path = ComputeUserGameProfilePath(base_ini_path);
+    if (!user_path.empty()) {
+        std::filesystem::path user_fs_path;
+        std::error_code ec;
+        if (Utf8ToPathSafe(user_path, user_fs_path) &&
+            std::filesystem::is_regular_file(user_fs_path, ec) && !ec) {
+            IniDocument udoc;
+            if (ParseIniFile(user_path, udoc)) {
+                ApplyGameProfileDocument(udoc, out_profile, true);
+                if (out_loaded_user) *out_loaded_user = true;
+                return true;
+            }
+        }
+    }
+    return base_ok;
 }
 
 namespace {

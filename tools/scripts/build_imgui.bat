@@ -1,6 +1,6 @@
 @echo off
 setlocal
-pushd "%~dp0\.."
+pushd "%~dp0\..\.."
 
 where cl >nul 2>nul
 if errorlevel 1 (
@@ -13,10 +13,10 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist "bin\imgui-obj" mkdir "bin\imgui-obj"
-if exist "bin\spf_imgui.lib" (
+if not exist "build\imgui\obj" mkdir "build\imgui\obj"
+if exist "build\imgui\spf_imgui.lib" (
   if /i not "%~1"=="rebuild" (
-    echo [INFO] Reusing cached bin\spf_imgui.lib (pass 'rebuild' to force^)
+    echo [INFO] Reusing cached build\imgui\spf_imgui.lib (pass 'rebuild' to force^)
     popd
     exit /b 0
   )
@@ -25,7 +25,7 @@ if exist "bin\spf_imgui.lib" (
 echo [ImGui] Compiling static ImGui 1.93.2 (/MT Win32 + DX11 + DX12 + Null)...
 cl /nologo /MP /FS /utf-8 /c /O2 /Oi /Gy /Gw /MT /EHsc /std:c++17 /W3 ^
   /Ideps\imgui /Ideps\imgui\backends ^
-  /Fo"bin\imgui-obj\\" ^
+  /Fo"build\imgui\obj\\" ^
   deps\imgui\imgui.cpp ^
   deps\imgui\imgui_draw.cpp ^
   deps\imgui\imgui_tables.cpp ^
@@ -39,20 +39,20 @@ if errorlevel 1 (
   exit /b 1
 )
 
-lib /nologo /OUT:"bin\spf_imgui.lib" ^
-  bin\imgui-obj\imgui.obj ^
-  bin\imgui-obj\imgui_draw.obj ^
-  bin\imgui-obj\imgui_tables.obj ^
-  bin\imgui-obj\imgui_widgets.obj ^
-  bin\imgui-obj\imgui_impl_win32.obj ^
-  bin\imgui-obj\imgui_impl_dx11.obj ^
-  bin\imgui-obj\imgui_impl_dx12.obj ^
-  bin\imgui-obj\imgui_impl_null.obj
+lib /nologo /OUT:"build\imgui\spf_imgui.lib" ^
+  build\imgui\obj\imgui.obj ^
+  build\imgui\obj\imgui_draw.obj ^
+  build\imgui\obj\imgui_tables.obj ^
+  build\imgui\obj\imgui_widgets.obj ^
+  build\imgui\obj\imgui_impl_win32.obj ^
+  build\imgui\obj\imgui_impl_dx11.obj ^
+  build\imgui\obj\imgui_impl_dx12.obj ^
+  build\imgui\obj\imgui_impl_null.obj
 if errorlevel 1 (
   popd
   exit /b 1
 )
 
-echo [ImGui] Built bin\spf_imgui.lib OK.
+echo [ImGui] Built build\imgui\spf_imgui.lib OK.
 popd
 exit /b 0

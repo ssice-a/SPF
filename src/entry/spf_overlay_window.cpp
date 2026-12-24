@@ -9,6 +9,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include "assets/spf_image_wic.h"
 #include "core/spf_log.h"
 #include "entry/spf_overlay_window.h"
 #include "entry/spf_runtime_host.h"
@@ -250,6 +251,8 @@ struct OverlayWindowImpl {
             DestroyWindow(hwnd);
             hwnd = nullptr;
         }
+        // Always release thread-local WIC COM factory BEFORE CoUninitialize() tears down this STA apartment!
+        ShutdownThreadLocalWic();
         if (com_inited) {
             CoUninitialize();
             com_inited = false;
@@ -619,93 +622,104 @@ struct OverlayWindowImpl {
         }
         if (!self) return DefWindowProcW(h, msg, wp, lp);
 
-        if (msg == WM_GETMINMAXINFO) {
-            auto* info = reinterpret_cast<MINMAXINFO*>(lp);
-            info->ptMinTrackSize = {kMinClientWidth, kMinClientHeight};
-            return 0;
-        }
-        if (msg == WM_ENTERSIZEMOVE) {
-            self->in_size_move = true;
-            SetTimer(h, kResizeRedrawTimerId, 16, nullptr);
-            return 0;
-        }
-        if (msg == WM_EXITSIZEMOVE) {
-            self->in_size_move = false;
-            KillTimer(h, kResizeRedrawTimerId);
-            RECT rc{};
-            if (GetWindowRect(h, &rc)) {
-                self->host.NotifyPanelGeometryChanged(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
-            }
-            self->RenderFrame();
-            return 0;
-        }
-        if (msg == WM_TIMER && wp == kResizeRedrawTimerId) {
-            if (self->stop_requested_ref.load(std::memory_order_acquire)) {
-                SendMessageW(h, WM_CANCELMODE, 0, 0);
+        try {
+            if (msg == WM_GETMINMAXINFO) {
+                auto* info = reinterpret_cast<MINMAXINFO*>(lp);
+                info->ptMinTrackSize = {kMinClientWidth, kMinClientHeight};
                 return 0;
             }
-            if (self->dx11_ready && self->shown) {
+            if (msg == WM_ENTERSIZEMOVE) {
+                self->in_size_move = true;
+                SetTimer(h, kResizeRedrawTimerId, 16, nullptr);
+                return 0;
+            }
+            if (msg == WM_EXITSIZEMOVE) {
+                self->in_size_move = false;
+                KillTimer(h, kResizeRedrawTimerId);
+                RECT rc{};
+                if (GetWindowRect(h, &rc)) {
+                    self->host.NotifyPanelGeometryChanged(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
+                }
                 self->RenderFrame();
-            }
-            return 0;
-        }
-        if (msg == WM_DESTROY) {
-            KillTimer(h, kResizeRedrawTimerId);
-            return 0;
-        }
-        if (msg == WM_CLOSE) {
-            if (self->stop_requested_ref.load(std::memory_order_acquire)) {
-                if (self->in_size_move) SendMessageW(h, WM_CANCELMODE, 0, 0);
                 return 0;
             }
-            self->host.SetPanelOpenFromUi(false);
-            self->SetVisible(false);
-            return 0;
-        }
-        if (msg == WM_SIZE && wp != SIZE_MINIMIZED) {
-            const UINT nw = LOWORD(lp);
-            const UINT nh = HIWORD(lp);
-            if (nw >= 64 && nh >= 64) {
-                self->width = nw;
-                self->height = nh;
-            }
-            return 0;
-        }
-        if (msg == WM_KILLFOCUS) self->host.Panel().CancelShortcutCapture();
-        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
-            const bool is_repeat = ((lp & (1LL << 30)) != 0);
-            if (!is_repeat) {
-                const uint32_t vk = static_cast<uint32_t>(wp & 0xFFu);
-                const uint8_t mods = QueryCurrentModifiers();
-                if (self->host.Panel().CaptureShortcut(vk, mods)) return 0;
-                bool want_text = false;
-                if (self->gui) {
-                    ImGui::SetCurrentContext(self->gui);
-                    want_text = ImGui::GetIO().WantTextInput;
-                }
-                const KeyBindingSpec cur{vk, mods, {}};
-                const GlobalConfig cfg = self->host.GetConfigSnapshot();
-                const bool is_toggle_key = SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.toggle_panel_key) ||
-                                           (cfg.force_asi_panel_key.IsBound() && cur == cfg.force_asi_panel_key);
-                if (is_toggle_key || (!want_text && vk == VK_ESCAPE)) {
-                    self->host.SetPanelOpenFromUi(false);
-                    self->SetVisible(false);
+            if (msg == WM_TIMER && wp == kResizeRedrawTimerId) {
+                if (self->stop_requested_ref.load(std::memory_order_acquire)) {
+                    SendMessageW(h, WM_CANCELMODE, 0, 0);
                     return 0;
                 }
-                if (SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.reload_controls_key) ||
-                    SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.toggle_global_pause_key)) {
-                    self->host.EnqueueRawKeyEvent(vk, true, mods);
-                    self->host.EnqueueRawKeyEvent(vk, false, mods);
-                    self->host.RequestGameThreadPump();
+                if (self->dx11_ready && self->shown) {
+                    self->RenderFrame();
+                }
+                return 0;
+            }
+            if (msg == WM_DESTROY) {
+                KillTimer(h, kResizeRedrawTimerId);
+                return 0;
+            }
+            if (msg == WM_CLOSE) {
+                if (self->stop_requested_ref.load(std::memory_order_acquire)) {
+                    if (self->in_size_move) SendMessageW(h, WM_CANCELMODE, 0, 0);
                     return 0;
                 }
+                self->host.SetPanelOpenFromUi(false);
+                self->SetVisible(false);
+                return 0;
             }
+            if (msg == WM_SIZE && wp != SIZE_MINIMIZED) {
+                const UINT nw = LOWORD(lp);
+                const UINT nh = HIWORD(lp);
+                if (nw >= 64 && nh >= 64) {
+                    self->width = nw;
+                    self->height = nh;
+                }
+                return 0;
+            }
+            if (msg == WM_KILLFOCUS) self->host.Panel().CancelShortcutCapture();
+            if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+                const bool is_repeat = ((lp & (1LL << 30)) != 0);
+                if (!is_repeat) {
+                    const uint32_t vk = static_cast<uint32_t>(wp & 0xFFu);
+                    const uint8_t mods = QueryCurrentModifiers();
+                    if (self->host.Panel().CaptureShortcut(vk, mods)) return 0;
+                    bool want_text = false;
+                    if (self->gui) {
+                        ImGui::SetCurrentContext(self->gui);
+                        want_text = ImGui::GetIO().WantTextInput;
+                    }
+                    const KeyBindingSpec cur{vk, mods, {}};
+                    const GlobalConfig cfg = self->host.GetConfigSnapshot();
+                    const bool is_toggle_key = SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.toggle_panel_key) ||
+                                               (cfg.force_asi_panel_key.IsBound() && cur == cfg.force_asi_panel_key);
+                    if (is_toggle_key || (!want_text && vk == VK_ESCAPE)) {
+                        self->host.SetPanelOpenFromUi(false);
+                        self->SetVisible(false);
+                        return 0;
+                    }
+                    if (!want_text &&
+                        (SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.reload_controls_key) ||
+                         SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.toggle_global_pause_key))) {
+                        self->host.EnqueueRawKeyEvent(vk, true, mods, nullptr, true);
+                        self->host.EnqueueRawKeyEvent(vk, false, mods, nullptr, true);
+                        self->host.RequestGameThreadPump();
+                        return 0;
+                    }
+                }
+            }
+            if (self->gui) {
+                ImGui::SetCurrentContext(self->gui);
+                if (ImGui_ImplWin32_WndProcHandler(h, msg, wp, lp)) return 1;
+            }
+            if (msg == WM_ERASEBKGND) return 1;
+        } catch (const std::exception& e) {
+            SpfLogger::Instance().Log(
+                LogLevel::Error, "UI",
+                "Caught C++ exception in OverlayWindowImpl::WndProc(msg=0x%X): %s", msg, e.what());
+        } catch (...) {
+            SpfLogger::Instance().Log(
+                LogLevel::Error, "UI",
+                "Caught unknown C++ exception in OverlayWindowImpl::WndProc(msg=0x%X)", msg);
         }
-        if (self->gui) {
-            ImGui::SetCurrentContext(self->gui);
-            if (ImGui_ImplWin32_WndProcHandler(h, msg, wp, lp)) return 1;
-        }
-        if (msg == WM_ERASEBKGND) return 1;
         return DefWindowProcW(h, msg, wp, lp);
     }
 };
@@ -738,36 +752,48 @@ SpfOverlayWindow::~SpfOverlayWindow() {
     Stop();
 }
 
+std::shared_ptr<SpfOverlayWindow::SharedState> SpfOverlayWindow::CopyState() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return state_;
+}
+
 void SpfOverlayWindow::SetGameWindow(HWND game_hwnd) {
-    if (state_) state_->game_hwnd.store(game_hwnd, std::memory_order_release);
+    if (auto s = CopyState()) s->game_hwnd.store(game_hwnd, std::memory_order_release);
 }
 
 bool SpfOverlayWindow::IsRunning() const {
-    return state_ && state_->running.load(std::memory_order_acquire);
+    auto s = CopyState();
+    return s && s->running.load(std::memory_order_acquire);
 }
 bool SpfOverlayWindow::IsWindowCreated() const {
-    return state_ && state_->hwnd.load(std::memory_order_acquire) != nullptr;
+    auto s = CopyState();
+    return s && s->hwnd.load(std::memory_order_acquire) != nullptr;
 }
 bool SpfOverlayWindow::IsVisible() const {
-    return state_ && state_->visible.load(std::memory_order_acquire);
+    auto s = CopyState();
+    return s && s->visible.load(std::memory_order_acquire);
 }
 uint64_t SpfOverlayWindow::RenderedFrames() const {
-    return state_ ? state_->rendered_frames.load(std::memory_order_acquire) : 0;
+    auto s = CopyState();
+    return s ? s->rendered_frames.load(std::memory_order_acquire) : 0;
 }
 uint32_t SpfOverlayWindow::LastCornerAlpha() const {
-    return state_ ? state_->last_corner_alpha.load(std::memory_order_acquire) : 255;
+    auto s = CopyState();
+    return s ? s->last_corner_alpha.load(std::memory_order_acquire) : 255;
 }
 uint32_t SpfOverlayWindow::LastCenterAlpha() const {
-    return state_ ? state_->last_center_alpha.load(std::memory_order_acquire) : 0;
+    auto s = CopyState();
+    return s ? s->last_center_alpha.load(std::memory_order_acquire) : 0;
 }
 HWND SpfOverlayWindow::PanelHwnd() const {
-    return state_ ? state_->hwnd.load(std::memory_order_acquire) : nullptr;
+    auto s = CopyState();
+    return s ? s->hwnd.load(std::memory_order_acquire) : nullptr;
 }
 
 bool SpfOverlayWindow::Start(SpfRuntimeHost* host, HWND game_hwnd) {
     if (!host) return false;
-    if (state_ && state_->running.load(std::memory_order_acquire)) {
-        SetGameWindow(game_hwnd);
+    if (auto cur = CopyState(); cur && cur->running.load(std::memory_order_acquire)) {
+        cur->game_hwnd.store(game_hwnd, std::memory_order_release);
         return true;
     }
     auto next_state = std::make_shared<SharedState>();
@@ -779,32 +805,37 @@ bool SpfOverlayWindow::Start(SpfRuntimeHost* host, HWND game_hwnd) {
         return false;
     }
     next_state->running.store(true, std::memory_order_release);
-    state_ = next_state;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        state_ = next_state;
+    }
 
     // Transfer an owning shared_ptr copy to the thread so wake_event/atomics can NEVER UAF on teardown!
-    auto* thread_arg = new std::shared_ptr<SharedState>(state_);
+    auto* thread_arg = new std::shared_ptr<SharedState>(next_state);
     thread_ = CreateThread(nullptr, 0, &SpfOverlayWindow::ThreadMain, thread_arg, 0, nullptr);
     if (!thread_) {
         delete thread_arg;
-        state_->running.store(false, std::memory_order_release);
+        next_state->running.store(false, std::memory_order_release);
         return false;
     }
     return true;
 }
 
 void SpfOverlayWindow::Wake() {
-    if (state_ && state_->wake_event) {
-        SetEvent(state_->wake_event);
+    auto s = CopyState();
+    if (s && s->wake_event) {
+        SetEvent(s->wake_event);
     }
 }
 
 void SpfOverlayWindow::Stop() {
-    if (state_) {
-        state_->stop_requested.store(true, std::memory_order_release);
-        if (state_->wake_event) {
-            SetEvent(state_->wake_event);
+    auto s = CopyState();
+    if (s) {
+        s->stop_requested.store(true, std::memory_order_release);
+        if (s->wake_event) {
+            SetEvent(s->wake_event);
         }
-        if (HWND h = state_->hwnd.load(std::memory_order_acquire)) {
+        if (HWND h = s->hwnd.load(std::memory_order_acquire)) {
             // Break out of any active Win32 modal WM_ENTERSIZEMOVE drag/resize loop before waiting!
             PostMessageW(h, WM_CANCELMODE, 0, 0);
             PostMessageW(h, WM_CLOSE, 0, 0);
@@ -813,8 +844,8 @@ void SpfOverlayWindow::Stop() {
     }
     if (thread_) {
         const DWORD wait_res = WaitForSingleObject(thread_, 4000);
-        if (wait_res != WAIT_OBJECT_0 && state_) {
-            if (HWND h = state_->hwnd.load(std::memory_order_acquire)) {
+        if (wait_res != WAIT_OBJECT_0 && s) {
+            if (HWND h = s->hwnd.load(std::memory_order_acquire)) {
                 PostMessageW(h, WM_CANCELMODE, 0, 0);
                 PostMessageW(h, WM_QUIT, 0, 0);
             }
@@ -823,20 +854,33 @@ void SpfOverlayWindow::Stop() {
         CloseHandle(thread_);
         thread_ = nullptr;
     }
-    if (state_) {
-        state_->running.store(false, std::memory_order_release);
-        state_->hwnd.store(nullptr, std::memory_order_release);
-        state_->visible.store(false, std::memory_order_release);
+    if (s) {
+        s->running.store(false, std::memory_order_release);
+        s->hwnd.store(nullptr, std::memory_order_release);
+        s->visible.store(false, std::memory_order_release);
     }
-    // Detach our reference; if the thread were ever wedged in a GPU driver call, its own shared_ptr keeps
-    // SharedState (including wake_event & atomics) alive until exit instead of closing a handle under it!
-    state_ = std::make_shared<SharedState>();
+    // Detach our reference under state_mu_; if the thread were ever wedged in a GPU driver call,
+    // its own shared_ptr keeps SharedState (including wake_event & atomics) alive until exit!
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        state_ = std::make_shared<SharedState>();
+    }
 }
 
 DWORD WINAPI SpfOverlayWindow::ThreadMain(LPVOID param) {
     std::unique_ptr<std::shared_ptr<SharedState>> arg(static_cast<std::shared_ptr<SharedState>*>(param));
     if (arg && *arg) {
-        RunLoop(*arg);
+        try {
+            RunLoop(*arg);
+        } catch (const std::exception& e) {
+            SpfLogger::Instance().Log(
+                LogLevel::Error, "UI",
+                "Caught C++ exception in SpfOverlayWindow::ThreadMain: %s", e.what());
+        } catch (...) {
+            SpfLogger::Instance().Log(
+                LogLevel::Error, "UI",
+                "Caught unknown C++ exception in SpfOverlayWindow::ThreadMain");
+        }
         (*arg)->running.store(false, std::memory_order_release);
     }
     return 0;

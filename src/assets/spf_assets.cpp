@@ -188,7 +188,7 @@ struct ThreadLocalWicState {
         return factory;
     }
 
-    ~ThreadLocalWicState() {
+    void Release() {
         if (factory) {
             factory->Release();
             factory = nullptr;
@@ -198,9 +198,22 @@ struct ThreadLocalWicState {
             com_inited = false;
         }
     }
+
+    ~ThreadLocalWicState() {
+        Release();
+    }
 };
 
+ThreadLocalWicState& GetThreadLocalWicState() {
+    thread_local ThreadLocalWicState tls_wic;
+    return tls_wic;
+}
+
 } // namespace
+
+void ShutdownThreadLocalWic() {
+    GetThreadLocalWicState().Release();
+}
 
 bool LoadPrebakedDdsFile(const std::string& utf8_path, PrebakedDdsTexture& out_dds, std::string* out_error) {
     out_dds = PrebakedDdsTexture{};
@@ -353,8 +366,7 @@ bool DecodeImageFileWic(const std::string& utf8_path, DecodedRgbaImage& out_img,
         return false;
     }
 
-    thread_local ThreadLocalWicState tls_wic;
-    IWICImagingFactory* factory = tls_wic.Get();
+    IWICImagingFactory* factory = GetThreadLocalWicState().Get();
     if (!factory) {
         if (out_error) *out_error = "Failed to initialize WIC imaging factory";
         return false;

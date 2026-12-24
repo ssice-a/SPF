@@ -15,6 +15,7 @@
 #include "core/spf_mod_program.h"
 #include "core/spf_state_store.h"
 #include "core/spf_log.h"
+#include "ue/spf_ue54_bridge_internal.h"
 #include "ue/spf_ue54_hooks.h"
 #include "ue/spf_ue54_live_bridge.h"
 #include "ue/spf_ue_runtime.h"
@@ -26,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -336,7 +338,7 @@ state.2.hide=1, 4
     Check(kept_st != nullptr && std::fabs(kept_st->configured[0] - 2.0) < 1e-6, "f10_rollback_keeps_user_state");
 
     // Verify state.ini persistence round-trip
-    const std::string tmp_state = "bin\\test_state.ini";
+    const std::string tmp_state = "build\\tests\\test_state.ini";
     Check(store.SavePersistedState(tmp_state), "save_state_ini");
     SpfStateStore store2;
     Check(store2.LoadPersistedState(tmp_state), "load_state_ini");
@@ -1323,6 +1325,13 @@ struct FakeUe54Memory {
     template <typename T>
     static void Put(void* base, uint32_t off, const T& v) {
         std::memcpy(static_cast<uint8_t*>(base) + off, &v, sizeof(T));
+    }
+
+    template <typename T>
+    static T Read(const void* base, uint32_t off) {
+        T v{};
+        std::memcpy(&v, static_cast<const uint8_t*>(base) + off, sizeof(T));
+        return v;
     }
 
     void* MakeObject(const Ue54OffsetsProfile& p, void* cls, void* outer, const std::string& name, size_t sz = 0x240) {
@@ -2454,7 +2463,7 @@ void TestMilestone2StateIniMaterialPhysicsPdaAndPakObserver() {
         pm.selected_inner_tab = "parameters";
         st1.SetPanelMemory(pm);
 
-        const std::string ini_path = "bin\\test_m2_state.ini";
+        const std::string ini_path = "build\\tests\\test_m2_state.ini";
         Check(st1.SavePersistedState(ini_path), "m2_save_state_ini_atomic");
 
         // Verify saved file is pure INI (not JSON)
@@ -2481,7 +2490,7 @@ void TestMilestone2StateIniMaterialPhysicsPdaAndPakObserver() {
         std::filesystem::remove(ini_path, ec);
 
         // Legacy JSON state files are rejected cleanly (pure state.ini only)
-        const std::string legacy_json = "bin\\test_m2_legacy_state.json";
+        const std::string legacy_json = "build\\tests\\test_m2_legacy_state.json";
         WriteTextFileAtomic(legacy_json, R"({"format":1,"mods":{"alf_deluxe":{"params":{"$group_outer":1}}}})");
         SpfStateStore st3;
         Check(!st3.LoadPersistedState(legacy_json), "m2_rejects_legacy_state_json");
@@ -8829,7 +8838,7 @@ void Test3dDragSpaceBoneOffsetAndCurveAnimSync() {
     }
 
     // 2) Full end-to-end verification of examples/Rosy_Interact/mod.ini:
-    //    parenthesis-aware vector expressions, 8s Mimino piston curve -> 13 chained springs -> 6 morphs -> 35 AnimVars!
+    //    parenthesis-aware vector expressions, 8s loop curve -> 13 chained springs -> 6 morphs -> 39 AnimVars!
     {
         IniDocument rdoc;
         ModProgram rprog;
@@ -8845,11 +8854,11 @@ void Test3dDragSpaceBoneOffsetAndCurveAnimSync() {
             ExprEvalContext renv;
             renv.target_source = "world";
             std::vector<RuntimeCommand> rcmds;
-            // Execute ActionToggleAutoPiston -> enables $dildo_active and starts DildoAuto 8s curve!
+            // Execute ActionToggleAutoCycle -> enables $pendant_active and starts PendantAuto 8s curve!
             Check(rstore.ExecuteAction(rprog.mod_id, 0, EventSource::Keyboard, renv, rcmds) &&
                       rstore.AnyActiveCurveAnimation(),
-                  "rosy_interact_toggle_action_starts_auto_piston_curve");
-            // Advance to climax (~6.0s -> u=0.75 where normalized depth == 1.0!) and step 13 chained springs!
+                  "rosy_interact_toggle_action_starts_auto_cycle_curve");
+            // Advance to peak (~6.0s -> u=0.75 where normalized depth == 1.0!) and step 13 chained springs!
             for (int f = 0; f < 375; ++f) {
                 rstore.StepCurveAnimations(0.016, renv, rcmds);
                 rstore.StepSpringsAndInteracts(0.016, renv, &rcmds);
@@ -8857,12 +8866,12 @@ void Test3dDragSpaceBoneOffsetAndCurveAnimSync() {
             SectionAppearanceState rapp;
             rstore.EvaluateAppearance(rprog.mod_id, renv, rapp);
             Check(rapp.section_visible[2] &&
-                      rapp.morph_values["VaginaOpen"] > 0.7 &&
+                      rapp.morph_values["RibbonOpen"] > 0.7 &&
                       rapp.anim_vars["SpfInteractAlpha"] > 0.99 &&
-                      rapp.anim_vec_vars["SpfDildoPos"][1] < -2.0f &&
-                      rapp.anim_vec_vars["SpfButtWave2LPos"][1] < -0.2f &&
-                      rapp.anim_vec_vars["SpfBellyPos"][1] > 0.3f,
-                  "rosy_interact_piston_drives_dildo_vagina_belly_and_butt_waves");
+                      rapp.anim_vec_vars["SpfPendantPos"][1] < -2.0f &&
+                      rapp.anim_vec_vars["SpfHemWave2LPos"][1] < -0.2f &&
+                      rapp.anim_vec_vars["SpfSashPos"][1] > 0.3f,
+                  "rosy_interact_curve_drives_pendant_ribbon_sash_and_hem_waves");
 
             // Cutscene safety: SpfInteractAlpha MUST drop to 0.0 in cutscene!
             ExprEvalContext cut_env = renv;
@@ -8873,7 +8882,7 @@ void Test3dDragSpaceBoneOffsetAndCurveAnimSync() {
                       std::fabs(capp.anim_vars["SpfSpringAlpha"]) < 1e-6,
                   "rosy_interact_cutscene_zeros_interact_and_spring_alpha");
 
-            // Toggle off -> stops curve anim, hides Dildo section 2, springs rebound to 0 and go idle!
+            // Toggle off -> stops curve anim, hides Pendant section 2, springs rebound to 0 and go idle!
             rcmds.clear();
             rstore.ExecuteAction(rprog.mod_id, 0, EventSource::Keyboard, renv, rcmds);
             for (int f = 0; f < 400; ++f) {
@@ -8883,8 +8892,8 @@ void Test3dDragSpaceBoneOffsetAndCurveAnimSync() {
             rstore.EvaluateAppearance(rprog.mod_id, renv, off_app);
             Check(!rstore.AnyActiveCurveAnimation() && !off_app.section_visible[2] &&
                       !rstore.AnyActiveSpringOrInteract() &&
-                      std::fabs(off_app.morph_values["VaginaOpen"]) < 1e-3,
-                  "rosy_interact_stop_hides_dildo_rebounds_all_13_springs_and_sleeps_idle");
+                      std::fabs(off_app.morph_values["RibbonOpen"]) < 1e-3,
+                  "rosy_interact_stop_hides_pendant_rebounds_all_13_springs_and_sleeps_idle");
         }
     }
 }
@@ -9650,6 +9659,26 @@ void TestPhase2RefSkeletonBitfieldsAndCdoSafeRestore() {
               bridge.BoneQueryCount() == 0,
           "phase2_pure_memory_refskeleton_zero_processevent");
 
+    // Map-reload regression test: a SECOND USkeletalMesh asset sharing the SAME cached USkeletalMesh UClass*
+    // hits ref_skel_layout_cache_[cls] while missing mesh_bone_fnames_cache_[mesh_asset_2].
+    // Previously this locked non-recursive cache_mu_ recursively and threw std::system_error (0xe06d7363)!
+    void* mesh_asset_2 = mem.MakeObject(prof, cls_mesh, pkg_hero, "SK_Phase2_Hero_Reloaded", 0x200);
+    FakeUe54Memory::Put<RawTArrayHdr>(mesh_asset_2, 0x98, raw_info);
+    FakeUe54Memory::Put<RawTArrayHdr>(mesh_asset_2, 0xA8, raw_pose);
+    FakeUe54Memory::Put<RawTArrayHdr>(mesh_asset_2, 0xB8, fin_info);
+    FakeUe54Memory::Put<RawTArrayHdr>(mesh_asset_2, 0xC8, fin_pose);
+    void* comp_obj_2 = mem.MakeObject(prof, cls_sk, pkg_hero, "HeroMeshComp_Reloaded", 0x700);
+    FakeUe54Memory::Put<void*>(comp_obj_2, prof.skinned_mesh_asset, mesh_asset_2);
+    reg_gobj(mesh_asset_2);
+    reg_gobj(comp_obj_2);
+    const auto comp_h_2 = reinterpret_cast<UeComponentHandle>(comp_obj_2);
+    bridge.RegisterTrackedComponent(comp_h_2);
+    const auto bone_paths_2 = bridge.GetComponentBonePaths(comp_h_2);
+    Check(bone_paths_2.size() == 4 &&
+              bone_paths_2[3] == "root/pelvis/spine_03/breast_l" &&
+              bridge.BoneQueryCount() == 0,
+          "v1_refskeleton_cached_layout_second_mesh_no_deadlock");
+
     // Enable GetPostProcessInstance callback for the KawaiiPhysics bitfield & CDO tests
     g_phase2_pp_inst = pp_inst;
     syms.process_event = &Phase2TestProcessEvent;
@@ -9943,11 +9972,13 @@ max=1.0
 }
 
 void TestCustomSlotProfileIniRoundTripOpacityToggleAndAuthorPresetCapture() {
-    // 1) External game_profile.ini loading (update-proof zero C++ dictionary)
+    // 1) External game_profile.ini loading (update-proof: zero offline character dictionary, versioned defaults + AntiFade)
     GameProfileConfig gprof;
     Check(LoadGameProfileConfig("config\\game_profile.ini", gprof), "ext_game_profile_ini_loaded");
-    Check(gprof.character_names.size() >= 22u && !gprof.translucent_parents.empty() && !gprof.opacity_param.empty(),
-          "ext_game_profile_has_names_and_material_defaults");
+    Check(gprof.profile_version >= 2 && gprof.character_names.empty() &&
+              !gprof.translucent_parents.empty() && !gprof.opacity_param.empty() &&
+              !gprof.anti_fade.field_rules.empty() && !gprof.anti_fade.mpc_scalars.empty(),
+          "ext_game_profile_has_versioned_material_and_antifade_defaults");
 
     // 2) Passive third-party Pak ShowMaterialSection / ShowAllMaterialSections author preset capture
     {
@@ -10089,7 +10120,7 @@ void TestCustomSlotProfileIniRoundTripOpacityToggleAndAuthorPresetCapture() {
           "toggle_group_opacity_restores_slot5_cleanly_on_return");
 
     // Verify lossless INI disk round-trip via LoadCustomMeshProfileFromIni!
-    const std::string tmp_ini = "bin\\_test_custom_mesh_profile.ini";
+    const std::string tmp_ini = "build\\tests\\_test_custom_mesh_profile.ini";
     Check(WriteTextFileAtomic(tmp_ini, ini_text), "custom_profile_write_tmp");
     CustomMeshProfileDraft loaded;
     Check(LoadCustomMeshProfileFromIni(tmp_ini, loaded), "custom_profile_load_roundtrip");
@@ -11232,7 +11263,7 @@ radius=8.0
         Check(store.IsModInteractEnabled("opt_out_interact") && store.AnyPointerConsumer(),
               "opt_out_interact_enabled_activates_pointer");
 
-        const std::string saved_path = "bin\\test_stocking_optout_state.ini";
+        const std::string saved_path = "build\\tests\\test_stocking_optout_state.ini";
         Check(store.SavePersistedState(saved_path), "opt_out_interact_save_state");
         SpfStateStore reloaded;
         Check(reloaded.LoadPersistedState(saved_path), "opt_out_interact_load_state");
@@ -11394,7 +11425,7 @@ radius=8.0
               "stocking_second_distinct_tear_allocates_slot1");
 
         // E) Persist & reload tear holes across restart!
-        const std::string tear_state_path = "bin\\test_stocking_tears_state.ini";
+        const std::string tear_state_path = "build\\tests\\test_stocking_tears_state.ini";
         Check(store.SavePersistedState(tear_state_path), "stocking_save_persisted_tears");
         SpfStateStore reloaded_store;
         Check(reloaded_store.LoadPersistedState(tear_state_path), "stocking_load_persisted_tears");
@@ -12479,7 +12510,7 @@ void TestThirdPartyPakImportAndConflictSafety() {
     draft.slot_groups.push_back(grp);
 
     const std::string saved_ini = SerializeCustomMeshProfileIni(draft);
-    const std::string tmp_ini = "bin\\test_tp_pak_roundtrip.ini";
+    const std::string tmp_ini = "build\\tests\\test_tp_pak_roundtrip.ini";
     WriteTextFileAtomic(tmp_ini, saved_ini);
     CustomMeshProfileDraft loaded;
     Check(LoadCustomMeshProfileFromIni(tmp_ini, loaded), "tp_pak_draft_roundtrip_loads");
@@ -12910,6 +12941,9 @@ void TestSilverPalaceNativeAntiFadeAndZeroScanMpc() {
               std::fabs(rd_f(obj_scen_cfg, 0x48) - 1.0f) < 1e-4f,
           "native_antifade_patches_scenario_dplayer_collision");
 
+    // Map transition PurgeStaleCaches() MUST preserve live persistent DataAsset float backups!
+    bridge.PurgeStaleCaches();
+
     // Disable built-in native anti-fade -> must restore EVERY SINGLE original value losslessly!
     cap.console_cmds.clear();
     Check(bridge.ApplyNativeCameraAntiFade(false), "native_antifade_disable_restore_ok");
@@ -12960,6 +12994,2356 @@ void TestSilverPalaceNativeAntiFadeAndZeroScanMpc() {
     std::memcpy(mem.name_pool.header + 0x0C, &saved_cursor, sizeof(uint32_t));
 
     g_antifade_pe = nullptr;
+}
+
+void TestUpdateResilienceProfileOverlayDataDrivenAntiFadeAndUStructCalibration() {
+    // 1) Versioned game_profile.ini + game_profile.user.ini overlay & data-driven transition compiler
+    {
+        const std::filesystem::path tmp_dir = "build/tests/tmp_update_resilience_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+
+        const std::string base_path = (tmp_dir / "game_profile.ini").string();
+        const std::string user_path = ComputeUserGameProfilePath(base_path);
+        Check(user_path == (tmp_dir / "game_profile.user.ini").string(),
+              "update_resilience_user_profile_path_sibling");
+
+        {
+            std::ofstream f(base_path);
+            f << "[Meta]\nprofile_version=2\n\n"
+              << "[MaterialDefaults]\n"
+              << "translucent_parent=/Game/Custom/M_CustomTrans\n"
+              << "opacity_param=BaseOpacity\n"
+              << "morph_usage_bit=16\n\n"
+              << "[TransitionDefaults]\n"
+              << "dissolve_direct_parent=/Game/Custom/MI_DissolveDirect_V2\n"
+              << "dissolve_direct_progress=CustomProgress\n"
+              << "dissolve_direct_edge_color=CustomEdge\n"
+              << "dissolve_flowmap_parent=/Game/Custom/MI_DissolveFlow_V2\n"
+              << "dissolve_flowmap_progress=CustomFlowAmt\n"
+              << "dissolve_flowmap_edge_color=CustomFlowEdge\n\n"
+              << "[AntiFade]\n"
+              << "ignore_dither_system=FutureCamSys\n"
+              << "ignore_dither_func=SetIgnoreDither\n"
+              << "ignore_dither_reason=7\n"
+              << "cvar.0=r.FutureDither|0|1\n"
+              << "field.0=FutureNpcMgr|CustomFadeAsset||FadeRadius|0.0\n"
+              << "mpc.0=/Game/Future/MPC_CustomFade|CustomFadeDist|0.0|100.0\n";
+        }
+        {
+            std::ofstream uf(user_path);
+            uf << "[CharacterNames]\nFutureHero=星见\n\n"
+               << "[MaterialDefaults]\nopacity_param=UserOpacityParam\n\n"
+               << "[AntiFade]\n"
+               << "field.add.0=FutureNpcMgr|CustomFadeAsset||ExtraFadeDelay|999999.0\n"
+               << "mpc.add.0=/Game/Future/MPC_Extra|ExtraParam|1.0|0.0\n";
+        }
+
+        GameProfileConfig prof;
+        std::string err;
+        bool user_loaded = false;
+        Check(LoadGameProfileWithUserOverlay(base_path, prof, &err, &user_loaded) && user_loaded,
+              "update_resilience_loads_base_and_user_overlay");
+        Check(prof.profile_version == 2 && prof.morph_usage_bit_override == 16u &&
+                  prof.opacity_param == "UserOpacityParam" &&
+                  prof.character_names.size() == 1 &&
+                  prof.character_names[0].first == "futurehero" &&
+                  prof.character_names[0].second == "星见",
+              "update_resilience_merges_user_overrides_and_aliases");
+        Check(prof.anti_fade.ignore_dither_system == "FutureCamSys" &&
+                  prof.anti_fade.ignore_dither_reason == 7 &&
+                  prof.anti_fade.cvars.size() == 1 &&
+                  prof.anti_fade.field_rules.size() == 2 &&
+                  prof.anti_fade.mpc_scalars.size() == 2,
+              "update_resilience_merges_incremental_antifade_rules");
+
+        const std::string trans_ini = R"(
+[Mod]
+format=1
+id=CustomTransitionTest
+name=Custom Transition Test
+controls=ini
+
+[TargetBody]
+meshes=/Game/ArtRes/CharRes/Hero/FutureHero/SK_FutureHero_Body
+
+[ToggleGroupCoat]
+id=coat
+label=Coat
+managed=0
+default=0
+state.0.label=On
+state.1.label=Off
+state.1.hide=0
+
+[TransitionDirect]
+group=coat
+mode=dissolve_direct
+duration=0.4
+
+[TransitionFlow]
+group=coat
+mode=dissolve_flowmap
+duration=0.5
+)";
+        IniDocument tdoc;
+        ModProgram tprog;
+        Check(ParseIniText(trans_ini, "mem", tdoc) &&
+                  CompileModProgramFromIni(tdoc, "", tprog, &prof) &&
+                  tprog.transitions.size() == 2,
+              "update_resilience_compiles_transitions_with_game_profile");
+        if (tprog.transitions.size() == 2) {
+            Check(tprog.transitions[0].dissolve_parent_path == "/Game/Custom/MI_DissolveDirect_V2" &&
+                      tprog.transitions[0].progress_param == "CustomProgress" &&
+                      tprog.transitions[0].edge_color_param == "CustomEdge" &&
+                      tprog.transitions[1].dissolve_parent_path == "/Game/Custom/MI_DissolveFlow_V2" &&
+                      tprog.transitions[1].progress_param == "CustomFlowAmt" &&
+                      tprog.transitions[1].edge_color_param == "CustomFlowEdge",
+                  "update_resilience_transition_presets_driven_by_game_profile");
+        }
+
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
+
+    // 2) Data-driven AntiFade on completely renamed game systems + diagnostics dump + safe hot-swap restore
+    {
+        const Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+        FakeUe54Memory mem;
+
+        void* gobj_array = mem.AllocBlob(0x40);
+        void* chunk0 = mem.AllocBlob(128u * prof.fuobject_item_size);
+        void** chunks = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 2));
+        chunks[0] = chunk0;
+        FakeUe54Memory::Put<void*>(gobj_array, prof.gobjects_objects_ptr, chunks);
+        FakeUe54Memory::Put<int32_t>(gobj_array, prof.gobjects_num_chunks, 1);
+        int32_t next_idx = 0;
+        auto reg_obj = [&](void* obj) {
+            const int32_t idx = next_idx++;
+            FakeUe54Memory::Put<int32_t>(obj, prof.uobj_internal_index, idx);
+            uint8_t* item = static_cast<uint8_t*>(chunk0) + static_cast<size_t>(idx) * prof.fuobject_item_size;
+            FakeUe54Memory::Put<void*>(item, prof.fuobject_item_object, obj);
+            FakeUe54Memory::Put<uint32_t>(item, prof.fuobject_item_flags, 0u);
+            FakeUe54Memory::Put<int32_t>(item, prof.fuobject_item_serial, 9000 + idx);
+        };
+
+        void* cls_class = mem.MakeObject(prof, nullptr, nullptr, "Class", 0x100);
+        FakeUe54Memory::Put<void*>(cls_class, prof.uobj_class, cls_class);
+
+        void* cls_ksl = mem.MakeObject(prof, cls_class, nullptr, "KismetSystemLibrary", 0x100);
+        void* p_cmd_pc = mem.MakeProp(prof, "SpecificPlayer", 0x18, 8, 0x80ULL, nullptr, "ObjectProperty");
+        void* p_cmd_str = mem.MakeProp(prof, "Command", 0x08, static_cast<int32_t>(sizeof(UeFString)), 0x80ULL, p_cmd_pc, "StrProperty");
+        void* p_cmd_w = mem.MakeProp(prof, "WorldContextObject", 0x00, 8, 0x80ULL, p_cmd_str, "ObjectProperty");
+        void* fn_exec_cmd = mem.MakeFunction(prof, cls_ksl, "ExecuteConsoleCommand", p_cmd_w, 0x20, nullptr);
+        FakeUe54Memory::Put<void*>(cls_ksl, prof.ustruct_children, fn_exec_cmd);
+        void* ksl_cdo = mem.MakeObject(prof, cls_ksl, nullptr, "Default__KismetSystemLibrary", 0x60);
+
+        void* cls_cam_sys = mem.MakeObject(prof, cls_class, nullptr, "FutureCamSys", 0x100);
+        void* p_reason = mem.MakeProp(prof, "Reason", 0x01, 1, 0x80ULL, nullptr, "EnumProperty");
+        void* p_ign = mem.MakeProp(prof, "In_IgnoreDither", 0x00, 1, 0x80ULL, p_reason, "BoolProperty");
+        void* fn_ign = mem.MakeFunction(prof, cls_cam_sys, "SetIgnoreDither", p_ign, 0x04, nullptr);
+        FakeUe54Memory::Put<void*>(cls_cam_sys, prof.ustruct_children, fn_ign);
+        void* obj_cam_sys = mem.MakeObject(prof, cls_cam_sys, nullptr, "FutureCamSys_0", 0x80);
+
+        void* cls_fade_cfg = mem.MakeObject(prof, cls_class, nullptr, "CustomFadeAssetClass", 0x100);
+        void* fp_fr = mem.MakeProp(prof, "FadeRadius", 0x40, 4, 0x0ULL, nullptr, "FloatProperty");
+        FakeUe54Memory::Put<void*>(cls_fade_cfg, prof.ustruct_child_properties, fp_fr);
+        void* obj_fade_cfg = mem.MakeObject(prof, cls_fade_cfg, nullptr, "DA_CustomFade", 0x80);
+        FakeUe54Memory::Put<float>(obj_fade_cfg, 0x40, 250.0f);
+
+        void* cls_npc_mgr = mem.MakeObject(prof, cls_class, nullptr, "FutureNpcMgr", 0x100);
+        void* fp_cfg_ptr = mem.MakeProp(prof, "CustomFadeAsset", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+        FakeUe54Memory::Put<void*>(cls_npc_mgr, prof.ustruct_child_properties, fp_cfg_ptr);
+        void* obj_npc_mgr = mem.MakeObject(prof, cls_npc_mgr, nullptr, "FutureNpcMgr_0", 0x80);
+        FakeUe54Memory::Put<void*>(obj_npc_mgr, 0x40, obj_fade_cfg);
+
+        struct FakeMapElem2 { void* key; void* val; int32_t hash_next; int32_t hash_idx; };
+        auto* elems = static_cast<FakeMapElem2*>(mem.AllocBlob(sizeof(FakeMapElem2) * 2));
+        elems[0] = {cls_cam_sys, obj_cam_sys, -1, 0};
+        elems[1] = {cls_npc_mgr, obj_npc_mgr, -1, 1};
+
+        void* cls_gsm = mem.MakeObject(prof, cls_class, nullptr, "SPGameSystemManager", 0x100);
+        void* fp_map = mem.MakeProp(prof, "m_mapGameSystem", 0x40, 0x50, 0x0ULL, nullptr, "MapProperty");
+        FakeUe54Memory::Put<void*>(cls_gsm, prof.ustruct_child_properties, fp_map);
+        void* obj_gsm = mem.MakeObject(prof, cls_gsm, nullptr, "SPGameSystemManager_0", 0xC0);
+        FakeUe54Memory::Put<void*>(obj_gsm, 0x40 + 0x00, elems);
+        FakeUe54Memory::Put<int32_t>(obj_gsm, 0x40 + 0x08, 2);
+        FakeUe54Memory::Put<int32_t>(obj_gsm, 0x40 + 0x0C, 4);
+        FakeUe54Memory::Put<uint32_t>(obj_gsm, 0x40 + 0x10, 0x3u);
+        FakeUe54Memory::Put<int32_t>(obj_gsm, 0x40 + 0x28, 2);
+        FakeUe54Memory::Put<int32_t>(obj_gsm, 0x40 + 0x2C, 128);
+
+        void* cls_gi = mem.MakeObject(prof, cls_class, nullptr, "SPLuaGameInstance", 0x100);
+        void* fp_gsm = mem.MakeProp(prof, "GameSystemManager", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+        FakeUe54Memory::Put<void*>(cls_gi, prof.ustruct_child_properties, fp_gsm);
+        void* obj_gi = mem.MakeObject(prof, cls_gi, nullptr, "GameInstance_0", 0x80);
+        FakeUe54Memory::Put<void*>(obj_gi, 0x40, obj_gsm);
+
+        void* cls_world = mem.MakeObject(prof, cls_class, nullptr, "World", 0x100);
+        void* fp_gi = mem.MakeProp(prof, "OwningGameInstance", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+        FakeUe54Memory::Put<void*>(cls_world, prof.ustruct_child_properties, fp_gi);
+        void* obj_world = mem.MakeObject(prof, cls_world, nullptr, "FutureWorld", 0x80);
+        FakeUe54Memory::Put<void*>(obj_world, 0x40, obj_gi);
+
+        for (void* o : {ksl_cdo, obj_cam_sys, obj_fade_cfg, obj_npc_mgr, obj_gsm, obj_gi, obj_world}) reg_obj(o);
+        mem.RegisterReflectionMetadataInGObjects(prof, gobj_array, 128, &next_idx);
+
+        SpfUe54LiveBridge bridge;
+        Ue54SymbolTable syms;
+        syms.gnames = &mem.name_pool;
+        syms.gobjects = gobj_array;
+        syms.gworld_ptr = &obj_world;
+        syms.process_event = &FakeAntiFadeProcessEvent;
+        bridge.Configure(prof, syms);
+        bridge.CacheKismetLibrary(ksl_cdo);
+
+        AntiFadeProfileConfig custom_af;
+        custom_af.ignore_dither_system = "FutureCamSys";
+        custom_af.ignore_dither_func = "SetIgnoreDither";
+        custom_af.ignore_dither_reason = 5;
+        custom_af.cvars.push_back({"r.FutureDither", "0", "1"});
+        custom_af.field_rules.push_back({"FutureNpcMgr", "CustomFadeAsset", "", "FadeRadius", 0.0f});
+        bridge.SetAntiFadeProfile(custom_af);
+
+        AntiFadePeCapture cap;
+        cap.refl = &bridge.Reflection();
+        g_antifade_pe = &cap;
+
+        Check(bridge.ApplyNativeCameraAntiFade(true), "custom_antifade_renamed_system_enable_ok");
+        float cur_radius = -1.0f;
+        std::memcpy(&cur_radius, static_cast<const uint8_t*>(obj_fade_cfg) + 0x40, sizeof(float));
+        Check(std::fabs(cur_radius) < 1e-4f &&
+                  cap.ignore_dither_calls == 1 && cap.last_ignore_reason == 5 &&
+                  cap.console_cmds.size() == 1 && cap.console_cmds[0] == "r.FutureDither 0",
+              "custom_antifade_patches_renamed_system_cvar_and_dither_reason");
+
+        const std::string diag = bridge.BuildUpdateResilienceDiagnostics();
+        Check(diag.find("[ABI Calibration & Update Resilience]") != std::string::npos &&
+                  diag.find("AntiFade Systems:") != std::string::npos &&
+                  diag.find("Live GameSystems (2):") != std::string::npos &&
+                  diag.find("FutureCamSys") != std::string::npos &&
+                  diag.find("FutureNpcMgr") != std::string::npos,
+              "update_resilience_diagnostics_lists_abi_and_live_systems");
+
+        // Hot-swapping profile while active MUST restore old backed-up floats before dropping rules!
+        AntiFadeProfileConfig empty_af;
+        bridge.SetAntiFadeProfile(empty_af);
+        std::memcpy(&cur_radius, static_cast<const uint8_t*>(obj_fade_cfg) + 0x40, sizeof(float));
+        Check(std::fabs(cur_radius - 250.0f) < 1e-4f,
+              "custom_antifade_hot_swap_profile_restores_previous_patches");
+
+        g_antifade_pe = nullptr;
+    }
+
+    // 3) UStruct shifted-offset auto-calibration (SuperStruct=0x50, Children=0x58, ChildProperties=0x60)
+    {
+        Ue54OffsetsProfile shifted = Ue54OffsetsProfile::Defaults();
+        shifted.ustruct_super = 0x50;
+        shifted.ustruct_children = 0x58;
+        shifted.ustruct_child_properties = 0x60;
+
+        FakeUe54Memory mem;
+        void* gobj_array = mem.AllocBlob(0x40);
+        void* chunk0 = mem.AllocBlob(128u * shifted.fuobject_item_size);
+        void** chunk_table = static_cast<void**>(mem.AllocBlob(2 * sizeof(void*)));
+        chunk_table[0] = chunk0;
+        FakeUe54Memory::Put<void*>(gobj_array, shifted.gobjects_objects_ptr, chunk_table);
+        FakeUe54Memory::Put<int32_t>(gobj_array, shifted.gobjects_num_chunks, 1);
+
+        int32_t next_idx = 0;
+        auto reg_obj = [&](void* obj) {
+            const int32_t idx = next_idx++;
+            FakeUe54Memory::Put<int32_t>(obj, shifted.uobj_internal_index, idx);
+            uint8_t* item = static_cast<uint8_t*>(chunk0) + static_cast<size_t>(idx) * shifted.fuobject_item_size;
+            FakeUe54Memory::Put<void*>(item, shifted.fuobject_item_object, obj);
+            FakeUe54Memory::Put<uint32_t>(item, shifted.fuobject_item_flags, 0u);
+            FakeUe54Memory::Put<int32_t>(item, shifted.fuobject_item_serial, 8000 + idx);
+        };
+
+        void* vt[80]{};
+        vt[shifted.vtable_process_event] = reinterpret_cast<void*>(&FakeProcessEvent);
+
+        void* cls_uobj = mem.MakeObject(shifted, nullptr, nullptr, "Object", 0x100);
+        void* cls_ac = mem.MakeObject(shifted, nullptr, nullptr, "ActorComponent", 0x100);
+        void* cls_sc = mem.MakeObject(shifted, nullptr, nullptr, "SceneComponent", 0x100);
+        void* cls_pc = mem.MakeObject(shifted, nullptr, nullptr, "PrimitiveComponent", 0x100);
+        void* cls_mc = mem.MakeObject(shifted, nullptr, nullptr, "MeshComponent", 0x100);
+        void* cls_skinned = mem.MakeObject(shifted, nullptr, nullptr, "SkinnedMeshComponent", 0x100);
+        void* cls_skeletal = mem.MakeObject(shifted, nullptr, nullptr, "SkeletalMeshComponent", 0x100);
+        void* cls_sp_skel = mem.MakeObject(shifted, nullptr, nullptr, "SPSkeletalMeshComponent", 0x100);
+        FakeUe54Memory::Put<void*>(cls_ac, shifted.ustruct_super, cls_uobj);
+        FakeUe54Memory::Put<void*>(cls_sc, shifted.ustruct_super, cls_ac);
+        FakeUe54Memory::Put<void*>(cls_pc, shifted.ustruct_super, cls_sc);
+        FakeUe54Memory::Put<void*>(cls_mc, shifted.ustruct_super, cls_pc);
+        FakeUe54Memory::Put<void*>(cls_skinned, shifted.ustruct_super, cls_mc);
+        FakeUe54Memory::Put<void*>(cls_skeletal, shifted.ustruct_super, cls_skinned);
+        FakeUe54Memory::Put<void*>(cls_sp_skel, shifted.ustruct_super, cls_skeletal);
+
+        void* p_show_b = mem.MakeProp(shifted, "bShow", 8, 1, 0x80ULL, nullptr);
+        void* p_show_sec = mem.MakeProp(shifted, "SectionIndex", 4, 4, 0x80ULL, p_show_b);
+        void* p_show_mat = mem.MakeProp(shifted, "MaterialID", 0, 4, 0x80ULL, p_show_sec);
+        void* fn_show = mem.MakeFunction(shifted, cls_skinned, "ShowMaterialSection", p_show_mat, 12);
+        FakeUe54Memory::Put<void*>(cls_skinned, shifted.ustruct_children, fn_show);
+
+        void* prop_sk_asset = mem.MakeProp(shifted, "SkinnedAsset", 0x2A8, 8, 0ULL);
+        FakeUe54Memory::Put<void*>(cls_skinned, shifted.ustruct_child_properties, prop_sk_asset);
+
+        void* cdo_skinned = mem.MakeObject(shifted, cls_skinned, nullptr, "Default__SkinnedMeshComponent", 0x80);
+        void* cdo_skeletal = mem.MakeObject(shifted, cls_skeletal, nullptr, "Default__SkeletalMeshComponent", 0x80);
+        void* cdo_sp_skel = mem.MakeObject(shifted, cls_sp_skel, nullptr, "Default__SPSkeletalMeshComponent", 0x80);
+        FakeUe54Memory::Put<void*>(cdo_skinned, shifted.uobj_vtable, vt);
+        FakeUe54Memory::Put<void*>(cdo_skeletal, shifted.uobj_vtable, vt);
+        FakeUe54Memory::Put<void*>(cdo_sp_skel, shifted.uobj_vtable, vt);
+
+        for (void* o : {cdo_skinned, cdo_skeletal, cdo_sp_skel}) reg_obj(o);
+        mem.RegisterReflectionMetadataInGObjects(shifted, gobj_array, 128, &next_idx);
+
+        SpfUe54LiveBridge bridge;
+        Ue54SymbolTable syms;
+        syms.gobjects = gobj_array;
+        syms.gnames = &mem.name_pool;
+        // Start with default UE 5.4 UStruct offsets (0x40/0x48/0x50) -> MUST auto-calibrate to 0x50/0x58/0x60!
+        bridge.Configure(Ue54OffsetsProfile::Defaults(), syms);
+
+        SpfUe54ClassVTableHooker hooker;
+        Ue54DiscoveredCdos cdos;
+        const auto rep = hooker.VerifyAndDiscover(bridge, cdos);
+        const auto& cal = bridge.Reflection().Profile();
+        Check(rep.gnames_valid && rep.gobjects_valid, "ustruct_cal_verify_ok");
+        Check(cal.ustruct_super == 0x50 && cal.ustruct_children == 0x58 && cal.ustruct_child_properties == 0x60,
+              "ustruct_cal_detected_shifted_super_children_childproperties");
+        Check(cal.skinned_mesh_asset == 0x2A8 &&
+                  std::find(cdos.skinned_subclass_cdos.begin(), cdos.skinned_subclass_cdos.end(), cdo_sp_skel) !=
+                      cdos.skinned_subclass_cdos.end(),
+              "ustruct_cal_discovered_subclass_cdo_and_reflected_skinned_asset");
+    }
+}
+
+struct HideUidPeCapture {
+    const Ue54ReflectionReader* refl = nullptr;
+    uint32_t vis_off = 0x40;
+    int set_vis_calls = 0;
+    int get_vis_calls = 0;
+    std::vector<std::pair<void*, uint8_t>> history;
+};
+HideUidPeCapture* g_hide_uid_pe = nullptr;
+
+void FakeHideUidProcessEvent(void* obj, void* ufunc, void* params) {
+    if (!g_hide_uid_pe || !g_hide_uid_pe->refl || !obj || !ufunc) return;
+    const std::string fn = g_hide_uid_pe->refl->GetObjectName(ufunc);
+    if (EqualsIgnoreCase(fn, "SetVisibility") && params) {
+        uint8_t v = 0;
+        std::memcpy(&v, params, 1);
+        std::memcpy(static_cast<uint8_t*>(obj) + g_hide_uid_pe->vis_off, &v, 1);
+        ++g_hide_uid_pe->set_vis_calls;
+        g_hide_uid_pe->history.emplace_back(obj, v);
+    } else if (EqualsIgnoreCase(fn, "GetVisibility") && params) {
+        uint8_t v = 0;
+        std::memcpy(&v, static_cast<const uint8_t*>(obj) + g_hide_uid_pe->vis_off, 1);
+        std::memcpy(params, &v, 1);
+        ++g_hide_uid_pe->get_vis_calls;
+    }
+}
+
+void TestHideUidDataDrivenSuppressionAndRestore() {
+    // 1) Verify real config\game_profile.ini [HideUid], user overlay merge, and spf.ini hide_uid round-trip
+    {
+        GameProfileConfig prod_prof;
+        std::string perr;
+        Check(LoadGameProfileConfig("config\\game_profile.ini", prod_prof, &perr),
+              "hide_uid_loads_production_game_profile");
+        Check(prod_prof.profile_version >= 3 && prod_prof.hide_uid.widget_rules.size() == 5,
+              "hide_uid_production_profile_has_v3_and_5_default_rules");
+
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "spf_test_hide_uid_cfg";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        const std::string base_path = (tmp_dir / "game_profile.ini").string();
+        const std::string user_path = ComputeUserGameProfilePath(base_path);
+        const std::string spf_ini_path = (tmp_dir / "spf.ini").string();
+
+        {
+            std::ofstream bf(base_path);
+            bf << "[Meta]\nprofile_version=3\n\n[HideUid]\n"
+               << "widget.0=UMG_Common_BottomPlayerInfo_C|Txt_UIDDesc|collapsed\n"
+               << "widget.1=UMG_Common_BottomPlayerInfo_C|Img_Line|collapsed\n";
+        }
+        {
+            std::ofstream uf(user_path);
+            uf << "[HideUid]\n"
+               << "widget.add.0=UMG_Common_BottomPlayerInfo_C|Txt_TestTips|hidden\n"
+               << "widget.add.1=UMG_Common_BottomPlayerInfo_C|Img_Line|hidden\n";
+        }
+
+        GameProfileConfig merged;
+        bool user_loaded = false;
+        Check(LoadGameProfileWithUserOverlay(base_path, merged, &perr, &user_loaded) && user_loaded &&
+                  merged.hide_uid.widget_rules.size() == 4 &&
+                  merged.hide_uid.widget_rules[2].child_widget == "Txt_TestTips" &&
+                  merged.hide_uid.widget_rules[2].hidden_visibility == 2u,
+              "hide_uid_user_overlay_appends_rules_cleanly");
+
+        GlobalConfig cfg = GlobalConfig::Defaults();
+        Check(cfg.hide_uid == true && cfg.disable_camera_fade == true, "hide_uid_and_antifade_default_on");
+        cfg.hide_uid = false;
+        Check(SaveGlobalConfig(spf_ini_path, cfg), "hide_uid_save_global_config_false_ok");
+        GlobalConfig reloaded_false;
+        Check(LoadGlobalConfig(spf_ini_path, reloaded_false) && !reloaded_false.hide_uid,
+              "hide_uid_global_config_roundtrip_false");
+        cfg.hide_uid = true;
+        Check(SaveGlobalConfig(spf_ini_path, cfg), "hide_uid_save_global_config_ok");
+        GlobalConfig reloaded;
+        Check(LoadGlobalConfig(spf_ini_path, reloaded) && reloaded.hide_uid,
+              "hide_uid_global_config_roundtrip_true");
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
+
+    // 2) Full Fake UE 5.4 UMG Hide UID suppression, zero-PE re-assert, Frame-0 Create hook, GC prune & lossless restore
+    {
+        Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+        prof.user_widget_tree = 0x80;
+        prof.widget_tree_all_widgets = 0x40;
+        constexpr uint32_t kVisOff = 0x40;
+
+        FakeUe54Memory mem;
+        void* gobj_array = mem.AllocBlob(0x40);
+        void* chunk0 = mem.AllocBlob(128u * prof.fuobject_item_size);
+        void** chunks = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 2));
+        chunks[0] = chunk0;
+        FakeUe54Memory::Put<void*>(gobj_array, prof.gobjects_objects_ptr, chunks);
+        FakeUe54Memory::Put<int32_t>(gobj_array, prof.gobjects_num_chunks, 1);
+
+        int32_t next_idx = 0;
+        auto reg_obj = [&](void* obj) -> int32_t {
+            const int32_t idx = next_idx++;
+            FakeUe54Memory::Put<int32_t>(obj, prof.uobj_internal_index, idx);
+            uint8_t* item = static_cast<uint8_t*>(chunk0) + static_cast<size_t>(idx) * prof.fuobject_item_size;
+            FakeUe54Memory::Put<void*>(item, prof.fuobject_item_object, obj);
+            FakeUe54Memory::Put<uint32_t>(item, prof.fuobject_item_flags, 0u);
+            FakeUe54Memory::Put<int32_t>(item, prof.fuobject_item_serial, 6000 + idx);
+            FakeUe54Memory::Put<int32_t>(gobj_array, prof.gobjects_num_elements, next_idx);
+            return idx;
+        };
+
+        void* cls_class = mem.MakeObject(prof, nullptr, nullptr, "Class", 0x100);
+        FakeUe54Memory::Put<void*>(cls_class, prof.uobj_class, cls_class);
+
+        void* cls_widget = mem.MakeObject(prof, cls_class, nullptr, "Widget", 0x100);
+        void* fp_vis = mem.MakeProp(prof, "Visibility", kVisOff, 1, 0x0ULL, nullptr, "EnumProperty");
+        FakeUe54Memory::Put<void*>(cls_widget, prof.ustruct_child_properties, fp_vis);
+        void* p_setvis = mem.MakeProp(prof, "InVisibility", 0, 1, 0x80ULL, nullptr, "EnumProperty");
+        void* fn_setvis = mem.MakeFunction(prof, cls_widget, "SetVisibility", p_setvis, 1, nullptr);
+        void* p_getvis = mem.MakeProp(prof, "ReturnValue", 0, 1, 0x80ULL | 0x400ULL, nullptr, "EnumProperty");
+        void* fn_getvis = mem.MakeFunction(prof, cls_widget, "GetVisibility", p_getvis, 1, fn_setvis);
+        FakeUe54Memory::Put<void*>(cls_widget, prof.ustruct_children, fn_getvis);
+
+        void* cls_text = mem.MakeObject(prof, cls_class, nullptr, "TextBlock", 0x100);
+        FakeUe54Memory::Put<void*>(cls_text, prof.ustruct_super, cls_widget);
+
+        void* cls_user_widget = mem.MakeObject(prof, cls_class, nullptr, "UserWidget", 0x100);
+        FakeUe54Memory::Put<void*>(cls_user_widget, prof.ustruct_super, cls_widget);
+        void* fn_add_vp = mem.MakeFunction(prof, cls_user_widget, "AddToViewport", nullptr, 0, nullptr);
+        static int s_orig_vp_calls = 0;
+        static int s_orig_create_calls = 0;
+        static void* s_create_return_widget = nullptr;
+        auto orig_vp_fn = [](void*, void*, void*) { ++s_orig_vp_calls; };
+        auto orig_create_fn = [](void*, void*, void* res) {
+            ++s_orig_create_calls;
+            if (res) std::memcpy(res, &s_create_return_widget, sizeof(void*));
+        };
+        FakeUe54Memory::Put<UeNativeFuncPtr>(fn_add_vp, prof.ufunc_native_ptr, orig_vp_fn);
+        FakeUe54Memory::Put<void*>(cls_user_widget, prof.ustruct_children, fn_add_vp);
+        void* cdo_user_widget = mem.MakeObject(prof, cls_user_widget, nullptr, "Default__UserWidget", 0xC0);
+        FakeUe54Memory::Put<uint32_t>(cdo_user_widget, prof.uobj_flags, 0x10u);
+
+        void* cls_wbl = mem.MakeObject(prof, cls_class, nullptr, "WidgetBlueprintLibrary", 0x100);
+        void* fn_wbl_create = mem.MakeFunction(prof, cls_wbl, "Create", nullptr, 0, nullptr);
+        FakeUe54Memory::Put<UeNativeFuncPtr>(fn_wbl_create, prof.ufunc_native_ptr, orig_create_fn);
+        FakeUe54Memory::Put<void*>(cls_wbl, prof.ustruct_children, fn_wbl_create);
+        void* cdo_wbl = mem.MakeObject(prof, cls_wbl, nullptr, "Default__WidgetBlueprintLibrary", 0x80);
+        FakeUe54Memory::Put<uint32_t>(cdo_wbl, prof.uobj_flags, 0x10u);
+
+        void* cls_tree = mem.MakeObject(prof, cls_class, nullptr, "WidgetTree", 0x100);
+
+        // Class 1: UMG_Common_BottomPlayerInfo_C with BindWidget ObjectProperties
+        void* cls_bottom = mem.MakeObject(prof, cls_class, nullptr, "UMG_Common_BottomPlayerInfo_C", 0x100);
+        FakeUe54Memory::Put<void*>(cls_bottom, prof.ustruct_super, cls_user_widget);
+        void* fp_already = mem.MakeProp(prof, "Txt_AlreadyHidden", 0xB8, 8, 0x0ULL, nullptr, "ObjectProperty");
+        void* fp_line = mem.MakeProp(prof, "Img_Line", 0xB0, 8, 0x0ULL, fp_already, "ObjectProperty");
+        void* fp_content = mem.MakeProp(prof, "Txt_UIDContent", 0xA8, 8, 0x0ULL, fp_line, "ObjectProperty");
+        void* fp_desc = mem.MakeProp(prof, "Txt_UIDDesc", 0xA0, 8, 0x0ULL, fp_content, "ObjectProperty");
+        FakeUe54Memory::Put<void*>(cls_bottom, prof.ustruct_child_properties, fp_desc);
+
+        // Class 2: UMG_Profile_PlayerUID_C (NO BindWidget property -> resolved via WidgetTree->AllWidgets!)
+        void* cls_profile_uid = mem.MakeObject(prof, cls_class, nullptr, "UMG_Profile_PlayerUID_C", 0x100);
+        FakeUe54Memory::Put<void*>(cls_profile_uid, prof.ustruct_super, cls_user_widget);
+
+        // Class 3: WBP_Profile_Host_C (parent page nesting UMG_Profile_PlayerUID_C in WidgetTree)
+        void* cls_profile_host = mem.MakeObject(prof, cls_class, nullptr, "WBP_Profile_Host_C", 0x100);
+        FakeUe54Memory::Put<void*>(cls_profile_host, prof.ustruct_super, cls_user_widget);
+
+        // Class 4: UMG_PhotoUI_Share_Content_C (spawned lazily into GObjects tail)
+        void* cls_photo_uid = mem.MakeObject(prof, cls_class, nullptr, "UMG_PhotoUI_Share_Content_C", 0x100);
+        FakeUe54Memory::Put<void*>(cls_photo_uid, prof.ustruct_super, cls_user_widget);
+        void* fp_photo_txt = mem.MakeProp(prof, "SPTextBlock_UID", 0xA0, 8, 0x0ULL, nullptr, "ObjectProperty");
+        FakeUe54Memory::Put<void*>(cls_photo_uid, prof.ustruct_child_properties, fp_photo_txt);
+
+        auto make_text = [&](const char* name, uint8_t init_vis) {
+            void* w = mem.MakeObject(prof, cls_text, nullptr, name, 0x80);
+            FakeUe54Memory::Put<uint8_t>(w, kVisOff, init_vis);
+            return w;
+        };
+        auto read_vis = [&](void* w) -> uint8_t {
+            uint8_t v = 0xFFu;
+            std::memcpy(&v, static_cast<const uint8_t*>(w) + kVisOff, 1);
+            return v;
+        };
+
+        void* w_desc = make_text("Txt_UIDDesc", 3u);           // HitTestInvisible
+        void* w_content = make_text("Txt_UIDContent", 4u);     // SelfHitTestInvisible
+        void* w_line = make_text("Img_Line", 0u);              // Visible
+        void* w_signal = make_text("WidgetSwitcher_Signal", 4u);
+        void* w_already = make_text("Txt_AlreadyHidden", 1u);  // Already Collapsed by game!
+        void* w_bottom = mem.MakeObject(prof, cls_bottom, nullptr, "UMG_Common_BottomPlayerInfo_C_0", 0xE0);
+        FakeUe54Memory::Put<void*>(w_bottom, 0xA0, w_desc);
+        FakeUe54Memory::Put<void*>(w_bottom, 0xA8, w_content);
+        FakeUe54Memory::Put<void*>(w_bottom, 0xB0, w_line);
+        FakeUe54Memory::Put<void*>(w_bottom, 0xB8, w_already);
+        void* w_bottom_cdo = mem.MakeObject(prof, cls_bottom, nullptr, "Default__UMG_Common_BottomPlayerInfo_C", 0xE0);
+        FakeUe54Memory::Put<uint32_t>(w_bottom_cdo, prof.uobj_flags, 0x10u); // RF_ClassDefaultObject (must be skipped!)
+        void* w_cdo_desc = make_text("Txt_UIDDesc_CDO", 0u);
+        FakeUe54Memory::Put<void*>(w_bottom_cdo, 0xA0, w_cdo_desc);
+
+        for (void* o : {cdo_user_widget, cdo_wbl, w_desc, w_content, w_line, w_signal, w_already,
+                        w_bottom, w_bottom_cdo, w_cdo_desc}) {
+            reg_obj(o);
+        }
+        mem.RegisterReflectionMetadataInGObjects(prof, gobj_array, 128, &next_idx);
+
+        SpfUe54LiveBridge bridge;
+        Ue54SymbolTable syms{};
+        syms.gnames = &mem.name_pool;
+        syms.gobjects = gobj_array;
+        syms.process_event = &FakeHideUidProcessEvent;
+        bridge.Configure(prof, syms);
+        bridge.SetUserWidgetClass(cls_user_widget);
+
+        HideUidProfileConfig hu_prof = HideUidProfileConfig::Defaults();
+        hu_prof.widget_rules.push_back({"UMG_Common_BottomPlayerInfo_C", "Txt_AlreadyHidden", 1u});
+        bridge.SetHideUidProfile(hu_prof);
+
+        HideUidPeCapture cap{&bridge.Reflection(), kVisOff, 0, 0, {}};
+        g_hide_uid_pe = &cap;
+
+        SpfStateStore store;
+        SpfUeRuntime rt;
+        rt.SetBackend(&bridge);
+        rt.SetHideUidProfile(hu_prof);
+        SpfUiOrchestrator orch;
+        GlobalConfig cfg = GlobalConfig::Defaults();
+        LiveBridgeContext lctx{store, rt, orch, cfg, nullptr};
+
+        Ue54DiscoveredCdos cdos{};
+        cdos.user_widget_cdo = cdo_user_widget;
+        cdos.widget_bp_lib_cdo = cdo_wbl;
+        SpfUe54ClassVTableHooker hooker;
+        int matched_cb_hits = 0;
+        hooker.SetUidWidgetMatchedCallback([&]() { ++matched_cb_hits; });
+        hooker.InstallHooksForDiscoveredCdos(cdos, &bridge, &lctx);
+
+        // Enable Hide UID: hides Txt_UIDDesc, Txt_UIDContent, Img_Line ONLY; skips CDO, ping, and already-collapsed widget!
+        rt.ApplyHideUid(true, true);
+        Check(read_vis(w_desc) == 1u && read_vis(w_content) == 1u && read_vis(w_line) == 1u,
+              "hide_uid_collapses_bottom_uid_children");
+        Check(read_vis(w_signal) == 4u && read_vis(w_cdo_desc) == 0u && read_vis(w_already) == 1u &&
+                  cap.set_vis_calls == 3,
+              "hide_uid_preserves_ping_skips_cdo_and_skips_game_hidden_widget");
+
+        // Re-assert when already collapsed -> ZERO ProcessEvent calls!
+        const int calls_before_reassert = cap.set_vis_calls;
+        rt.ReassertHideUid(false);
+        Check(cap.set_vis_calls == calls_before_reassert,
+              "hide_uid_reassert_is_zero_pe_when_unchanged");
+
+        // If game resets Txt_UIDContent back to SelfHitTestInvisible -> re-assert heals it!
+        FakeUe54Memory::Put<uint8_t>(w_content, kVisOff, 4u);
+        rt.ReassertHideUid(false);
+        Check(read_vis(w_content) == 1u && cap.set_vis_calls == calls_before_reassert + 1,
+              "hide_uid_reassert_heals_game_visibility_reset");
+
+        // Lazy-spawn UMG_PhotoUI_Share_Content_C (+ its newly loaded UClass) at GObjects tail -> incremental delta scan finds it!
+        void* w_photo_txt = make_text("SPTextBlock_UID", 0u);
+        void* w_photo = mem.MakeObject(prof, cls_photo_uid, nullptr, "UMG_PhotoUI_Share_Content_C_0", 0xE0);
+        FakeUe54Memory::Put<void*>(w_photo, 0xA0, w_photo_txt);
+        reg_obj(cls_photo_uid);
+        const int32_t photo_txt_idx = reg_obj(w_photo_txt);
+        reg_obj(w_photo);
+        rt.ReassertHideUid(false);
+        Check(read_vis(w_photo_txt) == 1u,
+              "hide_uid_incremental_gobjects_delta_suppresses_lazy_photo_uid");
+
+        // Frame-0 WidgetCreateNotify hook: UWidgetBlueprintLibrary::Create returns WBP_Profile_Host_C
+        // whose WidgetTree nests UMG_Profile_PlayerUID_C -> Text_UID (resolved via WidgetTree->AllWidgets)!
+        void* w_prof_txt = make_text("Text_UID", 3u);
+        void* w_prof_uid = mem.MakeObject(prof, cls_profile_uid, nullptr, "UMG_Profile_PlayerUID_C_0", 0xC0);
+        void* tree_prof_uid = mem.MakeObject(prof, cls_tree, nullptr, "WidgetTree_ProfUid", 0x80);
+        void** prof_uid_arr = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 2));
+        prof_uid_arr[0] = w_prof_txt;
+        FakeUe54Memory::Put<UeTArray<void*>>(tree_prof_uid, prof.widget_tree_all_widgets, {prof_uid_arr, 1, 2});
+        FakeUe54Memory::Put<void*>(w_prof_uid, prof.user_widget_tree, tree_prof_uid);
+
+        void* w_prof_host = mem.MakeObject(prof, cls_profile_host, nullptr, "WBP_Profile_Host_C_0", 0xC0);
+        void* tree_host = mem.MakeObject(prof, cls_tree, nullptr, "WidgetTree_Host", 0x80);
+        void** host_arr = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 2));
+        host_arr[0] = w_prof_uid;
+        FakeUe54Memory::Put<UeTArray<void*>>(tree_host, prof.widget_tree_all_widgets, {host_arr, 1, 2});
+        FakeUe54Memory::Put<void*>(w_prof_host, prof.user_widget_tree, tree_host);
+
+        for (void* o : {cls_tree, cls_profile_uid, cls_profile_host, w_prof_txt, w_prof_uid, tree_prof_uid, w_prof_host, tree_host}) {
+            reg_obj(o);
+        }
+        s_create_return_widget = w_prof_host;
+        UeNativeFuncPtr hooked_create = nullptr;
+        std::memcpy(&hooked_create, static_cast<const uint8_t*>(fn_wbl_create) + prof.ufunc_native_ptr, sizeof(void*));
+        void* created_out = nullptr;
+        hooked_create(cdo_wbl, nullptr, &created_out);
+        Check(created_out == w_prof_host && read_vis(w_prof_txt) == 1u && matched_cb_hits == 1,
+              "hide_uid_frame0_create_hook_suppresses_nested_widget_tree_uid");
+
+        // Mark photo UID text garbage -> PurgeStaleCaches evicts dead widget while preserving live backups!
+        {
+            uint8_t* dead_item = static_cast<uint8_t*>(chunk0) +
+                                 static_cast<size_t>(photo_txt_idx) * prof.fuobject_item_size;
+            FakeUe54Memory::Put<uint32_t>(dead_item, prof.fuobject_item_flags, prof.garbage_flags_mask);
+        }
+        bridge.PurgeStaleCaches();
+        const std::string diag = bridge.BuildUpdateResilienceDiagnostics();
+        Check(diag.find("HideUid: active=1") != std::string::npos &&
+                  diag.find("UMG_Common_BottomPlayerInfo_C=RESOLVED") != std::string::npos &&
+                  diag.find("hidden_widgets=4") != std::string::npos,
+              "hide_uid_purge_preserves_live_backups_and_diagnostics_reports_state");
+
+        // Verify WidgetCreateNotify with null return value does NOT crash or trigger a full GUObjectArray rescan,
+        // and verify non-UID UUserWidget class caches tree_verdict=1 cleanly after first inspection!
+        {
+            s_create_return_widget = nullptr;
+            void* null_out = nullptr;
+            hooked_create(cdo_wbl, nullptr, &null_out);
+            Check(null_out == nullptr && matched_cb_hits == 1,
+                  "v1_hide_uid_create_null_result_no_rescan");
+
+            void* cls_non_uid = mem.MakeObject(prof, cls_class, nullptr, "UMG_MapMarker_C", 0x100);
+            FakeUe54Memory::Put<void*>(cls_non_uid, prof.ustruct_super, cls_user_widget);
+            void* w_marker_txt = make_text("Txt_MarkerLabel", 0u);
+            void* w_marker_1 = mem.MakeObject(prof, cls_non_uid, nullptr, "UMG_MapMarker_C_0", 0xC0);
+            void* tree_m1 = mem.MakeObject(prof, cls_tree, nullptr, "WidgetTree_M1", 0x80);
+            void** m1_arr = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 2));
+            m1_arr[0] = w_marker_txt;
+            FakeUe54Memory::Put<UeTArray<void*>>(tree_m1, prof.widget_tree_all_widgets, {m1_arr, 1, 2});
+            FakeUe54Memory::Put<void*>(w_marker_1, prof.user_widget_tree, tree_m1);
+            for (void* o : {cls_non_uid, w_marker_txt, w_marker_1, tree_m1}) reg_obj(o);
+            s_create_return_widget = w_marker_1;
+            void* m1_out = nullptr;
+            hooked_create(cdo_wbl, nullptr, &m1_out);
+            Check(bridge.IsNonUidWidgetClassFast(w_marker_1),
+                  "v1_hide_uid_lockfree_non_uid_class_cache_populated");
+            // Second instance of same non-UID class hits O(1) lock-free fast-skip cleanly
+            hooked_create(cdo_wbl, nullptr, &m1_out);
+            Check(read_vis(w_marker_txt) == 0u && matched_cb_hits == 1,
+                  "v1_hide_uid_non_uid_widget_tree_cached_fast_skip");
+        }
+
+        // Lossless restore on disable: EVERY live widget restores exact orig_vis; game-hidden widget stays Collapsed!
+        rt.ApplyHideUid(false);
+        Check(read_vis(w_desc) == 3u && read_vis(w_content) == 4u && read_vis(w_line) == 0u &&
+                  read_vis(w_prof_txt) == 3u && read_vis(w_already) == 1u,
+              "hide_uid_disable_restores_exact_original_visibility_losslessly");
+
+        // When OFF, WidgetCreateNotify hook fast-skips without suppressing or invoking callback!
+        hooked_create(cdo_wbl, nullptr, &created_out);
+        Check(read_vis(w_prof_txt) == 3u && matched_cb_hits == 1,
+              "hide_uid_create_hook_fast_skips_when_disabled");
+
+        // Profile hot-swap while active restores previous hidden widgets cleanly!
+        rt.ApplyHideUid(true, true);
+        Check(read_vis(w_desc) == 1u && read_vis(w_content) == 1u, "hide_uid_reenable_ok");
+        HideUidProfileConfig empty_hu;
+        rt.SetHideUidProfile(empty_hu);
+        bridge.SetHideUidProfile(empty_hu);
+        Check(read_vis(w_desc) == 3u && read_vis(w_content) == 4u && read_vis(w_line) == 0u,
+              "hide_uid_profile_hot_swap_restores_old_widgets");
+
+        // Memory-only emergency restore (DLL_PROCESS_DETACH path): zero ProcessEvent calls!
+        rt.SetHideUidProfile(hu_prof);
+        bridge.SetHideUidProfile(hu_prof);
+        rt.ApplyHideUid(true, true);
+        const int calls_before_mem_restore = cap.set_vis_calls;
+        bridge.RestoreHideUidMemoryOnly();
+        Check(read_vis(w_desc) == 3u && read_vis(w_content) == 4u && read_vis(w_line) == 0u &&
+                  cap.set_vis_calls == calls_before_mem_restore,
+              "hide_uid_memory_only_restore_writes_exact_orig_vis_with_zero_pe");
+
+        hooker.UninstallAll();
+        g_hide_uid_pe = nullptr;
+    }
+}
+
+struct NiagaraOverrideTestCtx {
+    Ue54ReflectionReader* refl = nullptr;
+    FakeUe54Memory* mem = nullptr;
+    Ue54OffsetsProfile* prof = nullptr;
+    void* gobj_array = nullptr;
+    void* chunk0 = nullptr;
+    int32_t* next_idx = nullptr;
+
+    void* cls_pkg = nullptr;
+    void* cls_ns = nullptr;
+    void* cls_em = nullptr;
+    void* cls_sprite_r = nullptr;
+    void* cls_mesh_r = nullptr;
+    void* cls_nc = nullptr;
+    void* cls_mid = nullptr;
+    void* cls_effect_type = nullptr;
+    void* cls_script = nullptr;
+    void* cls_di_curve = nullptr;
+    void* orig_effect_type = nullptr;
+    void* orig_mat = nullptr;
+    std::vector<void*> cloned_curve_dis;
+    void* vtable_ns[64]{};
+    void* vtable_mesh_r[64]{};
+
+    uint8_t emitter_ver_guid[16] = {
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01
+    };
+
+    int create_pkg_calls = 0;
+    int load_pkg_calls = 0;
+    int realloc_calls = 0;
+    int spawn_obj_calls = 0;
+    int create_mid_calls = 0;
+    int sys_post_load_calls = 0;
+    int sys_post_load_saw_fl_zero = 0;
+    int mesh_r_post_load_calls = 0;
+    int set_var_mat_calls = 0;
+    int destroy_comp_calls = 0;
+    std::string last_set_var_mat_name;
+    void* last_set_var_mat_ptr = nullptr;
+    std::vector<void*> spawned_nc_assets;
+    std::vector<void*> created_mids;
+    std::vector<void*> alloc_ptrs;
+    std::unordered_map<void*, std::unordered_map<std::string, void*>> mid_textures;
+    std::unordered_map<void*, std::unordered_map<std::string, float>> mid_scalars;
+    std::unordered_map<void*, std::unordered_map<std::string, std::array<float, 4>>> mid_colors;
+    std::unordered_map<void*, void*> nc_assigned_asset;
+    std::vector<void*> cloned_systems;
+    std::vector<void*> cloned_pkgs;
+};
+NiagaraOverrideTestCtx* g_niagara_ov_ctx = nullptr;
+
+int32_t NiagaraTestRegObj(NiagaraOverrideTestCtx* ctx, void* obj) {
+    const int32_t idx = (*ctx->next_idx)++;
+    FakeUe54Memory::Put<int32_t>(obj, ctx->prof->uobj_internal_index, idx);
+    uint8_t* item = static_cast<uint8_t*>(ctx->chunk0) + static_cast<size_t>(idx) * ctx->prof->fuobject_item_size;
+    FakeUe54Memory::Put<void*>(item, ctx->prof->fuobject_item_object, obj);
+    FakeUe54Memory::Put<uint32_t>(item, ctx->prof->fuobject_item_flags, 0u);
+    FakeUe54Memory::Put<int32_t>(item, ctx->prof->fuobject_item_serial, 700 + idx);
+    FakeUe54Memory::Put<int32_t>(ctx->gobj_array, ctx->prof->gobjects_num_elements, *ctx->next_idx);
+    return idx;
+}
+
+void* __fastcall FakeNiagaraRealloc(void* orig, size_t count, uint32_t /*alignment*/) {
+    if (!g_niagara_ov_ctx) return nullptr;
+    ++g_niagara_ov_ctx->realloc_calls;
+    if (count == 0) {
+        std::free(orig);
+        return nullptr;
+    }
+    void* p = std::realloc(orig, count);
+    if (p) {
+        if (orig) {
+            auto it = std::find(g_niagara_ov_ctx->alloc_ptrs.begin(), g_niagara_ov_ctx->alloc_ptrs.end(), orig);
+            if (it != g_niagara_ov_ctx->alloc_ptrs.end()) *it = p;
+            else g_niagara_ov_ctx->alloc_ptrs.push_back(p);
+        } else {
+            g_niagara_ov_ctx->alloc_ptrs.push_back(p);
+        }
+    }
+    return p;
+}
+
+void __fastcall FakeNiagaraSystemPostLoad(void* sys) {
+    if (!g_niagara_ov_ctx || !sys) return;
+    ++g_niagara_ov_ctx->sys_post_load_calls;
+    const uint8_t fl = *reinterpret_cast<const uint8_t*>(static_cast<const uint8_t*>(sys) + 0x61u);
+    if (fl == 0u) {
+        ++g_niagara_ov_ctx->sys_post_load_saw_fl_zero;
+        *reinterpret_cast<uint8_t*>(static_cast<uint8_t*>(sys) + 0x61u) = 1u;
+    }
+}
+
+void __fastcall FakeNiagaraMeshRendererPostLoad(void* mr) {
+    if (!g_niagara_ov_ctx || !mr) return;
+    ++g_niagara_ov_ctx->mesh_r_post_load_calls;
+}
+
+void* __fastcall FakeNiagaraCreatePackage(const wchar_t* pkg_name) {
+    if (!g_niagara_ov_ctx || !pkg_name) return nullptr;
+    ++g_niagara_ov_ctx->create_pkg_calls;
+    std::string utf8;
+    for (const wchar_t* p = pkg_name; *p; ++p) utf8.push_back(static_cast<char>(*p & 0x7Fu));
+    void* pkg = g_niagara_ov_ctx->mem->MakeObject(*g_niagara_ov_ctx->prof, g_niagara_ov_ctx->cls_pkg, nullptr, utf8, 0x80);
+    NiagaraTestRegObj(g_niagara_ov_ctx, pkg);
+    g_niagara_ov_ctx->cloned_pkgs.push_back(pkg);
+    return pkg;
+}
+
+void* __fastcall FakeNiagaraLoadPackage(
+    void* in_outer, const wchar_t* /*pkg_path*/, uint32_t /*flags*/, void* /*reader*/, const void* /*ctx*/) {
+    if (!g_niagara_ov_ctx || !in_outer) return nullptr;
+    ++g_niagara_ov_ctx->load_pkg_calls;
+    auto* c = g_niagara_ov_ctx;
+
+    // Build an independent cloned UNiagaraSystem + Emitter + SpriteRenderer inside in_outer!
+    void* cloned_sys = c->mem->MakeObject(*c->prof, c->cls_ns, in_outer, "NS_FallingLeaves", 0x100);
+    FakeUe54Memory::Put<void*>(cloned_sys, c->prof->uobj_vtable, c->vtable_ns);
+    FakeUe54Memory::Put<void*>(cloned_sys, 0x40, c->orig_effect_type); // EffectType
+    FakeUe54Memory::Put<int32_t>(cloned_sys, 0x48, 4);                // PoolPrimeSize = 4
+    FakeUe54Memory::Put<uint8_t>(cloned_sys, 0x60, 0u);               // bDumpDebugEmitterInfo
+    FakeUe54Memory::Put<uint8_t>(cloned_sys, 0x61, 1u);               // bFullyLoaded = true (post-LoadPackage!)
+    FakeUe54Memory::Put<uint8_t>(cloned_sys, 0x62, 1u);               // bRequireCurrentFrameData
+
+    void* cloned_em = c->mem->MakeObject(*c->prof, c->cls_em, cloned_sys, "NE_Leaves", 0xC0);
+    void* cloned_sr = c->mem->MakeObject(*c->prof, c->cls_sprite_r, cloned_em, "SpriteRenderer0", 0x100);
+    FakeUe54Memory::Put<uint8_t>(cloned_sr, 0x40, 1u);               // bIsEnabled = true
+    FakeUe54Memory::Put<void*>(cloned_sr, 0x48, c->orig_mat);        // Material = orig_mat
+    const double orig_si[2] = {3.0, 3.0};
+    std::memcpy(static_cast<uint8_t*>(cloned_sr) + 0x50, orig_si, sizeof(orig_si)); // SubImageSize = (3, 3)
+
+    // VersionData[0] on cloned_em (element size 0x60: VersionGuid @ +0x00, RendererProperties @ +0x20, GPUComputeScript @ +0x38, SpawnScriptProps.Script @ +0x40)
+    void** rp_buf = static_cast<void**>(FakeNiagaraRealloc(nullptr, sizeof(void*) * 1u, alignof(void*)));
+    rp_buf[0] = cloned_sr;
+    void* cloned_curve_di = c->mem->MakeObject(*c->prof, c->cls_di_curve, cloned_em, "NiagaraDataInterfaceCurve_Wind", 0x90);
+    float* lut_buf = static_cast<float*>(c->mem->AllocBlob(sizeof(float) * 4u));
+    lut_buf[0] = 2.0f; lut_buf[1] = 4.0f; lut_buf[2] = 6.0f; lut_buf[3] = 8.0f;
+    FakeUe54Memory::Put<UeTArray<float>>(cloned_curve_di, 0x40, {lut_buf, 4, 4});
+    FakeUe54Memory::Put<UeFName>(cloned_curve_di, 0x50, c->mem->AllocName("WindStrengthCurve"));
+    uint8_t* keys_buf = static_cast<uint8_t*>(c->mem->AllocBlob(0x10u * 2u));
+    FakeUe54Memory::Put<float>(keys_buf + 0x00, 0x04, 10.0f);
+    FakeUe54Memory::Put<float>(keys_buf + 0x10, 0x04, 20.0f);
+    FakeUe54Memory::Put<UeTArray<uint8_t>>(cloned_curve_di, 0x60, {keys_buf, 2, 2});
+
+    void* cloned_gpu_sc = c->mem->MakeObject(*c->prof, c->cls_script, cloned_em, "GPUComputeScript_Clone", 0x80);
+    void* cloned_spawn_sc = c->mem->MakeObject(*c->prof, c->cls_script, cloned_em, "SpawnScript_Clone", 0x80);
+    // Reference the SAME curve DI in BOTH GPUComputeScript and SpawnScript to verify single-scale (no double-scaling!)
+    uint8_t* rdi_buf1 = static_cast<uint8_t*>(c->mem->AllocBlob(0x28u));
+    FakeUe54Memory::Put<UeFName>(rdi_buf1, 0x00, c->mem->AllocName("WindForce"));
+    FakeUe54Memory::Put<void*>(rdi_buf1, 0x18, cloned_curve_di);
+    FakeUe54Memory::Put<UeTArray<uint8_t>>(cloned_gpu_sc, 0x40, {rdi_buf1, 1, 1});
+    uint8_t* rdi_buf2 = static_cast<uint8_t*>(c->mem->AllocBlob(0x28u));
+    FakeUe54Memory::Put<UeFName>(rdi_buf2, 0x00, c->mem->AllocName("WindForce"));
+    FakeUe54Memory::Put<void*>(rdi_buf2, 0x18, cloned_curve_di);
+    FakeUe54Memory::Put<UeTArray<uint8_t>>(cloned_spawn_sc, 0x40, {rdi_buf2, 1, 1});
+
+    uint8_t* vd_buf = static_cast<uint8_t*>(c->mem->AllocBlob(0x60));
+    std::memcpy(vd_buf + 0x00, c->emitter_ver_guid, 16u);
+    FakeUe54Memory::Put<UeTArray<void*>>(vd_buf, 0x20, {rp_buf, 1, 1});
+    FakeUe54Memory::Put<void*>(vd_buf, 0x38, cloned_gpu_sc);
+    FakeUe54Memory::Put<void*>(vd_buf, 0x40, cloned_spawn_sc);
+    FakeUe54Memory::Put<UeTArray<uint8_t>>(cloned_em, 0x40, {vd_buf, 1, 1});
+
+    // EmitterHandles[0] on cloned_sys (element size 0x30: VersionedInstance @ +0x00 -> Emitter @ +0x00, Version @ +0x08)
+    uint8_t* eh_buf = static_cast<uint8_t*>(c->mem->AllocBlob(0x30));
+    FakeUe54Memory::Put<void*>(eh_buf, 0x00, cloned_em);
+    std::memcpy(eh_buf + 0x08, c->emitter_ver_guid, 16u);
+    FakeUe54Memory::Put<UeTArray<uint8_t>>(cloned_sys, 0x80, {eh_buf, 1, 1});
+
+    NiagaraTestRegObj(c, cloned_sys);
+    NiagaraTestRegObj(c, cloned_em);
+    NiagaraTestRegObj(c, cloned_sr);
+    NiagaraTestRegObj(c, cloned_curve_di);
+    NiagaraTestRegObj(c, cloned_gpu_sc);
+    NiagaraTestRegObj(c, cloned_spawn_sc);
+    c->cloned_curve_dis.push_back(cloned_curve_di);
+    c->cloned_systems.push_back(cloned_sys);
+    return in_outer;
+}
+
+void __fastcall FakeNiagaraOverrideProcessEvent(void* uobj, void* ufunc, void* params) {
+    if (!g_niagara_ov_ctx || !g_niagara_ov_ctx->refl || !ufunc) return;
+    auto* c = g_niagara_ov_ctx;
+    const std::string fn = c->refl->GetObjectName(ufunc);
+    const auto plist = c->refl->EnumerateFunctionParams(ufunc);
+
+    if (EqualsIgnoreCase(fn, "GetOwner") && params) {
+        void* owner = c->refl->GetObjectOuter(uobj);
+        for (const auto& p : plist) if (p.is_return_param) Ue54ReflectionReader::WritePtrParam(params, p, owner);
+    } else if (EqualsIgnoreCase(fn, "AddComponentByClass") && params) {
+        void* nc = c->mem->MakeObject(*c->prof, c->cls_nc, uobj, "NiagaraComp_" + std::to_string(c->spawned_nc_assets.size()), 0x80);
+        NiagaraTestRegObj(c, nc);
+        for (const auto& p : plist) if (p.is_return_param) Ue54ReflectionReader::WritePtrParam(params, p, nc);
+    } else if (EqualsIgnoreCase(fn, "SetAsset") && params) {
+        void* asset = nullptr;
+        for (const auto& p : plist) if (EqualsIgnoreCase(p.name, "InAsset")) asset = Ue54ReflectionReader::ReadPtrParam(params, p);
+        c->nc_assigned_asset[uobj] = asset;
+        c->spawned_nc_assets.push_back(asset);
+    } else if (EqualsIgnoreCase(fn, "SetVariableMaterial") && params) {
+        ++c->set_var_mat_calls;
+        for (const auto& p : plist) {
+            if (EqualsIgnoreCase(p.name, "InVariableName")) {
+                c->last_set_var_mat_name = Ue54ReflectionReader::ReadStringOrNameParam(params, p, *c->refl);
+            } else if (EqualsIgnoreCase(p.name, "Object")) {
+                c->last_set_var_mat_ptr = Ue54ReflectionReader::ReadPtrParam(params, p);
+            }
+        }
+    } else if (EqualsIgnoreCase(fn, "K2_DestroyComponent")) {
+        ++c->destroy_comp_calls;
+    } else if (EqualsIgnoreCase(fn, "CreateDynamicMaterialInstance") && params) {
+        ++c->create_mid_calls;
+        void* mid = c->mem->MakeObject(*c->prof, c->cls_mid, nullptr, "MID_Niagara_" + std::to_string(c->create_mid_calls), 0x80);
+        NiagaraTestRegObj(c, mid);
+        c->created_mids.push_back(mid);
+        for (const auto& p : plist) if (p.is_return_param) Ue54ReflectionReader::WritePtrParam(params, p, mid);
+    } else if (EqualsIgnoreCase(fn, "SetTextureParameterValue") && params) {
+        std::string pname;
+        void* tptr = nullptr;
+        for (const auto& p : plist) {
+            if (EqualsIgnoreCase(p.name, "ParameterName")) pname = Ue54ReflectionReader::ReadStringOrNameParam(params, p, *c->refl);
+            else if (EqualsIgnoreCase(p.name, "Value")) tptr = Ue54ReflectionReader::ReadPtrParam(params, p);
+        }
+        c->mid_textures[uobj][pname] = tptr;
+    } else if (EqualsIgnoreCase(fn, "SetScalarParameterValue") && params) {
+        std::string pname;
+        float val = 0.0f;
+        for (const auto& p : plist) {
+            if (EqualsIgnoreCase(p.name, "ParameterName")) pname = Ue54ReflectionReader::ReadStringOrNameParam(params, p, *c->refl);
+            else if (EqualsIgnoreCase(p.name, "Value")) val = static_cast<float>(Ue54ReflectionReader::ReadFloatOrDoubleParam(params, p));
+        }
+        c->mid_scalars[uobj][pname] = val;
+    } else if (EqualsIgnoreCase(fn, "SetVectorParameterValue") && params) {
+        std::string pname;
+        std::array<float, 4> rgba{0, 0, 0, 0};
+        for (const auto& p : plist) {
+            if (EqualsIgnoreCase(p.name, "ParameterName")) pname = Ue54ReflectionReader::ReadStringOrNameParam(params, p, *c->refl);
+            else if (EqualsIgnoreCase(p.name, "Value")) std::memcpy(rgba.data(), static_cast<const uint8_t*>(params) + p.offset, sizeof(rgba));
+        }
+        c->mid_colors[uobj][pname] = rgba;
+    } else if (EqualsIgnoreCase(fn, "SpawnObject") && params) {
+        ++c->spawn_obj_calls;
+        void* cls = nullptr;
+        void* outer = nullptr;
+        for (const auto& p : plist) {
+            if (EqualsIgnoreCase(p.name, "ObjectClass")) cls = Ue54ReflectionReader::ReadPtrParam(params, p);
+            else if (EqualsIgnoreCase(p.name, "Outer")) outer = Ue54ReflectionReader::ReadPtrParam(params, p);
+        }
+        void* mr = c->mem->MakeObject(*c->prof, cls ? cls : c->cls_mesh_r, outer, "MeshRenderer_" + std::to_string(c->spawn_obj_calls), 0x120);
+        FakeUe54Memory::Put<void*>(mr, c->prof->uobj_vtable, c->vtable_mesh_r);
+        FakeUe54Memory::Put<uint8_t>(mr, 0x40, 1u); // bIsEnabled = true
+        // Mirror UE 5.4 UNiagaraMeshRendererProperties::InitBindings(): pre-populate Meshes[0] with LODDistanceFactor=1.0f!
+        uint8_t* m0 = static_cast<uint8_t*>(FakeNiagaraRealloc(nullptr, 0x30u, 16u));
+        std::memset(m0, 0, 0x30u);
+        FakeUe54Memory::Put<float>(m0, 0x08, 1.0f); // LODDistanceFactor = 1.0f
+        FakeUe54Memory::Put<UeTArray<uint8_t>>(mr, 0x60, {m0, 1, 1});
+        // bCastShadows defaults to true (bit 1 of byte @ 0x74)
+        FakeUe54Memory::Put<uint8_t>(mr, 0x74, 0x02u);
+        NiagaraTestRegObj(c, mr);
+        for (const auto& p : plist) if (p.is_return_param) Ue54ReflectionReader::WritePtrParam(params, p, mr);
+    }
+}
+
+void TestNiagaraTemplateOverrideCompilerAndMockBridge() {
+    // 1) Compiler + Validation + Dependency DAG + State Evaluation (Spec §5 Rosy fixtures)
+    static const char* kRosyNiagaraIni = R"(
+[Mod]
+id = RosyPetalTest
+name = Rosy Petal Test
+
+[Target]
+mesh_names = SK_Rosy_Body
+
+[ParameterGlow]
+variable = $petal_glow
+type = float
+label = Glow
+min = 0.0
+max = 2.0
+default = 0.8
+
+[AttachSkirtPetalsShort]
+niagara = /Game/Effect/Niagara/Scene/NS_FallingLeaves.NS_FallingLeaves
+bone = pelvis
+offset = 0, 0, -18, 0, 0, 0, 1, 1, 1
+visible = 1
+niagara.clone = true
+niagara.clear_effect_type = true
+niagara.sub_image = 2, 2
+niagara.mat.parent = /Game/Effect/Materials/MI_FX_Petal_Master.MI_FX_Petal_Master
+niagara.mat.tex.BaseColor = /Game/Mods/Rosy/T_Petal_D.T_Petal_D
+niagara.mat.tex.Mask = /Game/Mods/Rosy/T_Petal_M.T_Petal_M
+niagara.mat.scalar.Emissive = $petal_glow * 2.0
+niagara.mat.color.Tint = 1.0, 0.2, 0.3, 1.0
+niagara.mesh = /Game/Effect/Mesh/SM_FX_Petal_0100.SM_FX_Petal_0100
+niagara.mesh_scales = 0.72, 0.90, 1.08
+niagara.mesh_cast_shadows = false
+niagara.curve_scale.WindForce = 0.25
+
+[AttachSkirtPetalsLong]
+niagara = /Game/Effect/Niagara/Scene/NS_FallingLeaves.NS_FallingLeaves
+bone = pelvis
+visible = 1
+niagara.sub_image = 2, 2
+niagara.mat.tex.BaseColor = /Game/Mods/Rosy/T_Petal_D.T_Petal_D
+niagara.mat.tex.Mask = /Game/Mods/Rosy/T_Petal_M.T_Petal_M
+niagara.mat.scalar.Emissive = $petal_glow
+niagara.mat.color.Tint = 0.9, 0.1, 0.2, 1.0
+
+[AttachSkirtPetalsHidden]
+niagara = /Game/Effect/Niagara/Scene/NS_FallingLeaves.NS_FallingLeaves
+bone = pelvis
+visible = 0
+niagara.curve_scale.*Wind* = 0.5
+)";
+
+    IniDocument doc;
+    ModProgram prog;
+    Check(ParseIniText(kRosyNiagaraIni, "rosy_niagara.ini", doc) &&
+              CompileModProgramFromIni(doc, "rosy_dir", prog) && prog.diagnostics.empty(),
+          "niagara_ov_rosy_spec_compiles_cleanly");
+    Check(prog.attachments.size() == 3u && prog.attachments[0].niagara_override.curve_scales.size() == 1u &&
+              std::fabs(prog.attachments[0].niagara_override.curve_scales[0].second - 0.25f) < 1e-4f &&
+              prog.attachments[2].niagara_override.clone && prog.attachments[2].niagara_override.curve_scales.size() == 1u,
+          "niagara_ov_two_attachments_and_curve_scale_compiled");
+    if (prog.attachments.size() < 3u) {
+        for (const auto& d : prog.diagnostics) {
+            std::printf("  [DIAG] line %d [%s]: %s\n", d.line, d.section.c_str(), d.message.c_str());
+        }
+        return;
+    }
+
+    const auto& a_short = prog.attachments[0];
+    const auto& a_long = prog.attachments[1];
+    Check(a_short.niagara_override.clone && a_short.niagara_override.clear_effect_type &&
+              a_short.niagara_override.has_sub_image &&
+              std::fabs(a_short.niagara_override.sub_image[0] - 2.0f) < 1e-4f &&
+              std::fabs(a_short.niagara_override.sub_image[1] - 2.0f) < 1e-4f &&
+              a_short.niagara_override.mat_textures.size() == 2u &&
+              a_short.niagara_override.mat_scalars.size() == 1u &&
+              a_short.niagara_override.mat_colors.size() == 1u &&
+              a_short.niagara_override.mesh_scales.size() == 3u &&
+              std::fabs(a_short.niagara_override.mesh_scales[0] - 0.72f) < 1e-4f &&
+              std::fabs(a_short.niagara_override.mesh_scales[2] - 1.08f) < 1e-4f &&
+              !a_short.niagara_override.mesh_cast_shadows,
+          "niagara_ov_short_mesh_decl_fields_exact");
+    // Implicit clone=true and clear_effect_type=true when niagara.clone is omitted but overrides are set!
+    Check(a_long.niagara_override.clone && a_long.niagara_override.clear_effect_type &&
+              a_long.niagara_override.mesh_path.empty() && a_long.niagara_override.HasMaterialOverride(),
+          "niagara_ov_long_implicit_clone_and_clear_effect_type");
+    // Dependency DAG: $petal_glow MUST dirty kDomAttachments (bit 4)!
+    const int glow_idx = prog.FindVar("$petal_glow");
+    Check(glow_idx >= 0 && static_cast<size_t>(glow_idx) < prog.var_to_dirty_domains.size() &&
+              (prog.var_to_dirty_domains[static_cast<size_t>(glow_idx)] & (1u << 4)) != 0u,
+          "niagara_ov_mat_scalar_expr_registered_in_attachment_dag");
+
+    // Validation diagnostics on malformed values
+    static const char* kBadNiagaraIni = R"(
+[Mod]
+id = BadNiagara
+mesh_names = SK_Test
+
+[AttachBad1]
+niagara = /Game/FX/NS_Test
+niagara.sub_image = 0, 2
+niagara.mesh_scales = -1, 0.5
+niagara.emitter_index = -2
+
+[AttachBad2]
+mesh = /Game/Char/SK_Wing
+niagara.mat.tex.BaseColor = /Game/Tex/T_A
+)";
+    IniDocument bad_doc;
+    ModProgram bad_prog;
+    Check(ParseIniText(kBadNiagaraIni, "bad_niagara.ini", bad_doc), "niagara_ov_bad_ini_parses");
+    CompileModProgramFromIni(bad_doc, "bad_dir", bad_prog);
+    Check(!bad_prog.valid && bad_prog.diagnostics.size() >= 4u,
+          "niagara_ov_invalid_keys_emit_strict_diagnostics");
+
+    // 2) Full Mock UE 5.4 Live Bridge: Scheme 1 Sprite + Scheme 1 3D Mesh + Cache + Reload Unpin + Scheme 2 Fallback
+    FakeUe54Memory mem;
+    Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+    prof.vtable_post_load = 25u;
+
+    void* gobj_array = mem.AllocBlob(0x40);
+    void* chunk0 = mem.AllocBlob(256u * prof.fuobject_item_size);
+    void** chunk_tbl = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 4u));
+    chunk_tbl[0] = chunk0;
+    FakeUe54Memory::Put<void**>(gobj_array, prof.gobjects_objects_ptr, chunk_tbl);
+    FakeUe54Memory::Put<int32_t>(gobj_array, prof.gobjects_num_chunks, 1);
+    int32_t next_idx = 0;
+
+    NiagaraOverrideTestCtx ctx{};
+    ctx.mem = &mem;
+    ctx.prof = &prof;
+    ctx.gobj_array = gobj_array;
+    ctx.chunk0 = chunk0;
+    ctx.next_idx = &next_idx;
+    ctx.vtable_ns[prof.vtable_post_load] = reinterpret_cast<void*>(&FakeNiagaraSystemPostLoad);
+    ctx.vtable_mesh_r[prof.vtable_post_load] = reinterpret_cast<void*>(&FakeNiagaraMeshRendererPostLoad);
+
+    SpfUe54LiveBridge bridge;
+    Ue54SymbolTable syms{};
+    syms.gnames = &mem.name_pool;
+    syms.gobjects = gobj_array;
+    syms.process_event = &FakeNiagaraOverrideProcessEvent;
+    syms.create_package = &FakeNiagaraCreatePackage;
+    syms.load_package = &FakeNiagaraLoadPackage;
+    syms.fmemory_realloc = &FakeNiagaraRealloc;
+    bridge.Configure(prof, syms);
+    ctx.refl = &bridge.Reflection();
+    const uint32_t pay = bridge.Reflection().PropertySubclassPayloadOffset();
+
+    // Classes & structs
+    void* cls_cls = mem.MakeObject(prof, nullptr, nullptr, "Class", 0x160);
+    ctx.cls_pkg = mem.MakeObject(prof, cls_cls, nullptr, "Package", 0x160);
+    ctx.cls_ns = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraSystem", 0x160);
+    ctx.cls_em = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraEmitter", 0x160);
+    ctx.cls_sprite_r = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraSpriteRendererProperties", 0x160);
+    ctx.cls_mesh_r = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraMeshRendererProperties", 0x160);
+    ctx.cls_nc = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraComponent", 0x160);
+    ctx.cls_mid = mem.MakeObject(prof, cls_cls, nullptr, "MaterialInstanceDynamic", 0x160);
+    ctx.cls_effect_type = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraEffectType", 0x160);
+    ctx.cls_script = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraScript", 0x160);
+    ctx.cls_di_curve = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraDataInterfaceCurve", 0x160);
+    void* cls_actor = mem.MakeObject(prof, cls_cls, nullptr, "Actor", 0x160);
+    void* cls_sk_comp = mem.MakeObject(prof, cls_cls, nullptr, "SkeletalMeshComponent", 0x160);
+    void* cls_kml = mem.MakeObject(prof, cls_cls, nullptr, "KismetMaterialLibrary", 0x160);
+    void* cls_gps = mem.MakeObject(prof, cls_cls, nullptr, "GameplayStatics", 0x160);
+    void* cls_sm = mem.MakeObject(prof, cls_cls, nullptr, "StaticMesh", 0x160);
+    void* cls_tex = mem.MakeObject(prof, cls_cls, nullptr, "Texture2D", 0x160);
+
+    // Reflection structs for Niagara hierarchy
+    void* st_eh = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraEmitterHandle", 0x100);
+    void* st_vne = mem.MakeObject(prof, cls_cls, nullptr, "VersionedNiagaraEmitter", 0x100);
+    void* st_vned = mem.MakeObject(prof, cls_cls, nullptr, "VersionedNiagaraEmitterData", 0x100);
+    void* st_nav = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraAssetVersion", 0x100);
+    void* st_mrmp = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraMeshRendererMeshProperties", 0x100);
+    void* st_mmo = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraMeshMaterialOverride", 0x100);
+    void* st_upb = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraUserParameterBinding", 0x100);
+    void* st_nvar = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraVariable", 0x100);
+    void* st_tdh = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraTypeDefinitionHandle", 0x100);
+    void* st_esp = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraEmitterScriptProperties", 0x100);
+    void* st_rdi = mem.MakeObject(prof, cls_cls, nullptr, "NiagaraScriptResolvedDataInterfaceInfo", 0x100);
+    void* st_rc = mem.MakeObject(prof, cls_cls, nullptr, "RichCurve", 0x100);
+    void* st_rck = mem.MakeObject(prof, cls_cls, nullptr, "RichCurveKey", 0x100);
+
+    // Wire FProperty chains
+    // FRichCurveKey.Value @ +0x04, FRichCurve.Keys @ +0x00
+    FakeUe54Memory::Put<void*>(st_rck, prof.ustruct_child_properties,
+                               mem.MakeProp(prof, "Value", 0x04, 4, 0, nullptr, "FloatProperty"));
+    void* f_rck_in = mem.MakeProp(prof, "Keys_Inner", 0x00, 0x10, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_rck_in, pay, st_rck);
+    void* f_rc_keys = mem.MakeProp(prof, "Keys", 0x00, 16, 0, nullptr, "ArrayProperty");
+    FakeUe54Memory::Put<uint32_t>(f_rc_keys, pay, 0u);
+    FakeUe54Memory::Put<void*>(f_rc_keys, pay + 8u, f_rck_in);
+    FakeUe54Memory::Put<void*>(st_rc, prof.ustruct_child_properties, f_rc_keys);
+
+    // UNiagaraDataInterfaceCurve: ShaderLUT @ +0x40, ExposedName @ +0x50, Curve @ +0x60
+    void* f_di_curve = mem.MakeProp(prof, "Curve", 0x60, 16, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_di_curve, pay, st_rc);
+    void* f_di_exp = mem.MakeProp(prof, "ExposedName", 0x50, 8, 0, f_di_curve, "NameProperty");
+    void* f_di_lut = mem.MakeProp(prof, "ShaderLUT", 0x40, 16, 0, f_di_exp, "ArrayProperty");
+    FakeUe54Memory::Put<void*>(ctx.cls_di_curve, prof.ustruct_child_properties, f_di_lut);
+
+    // FNiagaraScriptResolvedDataInterfaceInfo (size 0x28): Name @ +0x00, ResolvedDataInterface @ +0x18
+    void* f_rdi_di = mem.MakeProp(prof, "ResolvedDataInterface", 0x18, 8, 0, nullptr, "ObjectProperty");
+    void* f_rdi_nm = mem.MakeProp(prof, "Name", 0x00, 8, 0, f_rdi_di, "NameProperty");
+    FakeUe54Memory::Put<void*>(st_rdi, prof.ustruct_child_properties, f_rdi_nm);
+
+    // UNiagaraScript.ResolvedDataInterfaces @ +0x40
+    void* f_rdi_in = mem.MakeProp(prof, "RDI_Inner", 0x00, 0x28, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_rdi_in, pay, st_rdi);
+    void* f_sc_rdi = mem.MakeProp(prof, "ResolvedDataInterfaces", 0x40, 16, 0, nullptr, "ArrayProperty");
+    FakeUe54Memory::Put<uint32_t>(f_sc_rdi, pay, 0u);
+    FakeUe54Memory::Put<void*>(f_sc_rdi, pay + 8u, f_rdi_in);
+    FakeUe54Memory::Put<void*>(ctx.cls_script, prof.ustruct_child_properties, f_sc_rdi);
+
+    // FNiagaraEmitterScriptProperties.Script @ +0x00
+    FakeUe54Memory::Put<void*>(st_esp, prof.ustruct_child_properties,
+                               mem.MakeProp(prof, "Script", 0x00, 8, 0, nullptr, "ObjectProperty"));
+    // FNiagaraTypeDefinitionHandle.RegisteredTypeIndex @ +0x00
+    FakeUe54Memory::Put<void*>(st_tdh, prof.ustruct_child_properties,
+                               mem.MakeProp(prof, "RegisteredTypeIndex", 0x00, 4, 0, nullptr, "IntProperty"));
+    // FNiagaraVariable: Name @ +0x00, TypeDefHandle @ +0x08
+    void* f_nv_tdh = mem.MakeProp(prof, "TypeDefHandle", 0x08, 4, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_nv_tdh, pay, st_tdh);
+    void* f_nv_name = mem.MakeProp(prof, "Name", 0x00, 8, 0, f_nv_tdh, "NameProperty");
+    FakeUe54Memory::Put<void*>(st_nvar, prof.ustruct_child_properties, f_nv_name);
+    // FNiagaraUserParameterBinding: Parameter @ +0x00
+    void* f_upb_par = mem.MakeProp(prof, "Parameter", 0x00, 16, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_upb_par, pay, st_nvar);
+    FakeUe54Memory::Put<void*>(st_upb, prof.ustruct_child_properties, f_upb_par);
+
+    // FNiagaraAssetVersion.VersionGuid @ +0x00 (16B)
+    FakeUe54Memory::Put<void*>(st_nav, prof.ustruct_child_properties,
+                               mem.MakeProp(prof, "VersionGuid", 0x00, 16, 0, nullptr, "StructProperty"));
+    // FVersionedNiagaraEmitterData (size 0x60): Version @ +0x00, RendererProperties @ +0x20, GPUComputeScript @ +0x38, SpawnScriptProps @ +0x40
+    void* f_vned_sp = mem.MakeProp(prof, "SpawnScriptProps", 0x40, 16, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_vned_sp, pay, st_esp);
+    void* f_vned_gpu = mem.MakeProp(prof, "GPUComputeScript", 0x38, 8, 0, f_vned_sp, "ObjectProperty");
+    void* f_vned_rp = mem.MakeProp(prof, "RendererProperties", 0x20, 16, 0, f_vned_gpu, "ArrayProperty");
+    void* f_vned_ver = mem.MakeProp(prof, "Version", 0x00, 16, 0, f_vned_rp, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_vned_ver, pay, st_nav);
+    FakeUe54Memory::Put<void*>(st_vned, prof.ustruct_child_properties, f_vned_ver);
+    // UNiagaraEmitter.VersionData @ +0x40 (elem size 0x60)
+    void* f_vd_inner = mem.MakeProp(prof, "VersionData_Inner", 0x00, 0x60, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_vd_inner, pay, st_vned);
+    void* f_vd = mem.MakeProp(prof, "VersionData", 0x40, 16, 0, nullptr, "ArrayProperty");
+    FakeUe54Memory::Put<uint32_t>(f_vd, pay, 0u);
+    FakeUe54Memory::Put<void*>(f_vd, pay + 8u, f_vd_inner);
+    FakeUe54Memory::Put<void*>(ctx.cls_em, prof.ustruct_child_properties, f_vd);
+
+    // FVersionedNiagaraEmitter: Emitter @ +0x00, Version @ +0x08
+    void* f_vne_ver = mem.MakeProp(prof, "Version", 0x08, 16, 0, nullptr, "StructProperty");
+    void* f_vne_em = mem.MakeProp(prof, "Emitter", 0x00, 8, 0, f_vne_ver, "ObjectProperty");
+    FakeUe54Memory::Put<void*>(st_vne, prof.ustruct_child_properties, f_vne_em);
+    // FNiagaraEmitterHandle.VersionedInstance @ +0x00
+    void* f_eh_vi = mem.MakeProp(prof, "VersionedInstance", 0x00, 0x20, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_eh_vi, pay, st_vne);
+    FakeUe54Memory::Put<void*>(st_eh, prof.ustruct_child_properties, f_eh_vi);
+
+    // UNiagaraSystem: EffectType @ 0x40, PoolPrimeSize @ 0x48, bDumpDebugEmitterInfo @ 0x60, bRequireCurrentFrameData @ 0x62, EmitterHandles @ 0x80
+    void* f_eh_inner = mem.MakeProp(prof, "EmitterHandles_Inner", 0x00, 0x30, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_eh_inner, pay, st_eh);
+    void* f_eh_arr = mem.MakeProp(prof, "EmitterHandles", 0x80, 16, 0, nullptr, "ArrayProperty");
+    FakeUe54Memory::Put<uint32_t>(f_eh_arr, pay, 0u);
+    FakeUe54Memory::Put<void*>(f_eh_arr, pay + 8u, f_eh_inner);
+    void* f_ns_req = mem.MakeProp(prof, "bRequireCurrentFrameData", 0x62, 1, 0, f_eh_arr, "BoolProperty");
+    void* f_ns_dump = mem.MakeProp(prof, "bDumpDebugEmitterInfo", 0x60, 1, 0, f_ns_req, "BoolProperty");
+    void* f_ns_pool = mem.MakeProp(prof, "PoolPrimeSize", 0x48, 4, 0, f_ns_dump, "IntProperty");
+    void* f_ns_et = mem.MakeProp(prof, "EffectType", 0x40, 8, 0, f_ns_pool, "ObjectProperty");
+    FakeUe54Memory::Put<void*>(ctx.cls_ns, prof.ustruct_child_properties, f_ns_et);
+
+    auto make_bool_bit_prop = [&](const char* name, uint32_t off, uint8_t boff, uint8_t bmask, uint8_t fmask, void* next) {
+        void* p = mem.MakeProp(prof, name, off, 1, 0, next, "BoolProperty");
+        FakeUe54Memory::Put<uint8_t>(p, pay + 0u, 1u);
+        FakeUe54Memory::Put<uint8_t>(p, pay + 1u, boff);
+        FakeUe54Memory::Put<uint8_t>(p, pay + 2u, bmask);
+        FakeUe54Memory::Put<uint8_t>(p, pay + 3u, fmask);
+        return p;
+    };
+
+    // UNiagaraSpriteRendererProperties: bIsEnabled @ 0x40, Material @ 0x48, SubImageSize @ 0x50 (double[2]), MaterialUserParamBinding @ 0x60
+    void* f_sr_mupb = mem.MakeProp(prof, "MaterialUserParamBinding", 0x60, 16, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_sr_mupb, pay, st_upb);
+    void* f_sr_si = mem.MakeProp(prof, "SubImageSize", 0x50, 16, 0, f_sr_mupb, "StructProperty");
+    void* f_sr_mat = mem.MakeProp(prof, "Material", 0x48, 8, 0, f_sr_si, "ObjectProperty");
+    void* f_sr_en = make_bool_bit_prop("bIsEnabled", 0x40, 0u, 1u, 0xFFu, f_sr_mat);
+    FakeUe54Memory::Put<void*>(ctx.cls_sprite_r, prof.ustruct_child_properties, f_sr_en);
+
+    // FNiagaraMeshRendererMeshProperties (size 0x30): Mesh @ 0x00, LODDistanceFactor @ 0x08, Scale @ 0x10 (double[3])
+    void* f_mrmp_scale = mem.MakeProp(prof, "Scale", 0x10, 24, 0, nullptr, "StructProperty");
+    void* f_mrmp_ldf = mem.MakeProp(prof, "LODDistanceFactor", 0x08, 4, 0, f_mrmp_scale, "FloatProperty");
+    void* f_mrmp_mesh = mem.MakeProp(prof, "Mesh", 0x00, 8, 0, f_mrmp_ldf, "ObjectProperty");
+    FakeUe54Memory::Put<void*>(st_mrmp, prof.ustruct_child_properties, f_mrmp_mesh);
+
+    // FNiagaraMeshMaterialOverride (size 0x20): ExplicitMat @ 0x00, UserParamBinding @ 0x08
+    void* f_mmo_upb = mem.MakeProp(prof, "UserParamBinding", 0x08, 16, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_mmo_upb, pay, st_upb);
+    void* f_mmo_exp = mem.MakeProp(prof, "ExplicitMat", 0x00, 8, 0, f_mmo_upb, "ObjectProperty");
+    FakeUe54Memory::Put<void*>(st_mmo, prof.ustruct_child_properties, f_mmo_exp);
+
+    // UNiagaraMeshRendererProperties: bIsEnabled @ 0x40, OuterEmitterVersion @ 0x48 (16B), Meshes @ 0x60,
+    // bOverrideMaterials (bit 0 @ 0x74), bCastShadows (bit 1 @ 0x74), OverrideMaterials @ 0x80, SubImageSize @ 0x90 (16B)
+    void* f_mr_si = mem.MakeProp(prof, "SubImageSize", 0x90, 16, 0, nullptr, "StructProperty");
+    void* f_mr_om_inner = mem.MakeProp(prof, "OverrideMaterials_Inner", 0x00, 0x20, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_mr_om_inner, pay, st_mmo);
+    void* f_mr_om = mem.MakeProp(prof, "OverrideMaterials", 0x80, 16, 0, f_mr_si, "ArrayProperty");
+    FakeUe54Memory::Put<uint32_t>(f_mr_om, pay, 0u);
+    FakeUe54Memory::Put<void*>(f_mr_om, pay + 8u, f_mr_om_inner);
+    void* f_mr_cs = make_bool_bit_prop("bCastShadows", 0x74, 0u, 0x02u, 0x02u, f_mr_om);
+    void* f_mr_ov = make_bool_bit_prop("bOverrideMaterials", 0x74, 0u, 0x01u, 0x01u, f_mr_cs);
+    void* f_mr_m_inner = mem.MakeProp(prof, "Meshes_Inner", 0x00, 0x30, 0, nullptr, "StructProperty");
+    FakeUe54Memory::Put<void*>(f_mr_m_inner, pay, st_mrmp);
+    void* f_mr_meshes = mem.MakeProp(prof, "Meshes", 0x60, 16, 0, f_mr_ov, "ArrayProperty");
+    FakeUe54Memory::Put<uint32_t>(f_mr_meshes, pay, 0u);
+    FakeUe54Memory::Put<void*>(f_mr_meshes, pay + 8u, f_mr_m_inner);
+    void* f_mr_oev = mem.MakeProp(prof, "OuterEmitterVersion", 0x48, 16, 0, f_mr_meshes, "StructProperty");
+    void* f_mr_en = make_bool_bit_prop("bIsEnabled", 0x40, 0u, 1u, 0xFFu, f_mr_oev);
+    FakeUe54Memory::Put<void*>(ctx.cls_mesh_r, prof.ustruct_child_properties, f_mr_en);
+
+    // Wire UFunctions on SkelComp, Actor, NiagaraComponent, MID, KismetMaterialLibrary, GameplayStatics
+    FakeUe54Memory::Put<void*>(cls_sk_comp, prof.ustruct_children,
+                               mem.MakeFunction(prof, cls_sk_comp, "GetOwner",
+                                                mem.MakeProp(prof, "ReturnValue", 0, 8, 0x480ULL), 8));
+    void* p_ac_ret = mem.MakeProp(prof, "ReturnValue", 8, 8, 0x480ULL);
+    void* p_ac_cls = mem.MakeProp(prof, "Class", 0, 8, 0x80ULL, p_ac_ret);
+    FakeUe54Memory::Put<void*>(cls_actor, prof.ustruct_children,
+                               mem.MakeFunction(prof, cls_actor, "AddComponentByClass", p_ac_cls, 16));
+
+    void* fn_nc_dest = mem.MakeFunction(prof, ctx.cls_nc, "K2_DestroyComponent",
+                                        mem.MakeProp(prof, "Object", 0, 8, 0x80ULL), 8);
+    void* fn_nc_deact = mem.MakeFunction(prof, ctx.cls_nc, "Deactivate", nullptr, 0, fn_nc_dest);
+    void* fn_nc_act = mem.MakeFunction(prof, ctx.cls_nc, "Activate",
+                                       mem.MakeProp(prof, "bReset", 0, 1, 0x80ULL), 4, fn_nc_deact);
+    void* fn_nc_vis = mem.MakeFunction(prof, ctx.cls_nc, "SetVisibility",
+                                       mem.MakeProp(prof, "bNewVisibility", 0, 1, 0x80ULL), 4, fn_nc_act);
+    void* fn_nc_att = mem.MakeFunction(prof, ctx.cls_nc, "K2_AttachToComponent",
+                                       mem.MakeProp(prof, "Parent", 0, 8, 0x80ULL), 8, fn_nc_vis);
+    void* p_svm_obj = mem.MakeProp(prof, "Object", 8, 8, 0x80ULL);
+    void* p_svm_nm = mem.MakeProp(prof, "InVariableName", 0, 8, 0x80ULL, p_svm_obj, "NameProperty");
+    void* fn_nc_svm = mem.MakeFunction(prof, ctx.cls_nc, "SetVariableMaterial", p_svm_nm, 16, fn_nc_att);
+    void* p_sa_rst = mem.MakeProp(prof, "bResetExistingOverrideParameters", 8, 1, 0x80ULL);
+    void* p_sa_in = mem.MakeProp(prof, "InAsset", 0, 8, 0x80ULL, p_sa_rst);
+    void* fn_nc_sa = mem.MakeFunction(prof, ctx.cls_nc, "SetAsset", p_sa_in, 16, fn_nc_svm);
+    FakeUe54Memory::Put<void*>(ctx.cls_nc, prof.ustruct_children, fn_nc_sa);
+
+    void* p_mid_tv = mem.MakeProp(prof, "Value", 8, 8, 0x80ULL);
+    void* p_mid_tn = mem.MakeProp(prof, "ParameterName", 0, 8, 0x80ULL, p_mid_tv, "NameProperty");
+    void* fn_mid_tex = mem.MakeFunction(prof, ctx.cls_mid, "SetTextureParameterValue", p_mid_tn, 16);
+    void* p_mid_sv = mem.MakeProp(prof, "Value", 8, 4, 0x80ULL, nullptr, "FloatProperty");
+    void* p_mid_sn = mem.MakeProp(prof, "ParameterName", 0, 8, 0x80ULL, p_mid_sv, "NameProperty");
+    void* fn_mid_sc = mem.MakeFunction(prof, ctx.cls_mid, "SetScalarParameterValue", p_mid_sn, 16, fn_mid_tex);
+    void* p_mid_vv = mem.MakeProp(prof, "Value", 8, 16, 0x80ULL);
+    void* p_mid_vn = mem.MakeProp(prof, "ParameterName", 0, 8, 0x80ULL, p_mid_vv, "NameProperty");
+    void* fn_mid_vec = mem.MakeFunction(prof, ctx.cls_mid, "SetVectorParameterValue", p_mid_vn, 24, fn_mid_sc);
+    FakeUe54Memory::Put<void*>(ctx.cls_mid, prof.ustruct_children, fn_mid_vec);
+
+    void* p_kml_ret = mem.MakeProp(prof, "ReturnValue", 16, 8, 0x480ULL);
+    void* p_kml_par = mem.MakeProp(prof, "Parent", 8, 8, 0x80ULL, p_kml_ret);
+    void* p_kml_w = mem.MakeProp(prof, "WorldContextObject", 0, 8, 0x80ULL, p_kml_par);
+    FakeUe54Memory::Put<void*>(cls_kml, prof.ustruct_children,
+                               mem.MakeFunction(prof, cls_kml, "CreateDynamicMaterialInstance", p_kml_w, 24));
+
+    void* p_gps_ret = mem.MakeProp(prof, "ReturnValue", 16, 8, 0x480ULL);
+    void* p_gps_out = mem.MakeProp(prof, "Outer", 8, 8, 0x80ULL, p_gps_ret);
+    void* p_gps_cls = mem.MakeProp(prof, "ObjectClass", 0, 8, 0x80ULL, p_gps_out);
+    FakeUe54Memory::Put<void*>(cls_gps, prof.ustruct_children,
+                               mem.MakeFunction(prof, cls_gps, "SpawnObject", p_gps_cls, 24));
+
+    // Pre-allocate FNames used in material params and Scheme 2 fallback
+    mem.AllocName("BaseColor");
+    mem.AllocName("Mask");
+    mem.AllocName("Emissive");
+    mem.AllocName("Tint");
+    mem.AllocName("User.SpfMat0");
+
+    // Live assets & scene objects
+    void* cdo_kml = mem.MakeObject(prof, cls_kml, nullptr, "Default__KismetMaterialLibrary", 0x60);
+    void* cdo_gps = mem.MakeObject(prof, cls_gps, nullptr, "Default__GameplayStatics", 0x60);
+    void* pkg_ns = mem.MakeObject(prof, ctx.cls_pkg, nullptr, "/Game/Effect/Niagara/Scene/NS_FallingLeaves", 0x60);
+    void* pkg_mat = mem.MakeObject(prof, ctx.cls_pkg, nullptr, "/Game/Effect/Materials/MI_FX_Petal_Master", 0x60);
+    void* pkg_td = mem.MakeObject(prof, ctx.cls_pkg, nullptr, "/Game/Mods/Rosy/T_Petal_D", 0x60);
+    void* pkg_tm = mem.MakeObject(prof, ctx.cls_pkg, nullptr, "/Game/Mods/Rosy/T_Petal_M", 0x60);
+    void* pkg_sm = mem.MakeObject(prof, ctx.cls_pkg, nullptr, "/Game/Effect/Mesh/SM_FX_Petal_0100", 0x60);
+
+    ctx.orig_effect_type = mem.MakeObject(prof, ctx.cls_effect_type, pkg_ns, "ET_SceneLeaves", 0x60);
+    ctx.orig_mat = mem.MakeObject(prof, ctx.cls_mid, pkg_mat, "MI_FX_Petal_Master", 0x60);
+    void* tex_d = mem.MakeObject(prof, cls_tex, pkg_td, "T_Petal_D", 0x60);
+    void* tex_m = mem.MakeObject(prof, cls_tex, pkg_tm, "T_Petal_M", 0x60);
+    void* sm_petal = mem.MakeObject(prof, cls_sm, pkg_sm, "SM_FX_Petal_0100", 0x60);
+
+    void* orig_sys = mem.MakeObject(prof, ctx.cls_ns, pkg_ns, "NS_FallingLeaves", 0x100);
+    FakeUe54Memory::Put<void*>(orig_sys, prof.uobj_vtable, ctx.vtable_ns);
+    FakeUe54Memory::Put<void*>(orig_sys, 0x40, ctx.orig_effect_type);
+    FakeUe54Memory::Put<int32_t>(orig_sys, 0x48, 4);
+    FakeUe54Memory::Put<uint8_t>(orig_sys, 0x60, 0u);
+    FakeUe54Memory::Put<uint8_t>(orig_sys, 0x61, 1u);
+    FakeUe54Memory::Put<uint8_t>(orig_sys, 0x62, 1u);
+    void* orig_em = mem.MakeObject(prof, ctx.cls_em, orig_sys, "NE_Leaves_Orig", 0xC0);
+    void* orig_sr = mem.MakeObject(prof, ctx.cls_sprite_r, orig_em, "SpriteRenderer_Orig", 0x100);
+    FakeUe54Memory::Put<uint8_t>(orig_sr, 0x40, 1u);
+    FakeUe54Memory::Put<void*>(orig_sr, 0x48, ctx.orig_mat);
+    const double orig_si[2] = {3.0, 3.0};
+    std::memcpy(static_cast<uint8_t*>(orig_sr) + 0x50, orig_si, sizeof(orig_si));
+    void** orig_rp = static_cast<void**>(mem.AllocBlob(sizeof(void*)));
+    orig_rp[0] = orig_sr;
+    uint8_t* orig_vd = static_cast<uint8_t*>(mem.AllocBlob(0x60));
+    std::memcpy(orig_vd, ctx.emitter_ver_guid, 16u);
+    FakeUe54Memory::Put<UeTArray<void*>>(orig_vd, 0x20, {orig_rp, 1, 1});
+    FakeUe54Memory::Put<UeTArray<uint8_t>>(orig_em, 0x40, {orig_vd, 1, 1});
+    uint8_t* orig_eh = static_cast<uint8_t*>(mem.AllocBlob(0x30));
+    FakeUe54Memory::Put<void*>(orig_eh, 0x00, orig_em);
+    std::memcpy(orig_eh + 0x08, ctx.emitter_ver_guid, 16u);
+    FakeUe54Memory::Put<UeTArray<uint8_t>>(orig_sys, 0x80, {orig_eh, 1, 1});
+
+    void* hero_actor = mem.MakeObject(prof, cls_actor, nullptr, "BP_RosyActor_0", 0x80);
+    void* hero_comp = mem.MakeObject(prof, cls_sk_comp, hero_actor, "SK_Rosy_Body", 0x80);
+    void* hero_comp2 = mem.MakeObject(prof, cls_sk_comp, hero_actor, "SK_Rosy_Body_Clone", 0x80);
+
+    for (void* o : {cls_cls, ctx.cls_pkg, ctx.cls_ns, ctx.cls_em, ctx.cls_sprite_r, ctx.cls_mesh_r,
+                    ctx.cls_nc, ctx.cls_mid, ctx.cls_effect_type, ctx.cls_script, ctx.cls_di_curve,
+                    cls_actor, cls_sk_comp, cls_kml, cls_gps, cls_sm, cls_tex, st_eh, st_vne, st_vned,
+                    st_nav, st_mrmp, st_mmo, st_upb, st_nvar, st_tdh, st_esp, st_rdi, st_rc, st_rck,
+                    cdo_kml, cdo_gps, pkg_ns, pkg_mat, pkg_td, pkg_tm, pkg_sm,
+                    ctx.orig_effect_type, ctx.orig_mat, tex_d, tex_m, sm_petal, orig_sys, orig_em,
+                    orig_sr, hero_actor, hero_comp, hero_comp2}) {
+        NiagaraTestRegObj(&ctx, o);
+    }
+    mem.RegisterReflectionMetadataInGObjects(prof, gobj_array, 256, &next_idx);
+    bridge.CacheMaterialLibrary(cdo_kml);
+    g_niagara_ov_ctx = &ctx;
+
+    // Bind via SpfStateStore + SpfUeRuntime -> triggers Scheme 1 (both 3D Mesh AND Sprite!)
+    SpfStateStore store;
+    store.PublishGeneration({prog});
+    SpfUeRuntime rt;
+    rt.SetBackend(&bridge);
+    ExprEvalContext env;
+    const UeComponentHandle hc1 = reinterpret_cast<UeComponentHandle>(hero_comp);
+    bridge.RegisterTrackedComponent(hc1);
+    Check(rt.OnComponentMeshBound(hc1, "/Game/Hero/SK_Rosy_Body", "SK_Rosy_Body",
+                                  EntitySource::World, false, false, store, env),
+          "niagara_ov_scheme1_rosy_binds");
+
+    // AttachSkirtPetalsHidden has visible=0 -> lazy-spawn MUST skip cloning/spawning it (only 2 visible cloned)!
+    Check(ctx.create_pkg_calls == 2 && ctx.load_pkg_calls == 2 && ctx.cloned_systems.size() == 2u,
+          "niagara_ov_scheme1_cloned_only_visible_attachments_lazy_spawn");
+    // Verify niagara.curve_scale.WindForce=0.25 scaled ShaderLUT + RichCurve Keys ONCE (no double-scaling across GPU+Spawn scripts!)
+    if (ctx.cloned_curve_dis.size() >= 2u) {
+        const auto lut_short = FakeUe54Memory::Read<UeTArray<float>>(ctx.cloned_curve_dis[0], 0x40);
+        const auto keys_short = FakeUe54Memory::Read<UeTArray<uint8_t>>(ctx.cloned_curve_dis[0], 0x60);
+        const auto lut_long = FakeUe54Memory::Read<UeTArray<float>>(ctx.cloned_curve_dis[1], 0x40);
+        Check(lut_short.num == 4 &&
+                  std::fabs(lut_short.data[0] - 0.5f) < 1e-4f &&
+                  std::fabs(lut_short.data[3] - 2.0f) < 1e-4f &&
+                  std::fabs(FakeUe54Memory::Read<float>(keys_short.data + 0x00, 0x04) - 2.5f) < 1e-4f &&
+                  std::fabs(FakeUe54Memory::Read<float>(keys_short.data + 0x10, 0x04) - 5.0f) < 1e-4f &&
+                  std::fabs(lut_long.data[0] - 2.0f) < 1e-4f,
+              "niagara_ov_curve_scale_multiplies_shader_lut_and_keys_once_isolated");
+    }
+    Check(ctx.sys_post_load_calls == 2 && ctx.sys_post_load_saw_fl_zero == 2 && ctx.mesh_r_post_load_calls == 1,
+          "niagara_ov_scheme1_cleared_bfullyloaded_and_invoked_postload");
+    if (ctx.cloned_systems.size() < 2u || ctx.created_mids.size() < 2u) {
+        std::printf("  [DIAG] create_pkg=%d load_pkg=%d cloned=%zu mids=%zu spawn_obj=%d sys_pl=%d mr_pl=%d\n",
+                    ctx.create_pkg_calls, ctx.load_pkg_calls, ctx.cloned_systems.size(),
+                    ctx.created_mids.size(), ctx.spawn_obj_calls, ctx.sys_post_load_calls, ctx.mesh_r_post_load_calls);
+        for (void* p : ctx.alloc_ptrs) std::free(p);
+        g_niagara_ov_ctx = nullptr;
+        return;
+    }
+
+    // Verify original official NS_FallingLeaves is 100% UNTOUCHED!
+    double orig_si_after[2]{};
+    std::memcpy(orig_si_after, static_cast<const uint8_t*>(orig_sr) + 0x50, sizeof(orig_si_after));
+    Check(FakeUe54Memory::Read<void*>(orig_sys, 0x40) == ctx.orig_effect_type &&
+              FakeUe54Memory::Read<int32_t>(orig_sys, 0x48) == 4 &&
+              FakeUe54Memory::Read<void*>(orig_sr, 0x48) == ctx.orig_mat &&
+              std::fabs(orig_si_after[0] - 3.0) < 1e-4,
+          "niagara_ov_scheme1_original_asset_completely_untouched");
+
+    // Verify Attachment 0 (AttachSkirtPetalsShort — 3D Mesh Upgrade)
+    void* cs_short = ctx.cloned_systems[0];
+    void* cs_long = ctx.cloned_systems[1];
+    Check(FakeUe54Memory::Read<void*>(cs_short, 0x40) == nullptr &&
+              FakeUe54Memory::Read<int32_t>(cs_short, 0x48) == 0,
+          "niagara_ov_short_cleared_effect_type_and_pool_prime");
+    const auto eh_short = FakeUe54Memory::Read<UeTArray<uint8_t>>(cs_short, 0x80);
+    void* em_short = FakeUe54Memory::Read<void*>(eh_short.data, 0x00);
+    const auto vd_short = FakeUe54Memory::Read<UeTArray<uint8_t>>(em_short, 0x40);
+    const auto rp_short = FakeUe54Memory::Read<UeTArray<void*>>(vd_short.data, 0x20);
+    Check(rp_short.num == 2, "niagara_ov_short_kept_sprite_renderer_and_appended_mesh_renderer");
+    void* sr_short = rp_short.data[0];
+    void* mr_short = rp_short.data[1];
+    double sr_short_si[2]{};
+    std::memcpy(sr_short_si, static_cast<const uint8_t*>(sr_short) + 0x50, sizeof(sr_short_si));
+    Check(FakeUe54Memory::Read<uint8_t>(sr_short, 0x40) == 0u &&
+              std::fabs(sr_short_si[0] - 2.0) < 1e-4 && std::fabs(sr_short_si[1] - 2.0) < 1e-4,
+          "niagara_ov_short_sprite_disabled_and_subimage_synced");
+    const auto meshes_arr = FakeUe54Memory::Read<UeTArray<uint8_t>>(mr_short, 0x60);
+    Check(meshes_arr.num == 3 &&
+              FakeUe54Memory::Read<void*>(meshes_arr.data + 0x00, 0x00) == sm_petal &&
+              FakeUe54Memory::Read<void*>(meshes_arr.data + 0x30, 0x00) == sm_petal &&
+              FakeUe54Memory::Read<void*>(meshes_arr.data + 0x60, 0x00) == sm_petal &&
+              std::fabs(FakeUe54Memory::Read<float>(meshes_arr.data + 0x60, 0x08) - 1.0f) < 1e-4f &&
+              std::fabs(FakeUe54Memory::Read<double>(meshes_arr.data + 0x00, 0x10) - 0.72) < 1e-3 &&
+              std::fabs(FakeUe54Memory::Read<double>(meshes_arr.data + 0x30, 0x10) - 0.90) < 1e-3 &&
+              std::fabs(FakeUe54Memory::Read<double>(meshes_arr.data + 0x60, 0x10) - 1.08) < 1e-3,
+          "niagara_ov_short_mesh_renderer_3_scales_and_cloned_defaults");
+    const auto om_arr = FakeUe54Memory::Read<UeTArray<uint8_t>>(mr_short, 0x80);
+    const uint8_t mr_bits = FakeUe54Memory::Read<uint8_t>(mr_short, 0x74);
+    double mr_si[2]{};
+    std::memcpy(mr_si, static_cast<const uint8_t*>(mr_short) + 0x90, sizeof(mr_si));
+    Check(om_arr.num == 1 && FakeUe54Memory::Read<void*>(om_arr.data, 0x00) == ctx.created_mids[0] &&
+              FakeUe54Memory::Read<int32_t>(om_arr.data, 0x10) == -1 &&
+              (mr_bits & 0x01u) == 0x01u && (mr_bits & 0x02u) == 0u &&
+              std::fabs(mr_si[0] - 2.0) < 1e-4 &&
+              std::memcmp(static_cast<const uint8_t*>(mr_short) + 0x48, ctx.emitter_ver_guid, 16u) == 0,
+          "niagara_ov_short_override_mat_subimage_cast_shadows_and_outer_ver_guid");
+
+    // Verify Attachment 1 (AttachSkirtPetalsLong — Sprite Override) + MID textures/scalars/colors!
+    const auto eh_long = FakeUe54Memory::Read<UeTArray<uint8_t>>(cs_long, 0x80);
+    void* em_long = FakeUe54Memory::Read<void*>(eh_long.data, 0x00);
+    const auto vd_long = FakeUe54Memory::Read<UeTArray<uint8_t>>(em_long, 0x40);
+    const auto rp_long = FakeUe54Memory::Read<UeTArray<void*>>(vd_long.data, 0x20);
+    void* sr_long = rp_long.data[0];
+    double sr_long_si[2]{};
+    std::memcpy(sr_long_si, static_cast<const uint8_t*>(sr_long) + 0x50, sizeof(sr_long_si));
+    Check(rp_long.num == 1 && FakeUe54Memory::Read<void*>(sr_long, 0x48) == ctx.created_mids[1] &&
+              std::fabs(sr_long_si[0] - 2.0) < 1e-4,
+          "niagara_ov_long_sprite_mid_and_subimage_applied");
+    Check(ctx.mid_textures[ctx.created_mids[0]]["BaseColor"] == tex_d &&
+              ctx.mid_textures[ctx.created_mids[0]]["Mask"] == tex_m &&
+              std::fabs(ctx.mid_scalars[ctx.created_mids[0]]["Emissive"] - 1.6f) < 1e-4f &&
+              std::fabs(ctx.mid_colors[ctx.created_mids[0]]["Tint"][1] - 0.2f) < 1e-4f &&
+              std::fabs(ctx.mid_scalars[ctx.created_mids[1]]["Emissive"] - 0.8f) < 1e-4f,
+          "niagara_ov_mid_textures_and_initial_dynamic_scalars_colors_applied");
+
+    // Live slider update propagates immediately to MID scalars via SetNiagaraMidScalarParam!
+    std::vector<RuntimeCommand> slider_cmds;
+    Check(store.SetParameterValue("RosyPetalTest", glow_idx, 1.5, EventSource::Panel, env, slider_cmds),
+          "niagara_ov_set_slider_param_ok");
+    rt.ApplyCommands(slider_cmds, store, env);
+    Check(std::fabs(ctx.mid_scalars[ctx.created_mids[0]]["Emissive"] - 3.0f) < 1e-4f &&
+              std::fabs(ctx.mid_scalars[ctx.created_mids[1]]["Emissive"] - 1.5f) < 1e-4f,
+          "niagara_ov_live_slider_updates_mid_scalars");
+
+    // Cache hit: binding a 2nd Rosy component MUST reuse cached cloned systems (0 extra LoadPackage calls!)
+    const UeComponentHandle hc2 = reinterpret_cast<UeComponentHandle>(hero_comp2);
+    bridge.RegisterTrackedComponent(hc2);
+    rt.OnComponentMeshBound(hc2, "/Game/Hero/SK_Rosy_Body", "SK_Rosy_Body",
+                            EntitySource::World, false, false, store, env);
+    Check(ctx.load_pkg_calls == 2 && ctx.create_mid_calls == 2,
+          "niagara_ov_cache_hit_skips_duplicate_load_package");
+
+    // RootSet pinning + Diagnostics + F10 reload cleanup
+    auto is_root_pinned = [&](void* o) -> bool {
+        const int32_t idx = FakeUe54Memory::Read<int32_t>(o, prof.uobj_internal_index);
+        const uint8_t* item = static_cast<const uint8_t*>(chunk0) + static_cast<size_t>(idx) * prof.fuobject_item_size;
+        return (FakeUe54Memory::Read<uint32_t>(item, prof.fuobject_item_flags) & Ue54OffsetsProfile::kInternalRootSetFlag) != 0u;
+    };
+    Check(is_root_pinned(cs_short) && is_root_pinned(ctx.created_mids[0]) && is_root_pinned(ctx.cloned_pkgs[0]),
+          "niagara_ov_cloned_pkg_sys_mid_rootset_pinned");
+    const std::string diag = bridge.BuildUpdateResilienceDiagnostics();
+    Check(diag.find("NiagaraTemplate: cached=2 bound_mids=4 post_load=vt[25] create_pkg=1 load_pkg=1 realloc=1") != std::string::npos,
+          "niagara_ov_diagnostics_reports_symbols_and_cache");
+
+    rt.DestroyAllNiagaraAttachments();
+    bridge.ClearNiagaraTemplateCache(true);
+    Check(!is_root_pinned(cs_short) && !is_root_pinned(ctx.created_mids[0]) && !is_root_pinned(ctx.cloned_pkgs[0]) &&
+              ctx.destroy_comp_calls == 4,
+          "niagara_ov_f10_reload_destroys_components_and_unpins_rootset");
+
+    // 2b) Crash-proof rollback guard: if PostLoad fails to flip bFullyLoaded back to 1 (uncached MeshRenderer!),
+    //     bridge MUST roll back MeshRenderer cleanly and re-enable SpriteRenderer with CreatedMID!
+    {
+        auto noop_post_load = +[](void*) {};
+        void* prev_pl = ctx.vtable_ns[prof.vtable_post_load];
+        ctx.vtable_ns[prof.vtable_post_load] = reinterpret_cast<void*>(noop_post_load);
+        const size_t before_cs = ctx.cloned_systems.size();
+        const UeComponentHandle nc_rb = bridge.SpawnAndAttachNiagaraEx(hc1, "RosyPetalTest", a_short);
+        Check(nc_rb != 0 && ctx.cloned_systems.size() == before_cs + 1u,
+              "niagara_ov_rollback_guard_spawns_safely");
+        if (ctx.cloned_systems.size() > before_cs) {
+            void* cs_rb = ctx.cloned_systems.back();
+            const auto eh_rb = FakeUe54Memory::Read<UeTArray<uint8_t>>(cs_rb, 0x80);
+            void* em_rb = FakeUe54Memory::Read<void*>(eh_rb.data, 0x00);
+            const auto vd_rb = FakeUe54Memory::Read<UeTArray<uint8_t>>(em_rb, 0x40);
+            const auto rp_rb = FakeUe54Memory::Read<UeTArray<void*>>(vd_rb.data, 0x20);
+            void* sr_rb = rp_rb.data[0];
+            Check(rp_rb.num == 1 && FakeUe54Memory::Read<uint8_t>(sr_rb, 0x40) == 1u &&
+                      FakeUe54Memory::Read<void*>(sr_rb, 0x48) == ctx.created_mids.back(),
+                  "niagara_ov_rollback_guard_pops_uncached_mesh_and_restores_sprite_with_mid");
+        }
+        bridge.ClearNiagaraTemplateCache(true);
+        ctx.vtable_ns[prof.vtable_post_load] = prev_pl;
+    }
+
+    // 3) Scheme 2 Automatic Fallback (no CreatePackage / LoadPackage): binds MaterialUserParamBinding + SetVariableMaterial!
+    Ue54SymbolTable syms_s2 = syms;
+    syms_s2.create_package = nullptr;
+    syms_s2.load_package = nullptr;
+    SpfUe54LiveBridge bridge_s2;
+    bridge_s2.Configure(prof, syms_s2);
+    bridge_s2.CacheMaterialLibrary(cdo_kml);
+    ctx.refl = &bridge_s2.Reflection();
+    ctx.set_var_mat_calls = 0;
+    const UeComponentHandle nc_s2 = bridge_s2.SpawnAndAttachNiagaraEx(hc1, "RosyPetalTest", a_long);
+    const UeFName bound_fn = FakeUe54Memory::Read<UeFName>(orig_sr, 0x60);
+    Check(nc_s2 != 0 && ctx.set_var_mat_calls == 1 &&
+              EqualsIgnoreCase(ctx.last_set_var_mat_name, "User.SpfMat0") &&
+              ctx.last_set_var_mat_ptr == ctx.created_mids.back() &&
+              EqualsIgnoreCase(bridge_s2.Reflection().ResolveFName(bound_fn), "User.SpfMat0"),
+          "niagara_ov_scheme2_fallback_binds_user_param_and_pushes_mid");
+    bridge_s2.ClearNiagaraTemplateCache(true);
+
+    for (void* p : ctx.alloc_ptrs) std::free(p);
+    g_niagara_ov_ctx = nullptr;
+}
+
+void TestNiagaraGroundTraceSchemeB() {
+    const std::string ini_text = R"(
+[Mod]
+id=RosyGroundTrace
+name=Rosy Ground Trace Test
+
+[Target]
+mesh_names=SK_Rosy_Body
+
+[ParameterShow]
+variable=$show
+type=bool
+default=0
+
+[ParameterUlt]
+variable=$ult
+type=bool
+default=0
+
+[AttachSkirtPetals]
+niagara=/Game/SPF/Rosy/VFX/NS_Rosy_SkirtPetals.NS_Rosy_SkirtPetals
+mount_bone=root
+offset=0,0,0
+visible=$show > 0.5
+niagara.ground_trace=true
+niagara.ground_trace_offset=0.0, ($ult > 0.5) ? -56.0 : -25.0, ($ult > 0.5) ? 35.0 : 65.0
+niagara.ground_trace_dist=500.0
+niagara.ground_trace_interval=0.05
+)";
+
+    IniDocument doc;
+    Check(ParseIniText(ini_text, "rosy_gt.ini", doc), "gt_parse_ini");
+    ModProgram prog;
+    Check(CompileModProgramFromIni(doc, "RosyGroundTrace", prog) && prog.attachments.size() == 1u,
+          "gt_compile_program");
+    const auto& at = prog.attachments[0];
+    Check(at.niagara_ground_trace.enabled && at.niagara_ground_trace.has_offset_expr &&
+              std::fabs(at.niagara_ground_trace.max_dist - 500.0f) < 1e-3f &&
+              std::fabs(at.niagara_ground_trace.interval - 0.05f) < 1e-4f &&
+              at.niagara_scalars.empty(),
+          "gt_decl_fields_parsed_not_as_scalar_params");
+
+    const int show_idx = prog.FindVar("$show");
+    const int ult_idx = prog.FindVar("$ult");
+    Check(show_idx >= 0 && ult_idx >= 0 &&
+              (prog.var_to_dirty_domains[static_cast<size_t>(ult_idx)] & kDomAttachments) != 0u,
+          "gt_offset_expr_wired_into_attachments_dag");
+
+    struct MockGtBackend : IUeEngineBackend {
+        int spawn_calls = 0;
+        int trace_calls = 0;
+        int set_scalar_calls = 0;
+        int set_vec_calls = 0;
+        int vis_true_calls = 0;
+        int vis_false_calls = 0;
+        int destroy_calls = 0;
+        bool trace_before_first_vis_true = false;
+        std::array<float, 3> last_trace_offset{0.0f, 0.0f, 0.0f};
+        float last_trace_dist = 0.0f;
+        NiagaraGroundTraceResult next_result{true, true, -12.5f, {0.0f, 0.0f, 1.0f}};
+        std::unordered_map<std::string, float> pushed_scalars;
+        std::unordered_map<std::string, std::array<float, 3>> pushed_vecs;
+
+        bool IsComponentAlive(UeComponentHandle) const override { return true; }
+        void SetMaterialSectionVisible(UeComponentHandle, int, int, bool) override {}
+        void SetMorphTargetWeight(UeComponentHandle, const std::string&, float) override {}
+        void SetMaterialScalarParam(UeComponentHandle, int, const std::string&, float) override {}
+        UeComponentHandle SpawnAndAttachMesh(UeComponentHandle, const std::string&, const std::string&, bool,
+                                             const std::array<float, 9>&, const std::string&, const std::string&) override { return 0; }
+        void SetAttachmentVisible(UeComponentHandle, bool) override {}
+        void DestroyAttachment(UeComponentHandle) override {}
+        void PlayAnimationAsset(UeComponentHandle, const std::string&, AnimPlayMode, bool, float) override {}
+        void StopAnimationAsset(UeComponentHandle, const std::string&) override {}
+        UeAnimInstanceHandle CreateSecondaryAnimInstance(UeComponentHandle, const std::string&) override { return 0; }
+        void DestroySecondaryAnimInstance(UeComponentHandle, UeAnimInstanceHandle) override {}
+        void ResetSecondaryDynamics(UeAnimInstanceHandle) override {}
+
+        UeComponentHandle SpawnAndAttachNiagaraEx(UeComponentHandle, const std::string&, const AttachmentDecl&) override {
+            ++spawn_calls;
+            return static_cast<UeComponentHandle>(0x9000u + static_cast<uintptr_t>(spawn_calls));
+        }
+        void SetNiagaraVisible(UeComponentHandle, bool visible) override {
+            if (visible) {
+                if (vis_true_calls == 0 && trace_calls > 0) trace_before_first_vis_true = true;
+                ++vis_true_calls;
+            } else {
+                ++vis_false_calls;
+            }
+        }
+        void SetNiagaraScalarParam(UeComponentHandle, const std::string& p, float v) override {
+            ++set_scalar_calls;
+            pushed_scalars[p] = v;
+        }
+        void SetNiagaraVectorParam(UeComponentHandle, const std::string& p, float x, float y, float z) override {
+            ++set_vec_calls;
+            pushed_vecs[p] = {x, y, z};
+        }
+        void DestroyNiagara(UeComponentHandle) override { ++destroy_calls; }
+        bool TraceNiagaraGround(UeComponentHandle, UeComponentHandle,
+                                const std::array<float, 3>& local_offset, float max_dist,
+                                NiagaraGroundTraceResult& out_result) override {
+            ++trace_calls;
+            last_trace_offset = local_offset;
+            last_trace_dist = max_dist;
+            out_result = next_result;
+            return true;
+        }
+    } backend;
+
+    SpfStateStore store;
+    store.PublishGeneration({prog});
+    SpfUeRuntime rt;
+    rt.SetBackend(&backend);
+    ExprEvalContext env;
+    const UeComponentHandle comp = 0x5001u;
+
+    // 1) Lazy-spawn while hidden: 0 spawns, 0 traces, HasActiveNiagaraGroundTraces() == false
+    rt.OnComponentMeshBound(comp, "/Game/Hero/SK_Rosy_Body", "SK_Rosy_Body",
+                            EntitySource::World, false, false, store, env);
+    rt.StepNiagaraGroundTraces(0.1);
+    Check(backend.spawn_calls == 0 && backend.trace_calls == 0 && !rt.HasActiveNiagaraGroundTraces(),
+          "gt_lazy_spawn_zero_traces_while_hidden");
+
+    // 2) Turn visible: spawns, traces immediately BEFORE SetNiagaraVisible(true), pushes all 3 User params!
+    std::vector<RuntimeCommand> cmds;
+    store.SetParameterValue("RosyGroundTrace", show_idx, 1.0, EventSource::Panel, env, cmds);
+    rt.ApplyCommands(cmds, store, env);
+    Check(backend.spawn_calls == 1 && backend.trace_calls == 1 && backend.trace_before_first_vis_true &&
+              rt.HasActiveNiagaraGroundTraces() &&
+              std::fabs(backend.last_trace_offset[1] - (-25.0f)) < 1e-3f &&
+              std::fabs(backend.last_trace_offset[2] - 65.0f) < 1e-3f &&
+              std::fabs(backend.pushed_scalars["User.SpfHasGround"] - 1.0f) < 1e-4f &&
+              std::fabs(backend.pushed_scalars["User.SpfGroundOffsetZ"] - (-12.5f)) < 1e-4f &&
+              std::fabs(backend.pushed_vecs["User.SpfGroundNormal"][2] - 1.0f) < 1e-4f,
+          "gt_initial_trace_runs_before_activate_and_pushes_params");
+
+    // 3) Interval gating (0.02s < 0.05s => 0 traces) & 0.25cm deadband dedup when standing still!
+    const int sc_before = backend.set_scalar_calls;
+    const int vc_before = backend.set_vec_calls;
+    rt.StepNiagaraGroundTraces(0.02);
+    Check(backend.trace_calls == 1, "gt_interval_skips_early_tick");
+    backend.next_result.ground_offset_z = -12.6f; // delta 0.10cm <= 0.25cm deadband
+    rt.StepNiagaraGroundTraces(0.035);
+    Check(backend.trace_calls == 2 && backend.set_scalar_calls == sc_before && backend.set_vec_calls == vc_before,
+          "gt_deadband_dedup_skips_redundant_pushes");
+
+    // 4) Step onto stairs/slope -> pushes new OffsetZ + Normal
+    backend.next_result = {true, true, -18.0f, {0.1f, 0.0f, 0.994987f}};
+    rt.StepNiagaraGroundTraces(0.05);
+    Check(backend.trace_calls == 3 &&
+              std::fabs(backend.pushed_scalars["User.SpfGroundOffsetZ"] - (-18.0f)) < 1e-4f &&
+              std::fabs(backend.pushed_vecs["User.SpfGroundNormal"][0] - 0.1f) < 1e-4f,
+          "gt_slope_update_pushes_offset_and_normal");
+
+    // 5) Balcony / cliff edge (no ground hit) -> pushes User.SpfHasGround = 0.0!
+    backend.next_result = {true, false, 0.0f, {0.0f, 0.0f, 1.0f}};
+    rt.StepNiagaraGroundTraces(0.05);
+    Check(backend.trace_calls == 4 && std::fabs(backend.pushed_scalars["User.SpfHasGround"] - 0.0f) < 1e-4f,
+          "gt_cliff_miss_sets_has_ground_zero");
+
+    // 6) Dynamic offset switch ($ult=1: short skirt -> long skirt) immediately updates offset & re-traces!
+    cmds.clear();
+    backend.next_result = {true, true, -2.0f, {0.0f, 0.0f, 1.0f}};
+    store.SetParameterValue("RosyGroundTrace", ult_idx, 1.0, EventSource::Panel, env, cmds);
+    rt.ApplyCommands(cmds, store, env);
+    Check(backend.trace_calls == 5 &&
+              std::fabs(backend.last_trace_offset[1] - (-56.0f)) < 1e-3f &&
+              std::fabs(backend.last_trace_offset[2] - 35.0f) < 1e-3f &&
+              std::fabs(backend.pushed_scalars["User.SpfHasGround"] - 1.0f) < 1e-4f,
+          "gt_ult_switch_updates_dynamic_offset_and_retraces");
+
+    // 7) Hide attachment -> HasActiveNiagaraGroundTraces() == false, 0 traces
+    cmds.clear();
+    store.SetParameterValue("RosyGroundTrace", show_idx, 0.0, EventSource::Panel, env, cmds);
+    rt.ApplyCommands(cmds, store, env);
+    rt.StepNiagaraGroundTraces(0.2);
+    Check(!rt.HasActiveNiagaraGroundTraces() && backend.trace_calls == 5,
+          "gt_hidden_attachment_disables_ground_trace_tick");
+}
+
+void TestBatch1ArchitectureFixes() {
+    const std::string char_ini = R"(
+[Mod]
+id=HeroModA
+name=Hero Mod A
+
+[Target]
+mesh_names=SK_Hero_A
+
+[ParameterGlow]
+variable=$glow
+type=float
+default=1.0
+min=0.0
+max=2.0
+
+[MaterialOverrideSlot1]
+slot=1
+scalar.Tint=$glow
+
+[AttachPetals]
+niagara=/Game/FX/NS_Petals.NS_Petals
+mount_bone=root
+visible=1
+niagara.ground_trace=true
+
+[PhysicsLayerMain]
+ppabp=/Game/Phys/ABP_HeroA_PP.ABP_HeroA_PP_C
+when=1
+)";
+    const std::string global_mat_ini = R"(
+[Mod]
+id=GlobalMatMod
+name=Global Mat Mod
+kind=logic
+
+[ParameterOn]
+variable=$on
+type=bool
+default=1
+
+[MaterialOverrideGlobalSlot1]
+scope=global
+slot=1
+when=$on > 0.5
+scalar.Roughness=0.25
+)";
+    const std::string hero_b_ini = R"(
+[Mod]
+id=HeroModB
+name=Hero Mod B
+
+[Target]
+mesh_names=SK_Hero_B
+
+[SectionDummy]
+section=0
+visible=1
+)";
+
+    IniDocument d1, d2, d3;
+    ModProgram p1, p2, p3;
+    Check(ParseIniText(char_ini, "a.ini", d1) && CompileModProgramFromIni(d1, "HeroModA", p1) &&
+              ParseIniText(global_mat_ini, "g.ini", d2) && CompileModProgramFromIni(d2, "GlobalMatMod", p2) &&
+              ParseIniText(hero_b_ini, "b.ini", d3) && CompileModProgramFromIni(d3, "HeroModB", p3),
+          "b1_compile_fixtures");
+
+    struct MockBatch1Backend : IUeEngineBackend {
+        std::unordered_map<int, std::unordered_map<std::string, float>> live_mat_scalars;
+        int restore_slot_calls = 0;
+        std::vector<int> restored_slots;
+        int niagara_vis_true = 0;
+        int niagara_vis_false = 0;
+        int destroy_niagara_calls = 0;
+        int destroy_ppabp_calls = 0;
+        int antifade_invalidate_calls = 0;
+        int mpc_scalar_calls = 0;
+        UeComponentHandle next_child = 0x7000u;
+
+        bool IsComponentAlive(UeComponentHandle) const override { return true; }
+        void SetMaterialSectionVisible(UeComponentHandle, int, int, bool) override {}
+        void SetMorphTargetWeight(UeComponentHandle, const std::string&, float) override {}
+        void SetMaterialScalarParam(UeComponentHandle, int slot, const std::string& p, float v) override {
+            live_mat_scalars[slot][p] = v;
+        }
+        bool RestoreMaterialSlot(UeComponentHandle, int slot) override {
+            ++restore_slot_calls;
+            restored_slots.push_back(slot);
+            live_mat_scalars.erase(slot);
+            return true;
+        }
+        UeComponentHandle SpawnAndAttachMesh(UeComponentHandle, const std::string&, const std::string&, bool,
+                                             const std::array<float, 9>&, const std::string&, const std::string&) override { return 0; }
+        void SetAttachmentVisible(UeComponentHandle, bool) override {}
+        void DestroyAttachment(UeComponentHandle) override {}
+        UeComponentHandle SpawnAndAttachNiagaraEx(UeComponentHandle, const std::string&, const AttachmentDecl&) override {
+            return ++next_child;
+        }
+        void SetNiagaraVisible(UeComponentHandle, bool v) override {
+            if (v) ++niagara_vis_true;
+            else ++niagara_vis_false;
+        }
+        void DestroyNiagara(UeComponentHandle) override { ++destroy_niagara_calls; }
+        void PlayAnimationAsset(UeComponentHandle, const std::string&, AnimPlayMode, bool, float) override {}
+        void StopAnimationAsset(UeComponentHandle, const std::string&) override {}
+        UeAnimInstanceHandle CreateSecondaryAnimInstance(UeComponentHandle, const std::string&) override { return 0xAA01u; }
+        void DestroySecondaryAnimInstance(UeComponentHandle, UeAnimInstanceHandle) override { ++destroy_ppabp_calls; }
+        void ResetSecondaryDynamics(UeAnimInstanceHandle) override {}
+        void InvalidateAntiFadeMpcCache() override { ++antifade_invalidate_calls; }
+        bool SetMpcScalarParam(const std::string&, const std::string&, float) override {
+            ++mpc_scalar_calls;
+            return true;
+        }
+    } backend;
+
+    SpfStateStore store;
+    store.PublishGeneration({p1, p2, p3});
+    SpfUeRuntime rt;
+    rt.SetBackend(&backend);
+    ExprEvalContext env;
+    const UeComponentHandle comp = 0x6001u;
+
+    // 1) Bind HeroModA + GlobalMatMod on slot 1 -> toggle GlobalMatMod OFF -> ONLY CharacterMod Tint survives!
+    rt.OnComponentMeshBound(comp, "/Game/Hero/SK_Hero_A", "SK_Hero_A",
+                            EntitySource::World, false, false, store, env);
+    Check(backend.live_mat_scalars[1].count("Tint") == 1u &&
+              backend.live_mat_scalars[1].count("Roughness") == 1u,
+          "b1_both_char_and_global_mat_applied_on_slot1");
+
+    const int on_idx = p2.FindVar("$on");
+    std::vector<RuntimeCommand> cmds;
+    store.SetParameterValue("GlobalMatMod", on_idx, 0.0, EventSource::Panel, env, cmds);
+    rt.ApplyCommands(cmds, store, env);
+    Check(backend.live_mat_scalars[1].count("Tint") == 1u &&
+              backend.live_mat_scalars[1].count("Roughness") == 0u,
+          "b1_global_mat_toggle_off_does_not_stick_in_char_mod_cache");
+
+    // 2) F11 Global Pause: restores CharacterMod slot 1, hides Niagara & resets rec.visible=false;
+    //    F11 Unpause: MUST re-show Niagara attachment (niagara_vis_true increments!)
+    const int vis_true_before_pause = backend.niagara_vis_true;
+    store.SetGlobalPaused(true);
+    rt.ResyncAllComponents(store, env);
+    Check(backend.live_mat_scalars.empty() && backend.niagara_vis_false >= 1 &&
+              !rt.HasActiveNiagaraGroundTraces(),
+          "b1_f11_pause_restores_char_materials_and_hides_niagara");
+
+    store.SetGlobalPaused(false);
+    rt.ResyncAllComponents(store, env);
+    Check(backend.niagara_vis_true == vis_true_before_pause + 1 &&
+              backend.live_mat_scalars[1].count("Tint") == 1u &&
+              rt.HasActiveNiagaraGroundTraces(),
+          "b1_f11_unpause_reshows_niagara_and_restores_ground_trace");
+
+    // Mount primary author PPABP via VerifyAndHealLatePhysics so pooled swap cleanup can be verified too
+    rt.VerifyAndHealLatePhysics(store, env);
+
+    // 3) Pooled mesh swap (HeroModA -> HeroModB on same comp inside lifecycle hook):
+    //    Old Niagara attachment & PPABP are deferred and cleanly destroyed/restored on DrainDeferredLifecycleCleanups()!
+    rt.OnComponentMeshBound(comp, "/Game/Hero/SK_Hero_B", "SK_Hero_B",
+                            EntitySource::World, false, false, store, env);
+    Check(rt.HasDeferredLifecycleCleanups() && backend.destroy_niagara_calls == 0 && backend.destroy_ppabp_calls == 0,
+          "b1_pooled_swap_defers_attachment_and_ppabp_cleanup");
+    rt.DrainDeferredLifecycleCleanups();
+    Check(!rt.HasDeferredLifecycleCleanups() && backend.destroy_niagara_calls == 1 && backend.destroy_ppabp_calls == 1,
+          "b1_drain_deferred_cleanups_destroys_old_niagara_and_restores_ppabp");
+
+    // 4) Anti-Dither forced reassert invalidates MPC cache before rewriting MPC scalars
+    rt.ApplyCameraAntiFade(true, false);
+    const int inv_before = backend.antifade_invalidate_calls;
+    rt.ApplyCameraAntiFade(true, true);
+    Check(backend.antifade_invalidate_calls == inv_before + 1,
+          "b1_antifade_force_reassert_invalidates_mpc_cache");
+
+    // 5) Overlay-focused global hotkeys (F10 / F11) work when focused_==false if allow_unfocused_global==true,
+    //    while mod gameplay hotkeys stay blocked!
+    SpfInputRouter router;
+    router.SetWindowFocused(false);
+    router.SetPanelOpen(true);
+    const auto r_blocked = router.OnKeyEvent(0x79, true, 0, store, env, nullptr, nullptr, false);
+    router.OnKeyEvent(0x79, false, 0, store, env, nullptr, nullptr, false);
+    const auto r_overlay_f10 = router.OnKeyEvent(0x79, true, 0, store, env, nullptr, nullptr, true);
+    router.OnKeyEvent(0x79, false, 0, store, env, nullptr, nullptr, true);
+    const auto r_overlay_f11 = router.OnKeyEvent(0x7A, true, 0, store, env, nullptr, nullptr, true);
+    Check(!r_blocked.reload_controls_requested &&
+              r_overlay_f10.reload_controls_requested &&
+              r_overlay_f11.toggle_global_pause_requested,
+          "b1_overlay_forwarded_f10_f11_pass_when_game_unfocused");
+
+    // 6) Semicolon (VK_OEM_1 / 0xBA) hotkey formats as "Semicolon" (not raw ';') and survives INI save/reload!
+    {
+        const KeyBindingSpec semi_spec = ParseKeyBinding(";");
+        Check(semi_spec.vk == 0xBAu &&
+                  semi_spec.display_name == "Semicolon",
+              "v1_semicolon_formats_without_comment_char");
+        GlobalConfig semi_cfg = GlobalConfig::Defaults();
+        semi_cfg.toggle_panel_key = semi_spec;
+        const auto tmp_semi = std::filesystem::temp_directory_path() / "spf_test_v1_semi.ini";
+        Check(SaveGlobalConfig(tmp_semi.u8string(), semi_cfg), "v1_semicolon_save_ok");
+        GlobalConfig semi_reloaded;
+        Check(LoadGlobalConfig(tmp_semi.u8string(), semi_reloaded) &&
+                  semi_reloaded.toggle_panel_key.vk == 0xBAu &&
+                  semi_reloaded.toggle_panel_key.display_name == "Semicolon",
+              "v1_semicolon_roundtrip_survives_ini_comment_parser");
+        std::error_code ec;
+        std::filesystem::remove(tmp_semi, ec);
+    }
+
+    // 7) AOB scanner skips PAGE_NOACCESS pages cleanly via VirtualQuery without crashing!
+    {
+        uint8_t* mem = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, 0x3000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (mem) {
+            // Page 0: readable noise, Page 1: PAGE_NOACCESS encrypted gap, Page 2: target signature!
+            std::memset(mem, 0x90, 0x3000u);
+            const uint8_t sig[6] = {0x48, 0x8B, 0x05, 0xDE, 0xAD, 0xBE};
+            std::memcpy(mem + 0x2040u, sig, sizeof(sig));
+            DWORD old_prot = 0;
+            VirtualProtect(mem + 0x1000u, 0x1000u, PAGE_NOACCESS, &old_prot);
+            AobPatternSpec spec;
+            spec.pattern = "48 8B 05 DE AD BE";
+            const uintptr_t hit = ScanReadOnlyAobPattern(mem, 0x3000u, spec);
+            Check(hit == reinterpret_cast<uintptr_t>(mem + 0x2040u),
+                  "v1_aob_scanner_skips_page_noaccess_without_crash");
+            VirtualProtect(mem + 0x1000u, 0x1000u, PAGE_READWRITE, &old_prot);
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
+    }
+}
+
+static int g_detour_test_hook_hits = 0;
+static int g_detour_test_orig_hits = 0;
+using DetourTestFn = int(__fastcall*)(int);
+static DetourTestFn g_detour_test_tramp = nullptr;
+
+__declspec(noinline) static int __fastcall DetourTestTargetFn(int x) {
+    // Pad with enough instructions for a 14-byte x64 absolute detour prologue.
+    volatile int acc = x + 10;
+    acc += (x * 2);
+    acc += 7;
+    ++g_detour_test_orig_hits;
+    return acc;
+}
+
+static int __fastcall DetourTestHookFn(int x) {
+    ++g_detour_test_hook_hits;
+    return g_detour_test_tramp ? (g_detour_test_tramp(x) + 1000) : -1;
+}
+
+static int g_fw_orig_exec_calls = 0;
+static void __fastcall FakeFirewallUFuncExec(void*, void*, void*) {
+    ++g_fw_orig_exec_calls;
+}
+
+void TestUe4ssGradeStabilityAndPerfHardening() {
+    // 1) InvokeWithSeh: catches hardware AVs while allowing C++ exceptions to unwind destructors cleanly!
+    {
+        uint32_t av_code = 0;
+        volatile int sink = 0;
+        const bool av_ok = ue54_internal::InvokeWithSeh([&]() {
+            volatile int* bad = reinterpret_cast<volatile int*>(0x1000ULL);
+            sink = *bad;
+        }, &av_code);
+        (void)sink;
+        Check(!av_ok && av_code == EXCEPTION_ACCESS_VIOLATION,
+              "hardening_seh_catches_hardware_av");
+
+        bool dtor_ran = false;
+        bool cpp_caught = false;
+        struct UnwindProbe {
+            bool* flag;
+            ~UnwindProbe() { *flag = true; }
+        };
+        try {
+            (void)ue54_internal::InvokeWithSeh([&]() {
+                UnwindProbe probe{&dtor_ran};
+                throw std::runtime_error("cpp_unwind_check");
+            });
+        } catch (const std::runtime_error& e) {
+            cpp_caught = (std::string(e.what()) == "cpp_unwind_check");
+        }
+        Check(cpp_caught && dtor_ran,
+              "hardening_seh_preserves_cpp_exception_raii_unwind");
+    }
+
+    // 2) SafeAtomicPatchU32Raw: CAS patches only requested bits & rejects invalid/unaligned pointers
+    {
+        alignas(4) uint32_t word = 0x12340005u;
+        uint32_t prev = 0;
+        const bool ok = ue54_internal::SafeAtomicPatchU32Raw(&word, 0x00000001u, 0x00000020u, &prev);
+        Check(ok && prev == 0x12340005u && word == 0x12340024u,
+              "hardening_atomic_patch_u32_preserves_neighbor_bits");
+        const bool bad_null = ue54_internal::SafeAtomicPatchU32Raw(nullptr, 0u, 1u);
+        const bool bad_unaligned = ue54_internal::SafeAtomicPatchU32Raw(
+            reinterpret_cast<uint8_t*>(&word) + 1u, 0u, 1u);
+        Check(!bad_null && !bad_unaligned,
+              "hardening_atomic_patch_u32_rejects_bad_ptrs");
+    }
+
+    // 3) X64Detour two-phase UnpatchTarget() -> ReleaseTrampoline()
+    {
+        g_detour_test_hook_hits = 0;
+        g_detour_test_orig_hits = 0;
+        g_detour_test_tramp = nullptr;
+        X64Detour det;
+        void* tramp = nullptr;
+        std::string err;
+        const bool installed = det.Install(
+            reinterpret_cast<void*>(&DetourTestTargetFn),
+            reinterpret_cast<void*>(&DetourTestHookFn),
+            &tramp,
+            &err);
+        Check(installed && det.IsInstalled() && tramp != nullptr, "hardening_detour_install_ok");
+        if (installed) {
+            g_detour_test_tramp = reinterpret_cast<DetourTestFn>(tramp);
+            const int r1 = DetourTestTargetFn(5);
+            Check(r1 == (5 + 10 + 10 + 7 + 1000) && g_detour_test_hook_hits == 1 && g_detour_test_orig_hits == 1,
+                  "hardening_detour_intercepts_and_chains_trampoline");
+
+            // Phase 1: UnpatchTarget restores target prologue while trampoline remains live & executable!
+            det.UnpatchTarget();
+            const int r2 = DetourTestTargetFn(5);
+            const int r_tramp = g_detour_test_tramp(5);
+            Check(r2 == 32 && r_tramp == 32 && g_detour_test_hook_hits == 1 && g_detour_test_orig_hits == 3,
+                  "hardening_detour_unpatch_target_keeps_trampoline_live_for_drain");
+
+            // Phase 2: ReleaseTrampoline releases executable slab cleanly
+            det.ReleaseTrampoline();
+            g_detour_test_tramp = nullptr;
+            Check(!det.IsInstalled() && det.Trampoline() == nullptr,
+                  "hardening_detour_release_trampoline_clean");
+        }
+    }
+
+    // 4) Hook C++ exception firewall + Non-GameThread bypass + nanosecond telemetry
+    {
+        FakeUe54Memory mem;
+        Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+        void* gobj_array = mem.AllocBlob(0x40);
+        void* chunks[1]{};
+        void* chunk0 = mem.AllocBlob(static_cast<size_t>(prof.fuobject_item_size) * 32u);
+        chunks[0] = chunk0;
+        FakeUe54Memory::Put<void*>(gobj_array, 0x00, chunks);
+        FakeUe54Memory::Put<int32_t>(gobj_array, 0x10, 32);
+        int32_t num_objs = 0;
+        auto reg_obj = [&](void* obj) {
+            uint8_t* item = static_cast<uint8_t*>(chunk0) + static_cast<size_t>(num_objs) * prof.fuobject_item_size;
+            FakeUe54Memory::Put<void*>(item, 0x00, obj);
+            FakeUe54Memory::Put<int32_t>(item, 0x08, 0);
+            FakeUe54Memory::Put<int32_t>(item, 0x10, 100 + num_objs);
+            FakeUe54Memory::Put<int32_t>(obj, prof.uobj_internal_index, num_objs);
+            ++num_objs;
+            FakeUe54Memory::Put<int32_t>(gobj_array, 0x14, num_objs);
+        };
+
+        void* cls_class = mem.MakeObject(prof, nullptr, nullptr, "Class", 0x100);
+        FakeUe54Memory::Put<void*>(cls_class, prof.uobj_class, cls_class);
+        void* cls_pc = mem.MakeObject(prof, cls_class, nullptr, "PlayerController", 0x120);
+        void* fn_restart = mem.MakeFunction(prof, cls_pc, "ClientRestart", nullptr, 0, nullptr);
+        FakeUe54Memory::Put<UeNativeFuncPtr>(fn_restart, prof.ufunc_native_ptr, &FakeFirewallUFuncExec);
+        FakeUe54Memory::Put<void*>(cls_pc, prof.ustruct_children, fn_restart);
+        void* cdo_pc = mem.MakeObject(prof, cls_pc, nullptr, "Default__PlayerController", 0x100);
+        FakeUe54Memory::Put<uint32_t>(cdo_pc, prof.uobj_flags, 0x10u);
+        void* live_pc = mem.MakeObject(prof, cls_pc, nullptr, "PlayerController_0", 0x100);
+        for (void* o : {cls_class, cls_pc, fn_restart, cdo_pc, live_pc}) reg_obj(o);
+
+        SpfUe54LiveBridge bridge;
+        Ue54SymbolTable syms{};
+        syms.gnames = &mem.name_pool;
+        syms.gobjects = gobj_array;
+        syms.process_event = reinterpret_cast<UeProcessEventFn>(static_cast<uintptr_t>(0x12340000ULL));
+        bridge.Configure(prof, syms);
+        SpfUe54ClassVTableHooker hooker;
+        Ue54DiscoveredCdos cdos{};
+        cdos.player_controller_cdo = cdo_pc;
+        SpfStateStore store;
+        SpfUeRuntime rt;
+        SpfUiOrchestrator orch;
+        GlobalConfig cfg = GlobalConfig::Defaults();
+        std::recursive_mutex rt_mu;
+        LiveBridgeContext lctx{store, rt, orch, cfg, &rt_mu};
+        int cb_hits = 0;
+        hooker.SetContextChangeCallback([&](bool) {
+            ++cb_hits;
+            throw std::runtime_error("simulated_callback_failure");
+        });
+        hooker.InstallHooksForDiscoveredCdos(cdos, &bridge, &lctx);
+
+        UeNativeFuncPtr hooked_exec = nullptr;
+        std::memcpy(&hooked_exec, static_cast<const uint8_t*>(fn_restart) + prof.ufunc_native_ptr, sizeof(hooked_exec));
+        Check(hooked_exec != nullptr && hooked_exec != &FakeFirewallUFuncExec,
+              "hardening_firewall_ufunc_hook_installed");
+
+        // 4a) On GameThread: throwing callback is caught by C++ firewall & orig UE Exec STILL runs!
+        g_fw_orig_exec_calls = 0;
+        hooker.SetGameThreadId(GetCurrentThreadId());
+        bool escaped = false;
+        try {
+            hooked_exec(live_pc, nullptr, nullptr);
+        } catch (...) {
+            escaped = true;
+        }
+        Check(!escaped && g_fw_orig_exec_calls == 1 && cb_hits == 1 && hooker.TotalHookNs() > 0,
+              "hardening_hook_cpp_firewall_contains_exception_and_runs_orig");
+
+        // 4b) Off GameThread (AsyncLoadingThread simulation): SPF callback bypassed, orig UE Exec STILL runs!
+        hooker.SetGameThreadId(GetCurrentThreadId() + 12345u);
+        hooked_exec(live_pc, nullptr, nullptr);
+        Check(g_fw_orig_exec_calls == 2 && cb_hits == 1,
+              "hardening_non_gamethread_bypasses_spf_and_chains_orig");
+
+        hooker.SetGameThreadId(0u);
+        hooker.UninstallAll();
+    }
+
+    // 5) hf=0 True-Idle Gates: unbound CharacterMod, auto+when=false, spring rest-snap, continuous+when=false MPC, dead Niagara trace
+    {
+        IniDocument d_idle;
+        Check(ParseIniText(R"(
+[Mod]
+id = IdleTestHero
+name = IdleTestHero
+
+[Target]
+mesh_names = SK_IdleHero_C_Body01
+
+[ParameterFlag]
+variable = $flag
+type = bool
+default = 0
+
+[ParameterSmile]
+variable = $smile
+type = float
+default = 0.0
+
+[AnimationAutoGated]
+auto = true
+loop = true
+duration = 1.0
+when = $flag == 1
+track.0 = $smile
+track.0.keys = 0.0:0.0, 1.0:1.0
+
+[MPCGatedMpc]
+asset = /Game/MPC_Test
+continuous = true
+when = $flag == 1
+scalar.Pulse = 1.0
+
+[AttachPetal]
+niagara = /Game/VFX/NS_Test.NS_Test
+mount_bone = root
+visible = 1
+niagara.ground_trace = true
+niagara.ground_trace_interval = 0.05
+)", "idle_test.ini", d_idle), "hardening_idle_mod_parse");
+        ModProgram prog;
+        Check(CompileModProgramFromIni(d_idle, "idle_dir", prog), "hardening_idle_mod_compile");
+
+        SpfStateStore store;
+        store.PublishGeneration({prog});
+        ExprEvalContext env;
+        std::unordered_set<std::string> empty_bound;
+        std::unordered_set<std::string> hero_bound{"IdleTestHero"};
+
+        // 5a) auto=true with when=false -> NEVER wakes 60Hz!
+        Check(!store.AnyActiveCurveAnimation(&hero_bound, &env),
+              "hardening_hf0_auto_anim_gated_by_when_expr");
+        // Enable $flag -> auto=true with when=true wakes ONLY when bound, NOT when unbound!
+        std::vector<RuntimeCommand> cmds;
+        store.SetParameterValue("IdleTestHero", prog.FindVar("$flag"), 1.0, EventSource::Panel, env, cmds);
+        Check(!store.AnyActiveCurveAnimation(&empty_bound, &env) &&
+                  store.AnyActiveCurveAnimation(&hero_bound, &env),
+              "hardening_hf0_unbound_character_mod_anim_never_wakes");
+
+        // 5b) continuous=true MPC gated by when_expr!
+        Check(store.HasActiveContinuousMpcOverrides(env),
+              "hardening_hf0_continuous_mpc_active_when_true");
+        store.SetParameterValue("IdleTestHero", prog.FindVar("$flag"), 0.0, EventSource::Panel, env, cmds);
+        Check(!store.HasActiveContinuousMpcOverrides(env),
+              "hardening_hf0_continuous_mpc_idle_when_false");
+
+        // 5c) ImplicitSpring1D snaps cleanly to rest target & AnyActiveSpringOrInteract returns false!
+        ImplicitSpring1D sp;
+        sp.value = 0.50005;
+        sp.velocity = 0.00005;
+        sp.Step(0.5, 160.0, 24.0, 0.016);
+        Check(sp.value == 0.5 && sp.velocity == 0.0 && sp.last_target == 0.5,
+              "hardening_hf0_spring_snaps_to_rest_deadband");
+        Check(!store.AnyActiveSpringOrInteract(&hero_bound),
+              "hardening_hf0_settled_spring_is_idle");
+
+        // 5d) Dead Niagara ground-trace parent is pruned on StepNiagaraGroundTraces -> stops periodic wake!
+        struct TracePruneBackend final : IUeEngineBackend {
+            bool alive = true;
+            int traces = 0;
+            bool IsComponentAlive(UeComponentHandle) const override { return alive; }
+            void SetMaterialSectionVisible(UeComponentHandle, int, int, bool) override {}
+            void SetMorphTargetWeight(UeComponentHandle, const std::string&, float) override {}
+            void SetMaterialScalarParam(UeComponentHandle, int, const std::string&, float) override {}
+            UeComponentHandle SpawnAndAttachMesh(UeComponentHandle, const std::string&, const std::string&, bool,
+                                                 const std::array<float, 9>&, const std::string&, const std::string&) override { return 0; }
+            void SetAttachmentVisible(UeComponentHandle, bool) override {}
+            void DestroyAttachment(UeComponentHandle) override {}
+            UeComponentHandle SpawnAndAttachNiagaraEx(UeComponentHandle, const std::string&, const AttachmentDecl&) override {
+                return 0x9901u;
+            }
+            bool TraceNiagaraGround(UeComponentHandle, UeComponentHandle,
+                                    const std::array<float, 3>&, float,
+                                    NiagaraGroundTraceResult& out_res) override {
+                ++traces;
+                out_res = {true, true, 0.0f, {0.0f, 0.0f, 1.0f}};
+                return true;
+            }
+            void PlayAnimationAsset(UeComponentHandle, const std::string&, AnimPlayMode, bool, float) override {}
+            void StopAnimationAsset(UeComponentHandle, const std::string&) override {}
+            UeAnimInstanceHandle CreateSecondaryAnimInstance(UeComponentHandle, const std::string&) override { return 0; }
+            void DestroySecondaryAnimInstance(UeComponentHandle, UeAnimInstanceHandle) override {}
+            void ResetSecondaryDynamics(UeAnimInstanceHandle) override {}
+        } tb;
+        SpfUeRuntime rt;
+        rt.SetBackend(&tb);
+        rt.OnComponentMeshBound(0x7001u, "/Game/Idle/SK_IdleHero_C_Body01", "SK_IdleHero_C_Body01",
+                                EntitySource::World, false, false, store, env);
+        Check(rt.HasActiveNiagaraGroundTraces(), "hardening_hf0_ground_trace_active_while_alive");
+        const int traces_before = tb.traces;
+        tb.alive = false;
+        rt.StepNiagaraGroundTraces(0.1);
+        Check(!rt.HasActiveNiagaraGroundTraces() && tb.traces == traces_before,
+              "hardening_hf0_dead_niagara_parent_pruned_stops_traces");
+    }
+
+    // 6) ABA GC Serial Reuse Detection in OnComponentMeshBound
+    {
+        IniDocument d_aba;
+        Check(ParseIniText(R"(
+[Mod]
+id = AbaHero
+name = AbaHero
+
+[Target]
+mesh_names = SK_AbaHero_C_Body01
+
+[MaterialOverrideSlot0]
+slot = 0
+scalar.Tint = 0.75
+)", "aba_hero.ini", d_aba), "hardening_aba_mod_parse");
+        ModProgram prog;
+        Check(CompileModProgramFromIni(d_aba, "aba_dir", prog), "hardening_aba_mod_compile");
+
+        struct AbaBackend final : IUeEngineBackend {
+            int scalar_apply_calls = 0;
+            int unreg_calls = 0;
+            bool IsComponentAlive(UeComponentHandle) const override { return true; }
+            void UnregisterTrackedComponent(UeComponentHandle) override { ++unreg_calls; }
+            void SetMaterialSectionVisible(UeComponentHandle, int, int, bool) override {}
+            void SetMorphTargetWeight(UeComponentHandle, const std::string&, float) override {}
+            void SetMaterialScalarParam(UeComponentHandle, int, const std::string&, float) override {
+                ++scalar_apply_calls;
+            }
+            UeComponentHandle SpawnAndAttachMesh(UeComponentHandle, const std::string&, const std::string&, bool,
+                                                 const std::array<float, 9>&, const std::string&, const std::string&) override { return 0; }
+            void SetAttachmentVisible(UeComponentHandle, bool) override {}
+            void DestroyAttachment(UeComponentHandle) override {}
+            void PlayAnimationAsset(UeComponentHandle, const std::string&, AnimPlayMode, bool, float) override {}
+            void StopAnimationAsset(UeComponentHandle, const std::string&) override {}
+            UeAnimInstanceHandle CreateSecondaryAnimInstance(UeComponentHandle, const std::string&) override { return 0; }
+            void DestroySecondaryAnimInstance(UeComponentHandle, UeAnimInstanceHandle) override {}
+            void ResetSecondaryDynamics(UeAnimInstanceHandle) override {}
+        } ab;
+
+        SpfStateStore store;
+        store.PublishGeneration({prog});
+        SpfUeRuntime rt;
+        rt.SetBackend(&ab);
+        ExprEvalContext env;
+        const UeComponentHandle comp = 0x8001u;
+
+        // First bind: index 42, serial 100 -> applies scalar once, no prior unreg
+        rt.OnComponentMeshBound(comp, "/Game/Aba/SK_AbaHero_C_Body01", "SK_AbaHero_C_Body01",
+                                EntitySource::World, false, false, store, env, false, 0, {}, 42, 100);
+        Check(ab.scalar_apply_calls == 1 && ab.unreg_calls == 0, "hardening_aba_initial_bind_applied");
+
+        // Same pointer, same mesh, SAME serial 100 -> does NOT treat as ABA recycled (no teardown/eviction)
+        rt.OnComponentMeshBound(comp, "/Game/Aba/SK_AbaHero_C_Body01", "SK_AbaHero_C_Body01",
+                                EntitySource::World, false, false, store, env, false, 0, {}, 42, 100);
+        Check(ab.unreg_calls == 0, "hardening_aba_same_serial_keeps_live_binding");
+
+        // Same pointer, same mesh, NEW serial 101 (UE GC recycled slot at identical address!) -> MUST evict & re-apply!
+        rt.OnComponentMeshBound(comp, "/Game/Aba/SK_AbaHero_C_Body01", "SK_AbaHero_C_Body01",
+                                EntitySource::World, false, false, store, env, false, 0, {}, 42, 101);
+        Check(ab.unreg_calls == 1 && ab.scalar_apply_calls >= 2,
+              "hardening_aba_new_serial_evicts_stale_cache_and_reapplies");
+    }
 }
 
 void RunTestGuarded(const char* name, void (*fn)()) {
@@ -13025,6 +15409,12 @@ int main() {
     SPF_RUN_TEST(TestThirdPartyPakImportAndConflictSafety);
     SPF_RUN_TEST(TestStutterFreeRememberFNameAndZeroPoolScan);
     SPF_RUN_TEST(TestSilverPalaceNativeAntiFadeAndZeroScanMpc);
+    SPF_RUN_TEST(TestUpdateResilienceProfileOverlayDataDrivenAntiFadeAndUStructCalibration);
+    SPF_RUN_TEST(TestHideUidDataDrivenSuppressionAndRestore);
+    SPF_RUN_TEST(TestNiagaraTemplateOverrideCompilerAndMockBridge);
+    SPF_RUN_TEST(TestNiagaraGroundTraceSchemeB);
+    SPF_RUN_TEST(TestBatch1ArchitectureFixes);
+    SPF_RUN_TEST(TestUe4ssGradeStabilityAndPerfHardening);
 #undef SPF_RUN_TEST
 
     std::printf("[SPF Core Tests] PASS=%d  FAIL=%d\n", g_pass, g_fail);

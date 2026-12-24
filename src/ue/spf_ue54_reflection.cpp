@@ -171,35 +171,63 @@ uintptr_t ScanReadOnlyAobPatternVerified(
     if (anchor_idx == bytes.size()) return 0;
     const uint8_t anchor_val = static_cast<uint8_t>(bytes[anchor_idx]);
 
-    const size_t limit = image_size - bytes.size();
-    for (size_t i = 0; i <= limit; ++i) {
-        if (image_base[i + anchor_idx] != anchor_val) continue;
-        bool matched = true;
-        for (size_t j = 0; j < bytes.size(); ++j) {
-            if (bytes[j] >= 0 && image_base[i + j] != static_cast<uint8_t>(bytes[j])) {
-                matched = false;
-                break;
-            }
-        }
-        if (!matched) continue;
+    const size_t pat_len = bytes.size();
+    const uintptr_t img_start = reinterpret_cast<uintptr_t>(image_base);
+    const uintptr_t img_end = img_start + image_size;
 
-        uintptr_t resolved_addr = reinterpret_cast<uintptr_t>(image_base + i);
-        if (spec.rip_offset >= 0) {
-            const size_t disp_end = i + static_cast<size_t>(spec.rip_offset) + sizeof(int32_t);
-            if (disp_end > image_size) continue;
-            int32_t disp = 0;
-            std::memcpy(&disp, image_base + i + spec.rip_offset, sizeof(int32_t));
-            const int64_t resolved = static_cast<int64_t>(resolved_addr) +
-                                     static_cast<int64_t>(spec.rip_instr_len) +
-                                     static_cast<int64_t>(disp);
-            if (resolved <= 0) continue;
-            resolved_addr = static_cast<uintptr_t>(resolved);
+    // Walk contiguous readable VirtualQuery regions (never touch PAGE_NOACCESS / PAGE_GUARD / unmapped PE gaps!)
+    uintptr_t found_addr = 0;
+    uintptr_t cur = img_start;
+    while (cur < img_end && found_addr == 0) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0) {
+            break;
         }
-        if (!validator || validator(resolved_addr)) {
-            return resolved_addr;
+        const uintptr_t reg_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const uintptr_t next = (reg_end > cur) ? std::min(reg_end, img_end) : img_end;
+        const DWORD prot = mbi.Protect & 0xFFu;
+        const bool readable = (mbi.State == MEM_COMMIT) &&
+                              ((mbi.Protect & PAGE_GUARD) == 0u) &&
+                              (prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+                               prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
+        if (readable && next > cur && (next - cur) >= pat_len) {
+            const uint8_t* span = reinterpret_cast<const uint8_t*>(cur);
+            const size_t span_sz = static_cast<size_t>(next - cur);
+            const size_t limit = span_sz - pat_len;
+            InvokeWithSeh([&]() {
+                for (size_t i = 0; i <= limit; ++i) {
+                    if (span[i + anchor_idx] != anchor_val) continue;
+                    bool matched = true;
+                    for (size_t j = 0; j < pat_len; ++j) {
+                        if (bytes[j] >= 0 && span[i + j] != static_cast<uint8_t>(bytes[j])) {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if (!matched) continue;
+
+                    uintptr_t resolved_addr = reinterpret_cast<uintptr_t>(span + i);
+                    if (spec.rip_offset >= 0) {
+                        const size_t disp_end = i + static_cast<size_t>(spec.rip_offset) + sizeof(int32_t);
+                        if (disp_end > span_sz) continue;
+                        int32_t disp = 0;
+                        std::memcpy(&disp, span + i + spec.rip_offset, sizeof(int32_t));
+                        const int64_t resolved = static_cast<int64_t>(resolved_addr) +
+                                                 static_cast<int64_t>(spec.rip_instr_len) +
+                                                 static_cast<int64_t>(disp);
+                        if (resolved <= 0) continue;
+                        resolved_addr = static_cast<uintptr_t>(resolved);
+                    }
+                    if (!validator || validator(resolved_addr)) {
+                        found_addr = resolved_addr;
+                        return;
+                    }
+                }
+            });
         }
+        cur = next;
     }
-    return 0;
+    return found_addr;
 }
 
 uintptr_t ScanReadOnlyAobPattern(const uint8_t* image_base, size_t image_size, const AobPatternSpec& spec) {
@@ -249,6 +277,9 @@ bool LoadUe54OffsetsProfile(
         out_profile.rva_process_event = ReadOffsetU64(s, "rva_process_event", out_profile.rva_process_event);
         out_profile.rva_static_find_object = ReadOffsetU64(s, "rva_static_find_object", out_profile.rva_static_find_object);
         out_profile.rva_static_load_object = ReadOffsetU64(s, "rva_static_load_object", out_profile.rva_static_load_object);
+        out_profile.rva_create_package = ReadOffsetU64(s, "rva_create_package", out_profile.rva_create_package);
+        out_profile.rva_load_package = ReadOffsetU64(s, "rva_load_package", out_profile.rva_load_package);
+        out_profile.rva_fmemory_realloc = ReadOffsetU64(s, "rva_fmemory_realloc", out_profile.rva_fmemory_realloc);
     }
     if (const auto* s = doc.FindSection("Patterns")) {
         ReadPatternSpec(s, "pattern_gobjects", out_profile.pat_gobjects);
@@ -258,6 +289,9 @@ bool LoadUe54OffsetsProfile(
         ReadPatternSpec(s, "pattern_process_event", out_profile.pat_process_event);
         ReadPatternSpec(s, "pattern_static_find_object", out_profile.pat_static_find_object);
         ReadPatternSpec(s, "pattern_static_load_object", out_profile.pat_static_load_object);
+        ReadPatternSpec(s, "pattern_create_package", out_profile.pat_create_package);
+        ReadPatternSpec(s, "pattern_load_package", out_profile.pat_load_package);
+        ReadPatternSpec(s, "pattern_fmemory_realloc", out_profile.pat_fmemory_realloc);
     }
     if (const auto* s = doc.FindSection("GUObjectArray")) {
         out_profile.gobjects_objects_ptr = ReadOffsetU32(s, "objects_ptr", out_profile.gobjects_objects_ptr);
@@ -344,6 +378,12 @@ void Ue54ReflectionReader::ResolveSymbolsFromModuleImage(uintptr_t module_base, 
         reinterpret_cast<uintptr_t>(symbols_.static_find_object), profile_.rva_static_find_object, profile_.pat_static_find_object));
     symbols_.static_load_object = reinterpret_cast<UeStaticLoadObjectFn>(resolve_one(
         reinterpret_cast<uintptr_t>(symbols_.static_load_object), profile_.rva_static_load_object, profile_.pat_static_load_object));
+    symbols_.create_package = reinterpret_cast<UeCreatePackageFn>(resolve_one(
+        reinterpret_cast<uintptr_t>(symbols_.create_package), profile_.rva_create_package, profile_.pat_create_package));
+    symbols_.load_package = reinterpret_cast<UeLoadPackageFn>(resolve_one(
+        reinterpret_cast<uintptr_t>(symbols_.load_package), profile_.rva_load_package, profile_.pat_load_package));
+    symbols_.fmemory_realloc = reinterpret_cast<UeMemoryReallocFn>(resolve_one(
+        reinterpret_cast<uintptr_t>(symbols_.fmemory_realloc), profile_.rva_fmemory_realloc, profile_.pat_fmemory_realloc));
 }
 
 const void* Ue54ReflectionReader::GetObjectItemPtr(int32_t object_index) const {
@@ -885,13 +925,41 @@ void* Ue54ReflectionReader::FindFunction(
     if (!uobj_or_class || func_name.empty()) return nullptr;
     const void* cur_struct = input_is_class ? uobj_or_class : GetObjectClass(uobj_or_class);
 
+    // Precompute lowercase FNV-1a hash + lowercase copy of func_name on stack (0 heap allocations!)
+    char target_low[192]{};
+    const size_t tlen = func_name.size();
+    const bool use_fast = (tlen < sizeof(target_low));
+    uint64_t target_hash = 14695981039346656037ULL;
+    if (use_fast) {
+        for (size_t i = 0; i < tlen; ++i) {
+            unsigned char c = static_cast<unsigned char>(func_name[i]);
+            if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+            target_low[i] = static_cast<char>(c);
+            target_hash ^= c;
+            target_hash *= 1099511628211ULL;
+        }
+    }
+
     // UField::Next is at +0x28 on standard UE 5.4 Win64 (immediately after UObjectBase 0x28)
     constexpr uint32_t kUFieldNextOffset = 0x28;
+    char name_buf[192]{};
 
     for (int cls_depth = 0; cur_struct && cls_depth < 32; ++cls_depth) {
         void* child = ReadAt<void*>(cur_struct, profile_.ustruct_children);
         for (int field_guard = 0; child && field_guard < 1024; ++field_guard) {
-            if (EqualsIgnoreCase(GetObjectName(child), func_name)) {
+            const UeFName fn = ReadAt<UeFName>(child, profile_.uobj_name);
+            if (use_fast && fn.number == 0) {
+                size_t nlen = 0;
+                uint64_t nhash = 0;
+                if (ReadFNameAsciiLowerZeroAlloc(fn, name_buf, sizeof(name_buf), nlen, nhash)) {
+                    if (nhash == target_hash && nlen == tlen && std::memcmp(name_buf, target_low, tlen) == 0) {
+                        return child;
+                    }
+                    child = ReadAt<void*>(child, kUFieldNextOffset);
+                    continue;
+                }
+            }
+            if (EqualsIgnoreCase(ResolveFName(fn), func_name)) {
                 return child;
             }
             child = ReadAt<void*>(child, kUFieldNextOffset);
@@ -909,11 +977,39 @@ const void* Ue54ReflectionReader::FindPropertyField(
     bool input_is_class) const {
     if (!uobj_or_class || prop_name.empty()) return nullptr;
     const void* cur_struct = input_is_class ? uobj_or_class : GetObjectClass(uobj_or_class);
+
+    char target_low[192]{};
+    const size_t tlen = prop_name.size();
+    const bool use_fast = (tlen < sizeof(target_low));
+    uint64_t target_hash = 14695981039346656037ULL;
+    if (use_fast) {
+        for (size_t i = 0; i < tlen; ++i) {
+            unsigned char c = static_cast<unsigned char>(prop_name[i]);
+            if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+            target_low[i] = static_cast<char>(c);
+            target_hash ^= c;
+            target_hash *= 1099511628211ULL;
+        }
+    }
+    char name_buf[192]{};
+
     for (int cls_depth = 0; cur_struct && cls_depth < 32; ++cls_depth) {
         const void* field = ReadAt<const void*>(cur_struct, profile_.ustruct_child_properties);
         for (int guard = 0; field && guard < 1024; ++guard) {
             const UeFName fn = ReadAt<UeFName>(field, profile_.ffield_name);
-            if (EqualsIgnoreCase(ResolveFName(fn), prop_name)) {
+            bool matched = false;
+            if (use_fast && fn.number == 0) {
+                size_t nlen = 0;
+                uint64_t nhash = 0;
+                if (ReadFNameAsciiLowerZeroAlloc(fn, name_buf, sizeof(name_buf), nlen, nhash)) {
+                    matched = (nhash == target_hash && nlen == tlen && std::memcmp(name_buf, target_low, tlen) == 0);
+                } else {
+                    matched = EqualsIgnoreCase(ResolveFName(fn), prop_name);
+                }
+            } else {
+                matched = EqualsIgnoreCase(ResolveFName(fn), prop_name);
+            }
+            if (matched) {
                 out_offset = ReadAt<uint32_t>(field, profile_.fprop_offset_internal);
                 if (out_elem_size) *out_elem_size = ReadAt<int32_t>(field, profile_.fprop_element_size);
                 return field;

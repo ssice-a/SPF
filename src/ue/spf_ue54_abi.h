@@ -103,6 +103,9 @@ struct Ue54OffsetsProfile {
     uint64_t rva_process_event = 0;
     uint64_t rva_static_find_object = 0;
     uint64_t rva_static_load_object = 0;
+    uint64_t rva_create_package = 0;
+    uint64_t rva_load_package = 0;
+    uint64_t rva_fmemory_realloc = 0;
 
     // Tier 3: Optional read-only AOB signatures for minor-patch resilience
     AobPatternSpec pat_gobjects{{}, 3, 7};
@@ -112,6 +115,9 @@ struct Ue54OffsetsProfile {
     AobPatternSpec pat_process_event{{}, -1, 0};
     AobPatternSpec pat_static_find_object{{}, -1, 0};
     AobPatternSpec pat_static_load_object{{}, -1, 0};
+    AobPatternSpec pat_create_package{{}, -1, 0};
+    AobPatternSpec pat_load_package{{}, -1, 0};
+    AobPatternSpec pat_fmemory_realloc{{}, -1, 0};
 
     // FUObjectArray / FUObjectItem layout (UE 5.4.4 Win64 standard defaults for GC-safe weak handles)
     uint32_t gobjects_objects_ptr = 0x10;
@@ -181,6 +187,11 @@ using UeStaticFindObjectFn = void*(__fastcall*)(void* uclass, void* outer, const
 using UeStaticLoadObjectFn = void*(__fastcall*)(
     void* uclass, void* outer, const wchar_t* name, const wchar_t* filename,
     uint32_t load_flags, void* sandbox, bool allow_object_reconciliation);
+using UeCreatePackageFn = void*(__fastcall*)(const wchar_t* package_name);
+using UeLoadPackageFn = void*(__fastcall*)(
+    void* in_outer, const wchar_t* long_package_name_or_filename,
+    uint32_t load_flags, void* in_reader_override, const void* instancing_context);
+using UeMemoryReallocFn = void*(__fastcall*)(void* original, size_t count, uint32_t alignment);
 using UeNameToStringFn = std::string(*)(UeFName name, void* user_ctx);
 using UeFindNameFn = UeFName(*)(std::string_view name, void* user_ctx);
 
@@ -194,6 +205,9 @@ struct Ue54SymbolTable {
     UeProcessEventFn process_event = nullptr;
     UeStaticFindObjectFn static_find_object = nullptr;
     UeStaticLoadObjectFn static_load_object = nullptr;
+    UeCreatePackageFn create_package = nullptr;
+    UeLoadPackageFn load_package = nullptr;
+    UeMemoryReallocFn fmemory_realloc = nullptr;
 
     // Optional pluggable FName resolver (defaults to standard UE 5.4 FNamePool reader if gnames != nullptr)
     UeNameToStringFn custom_name_to_string = nullptr;

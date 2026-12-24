@@ -75,7 +75,11 @@ public:
     // to avoid re-entrant UE ProcessEvent (SetDisablePostProcessBlueprint / InitAnim) during actor/world destruction!
     void ClearNativePhysics(UeComponentHandle comp, bool allow_ue_calls = true);
 
-    void RemoveComponent(UeComponentHandle comp, bool allow_ue_calls = true);
+    void RemoveComponent(
+        UeComponentHandle comp,
+        bool allow_ue_calls = true,
+        std::vector<UeAnimInstanceHandle>* out_deferred_primary_insts = nullptr);
+    bool HasPrimaryAuthorLayer(UeComponentHandle comp) const;
     void ResetNonMatchingPhysicsCache() { non_matching_physics_comps_.clear(); }
 
     // Reset physics velocity on teleport / cutscene camera cut / visibility reveal.

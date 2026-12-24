@@ -1,5 +1,5 @@
 param(
-    [string]$Engine = "E:\UE_5.4",
+    [string]$Engine = $(if ($env:UE54_ENGINE_DIR) { $env:UE54_ENGINE_DIR } else { "C:\Program Files\Epic Games\UE_5.4" }),
     [string]$Skeleton = "",
     [string]$Folder = "/Game/SPF/Examples",
     [string]$Hand = "hand_r",

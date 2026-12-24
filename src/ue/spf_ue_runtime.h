@@ -24,6 +24,19 @@ class SpfUeRuntime {
 public:
     void SetBackend(IUeEngineBackend* backend);
     void SetGlobalConfig(const GlobalConfig& cfg) { cfg_ = cfg; }
+    const GlobalConfig& Config() const { return cfg_; }
+    void SetAntiFadeProfile(const AntiFadeProfileConfig& prof) {
+        if (camera_fade_disabled_applied_) {
+            ApplyCameraAntiFade(false);
+        }
+        anti_fade_profile_ = prof;
+    }
+    void SetHideUidProfile(const HideUidProfileConfig& prof) {
+        if (hide_uid_applied_) {
+            ApplyHideUid(false);
+        }
+        hide_uid_profile_ = prof;
+    }
     SpfUeAnimChain& AnimChain() { return anim_chain_; }
     const SpfUeAnimChain& AnimChain() const { return anim_chain_; }
     const SpfTransitionRunner& Transitions() const { return transitions_; }
@@ -115,13 +128,23 @@ public:
     // Per-frame compositor tick: steps Layer-2 [Transition*] dissolve progress & updates MID scalars/visibility.
     void StepFrame(double dt);
     bool HasAnyActiveTransition() const { return transitions_.ActiveCount() > 0; }
+    bool HasActiveNiagaraGroundTraces() const { return active_ground_trace_count_ > 0; }
+    uint32_t MinGroundTraceIntervalMs() const { return min_ground_trace_interval_ms_; }
+    void StepNiagaraGroundTraces(double dt);
+    bool HasDeferredLifecycleCleanups() const {
+        return !pending_destroy_attachments_.empty() || !pending_ppabp_restores_.empty();
+    }
+    void DrainDeferredLifecycleCleanups();
 
     // Global UE MaterialParameterCollection ([MPC*]) synchronization & built-in Camera Near-Fade toggle.
     void SyncMpcOverrides(
         const SpfStateStore& store,
         const ExprEvalContext& env_ctx,
         bool continuous_only = false);
-    void ApplyCameraAntiFade(bool disable_fade);
+    void ApplyCameraAntiFade(bool disable_fade, bool force_reassert = false);
+    void ReassertCameraAntiFade();
+    void ApplyHideUid(bool hide_uid, bool force_rescan = true);
+    void ReassertHideUid(bool force_rescan = false);
 
     // Evaluates live [Interact*] 3D bone zones against current MouseInputSnapshot using ProjectBoneToScreen.
     // Returns button capture bitmask (bit0=LMB, bit1=RMB, bit2=MMB) for WndProc click-through protection.
@@ -132,8 +155,10 @@ public:
         const ExprEvalContext& env_ctx,
         std::vector<RuntimeCommand>& out_cmds);
 
-    // Re-sync all live components (e.g. after F10 generation publish, F11 pause toggle, or global physics slider drag).
-    void ResyncAllComponents(const SpfStateStore& store, const ExprEvalContext& env_ctx);
+    // Re-sync all live components (e.g. after F10 generation publish, F11 pause toggle, or cutscene transition).
+    void ResyncAllComponents(const SpfStateStore& store, const ExprEvalContext& env_ctx, bool cutscene_only = false);
+    // O(1) cached set of mod_ids currently bound to at least one live component (0 heap allocs per tick!).
+    const std::unordered_set<std::string>& BoundModIdsFast() const;
 
     std::unordered_map<std::string, EntityCountSummary> CollectEntityCounts() const;
     uint64_t EntityCountRevision() const { return entity_count_revision_; }
@@ -163,6 +188,7 @@ public:
     bool HasBoundPointerConsumer(const SpfStateStore& store) const;
     bool AllBoundPointersRequireCursor(const SpfStateStore& store) const;
     uint64_t TotalSectionHeals() const { return total_section_heals_; }
+    void DestroyAllNiagaraAttachments();
 
 private:
     struct PendingTransitionSpec {
@@ -215,9 +241,30 @@ private:
         const std::vector<GlobalAttachmentEvaluation>& evals);
 
     void DestroyAllAttachments(UeComponentHandle comp);
+    void RecountActiveGroundTraces();
+    void RunSingleGroundTrace(UeComponentHandle parent_comp, UeAttachmentRuntimeRecord& rec, bool force_push);
+
+    struct DeferredDestroyAttachment {
+        UeComponentHandle child = 0;
+        bool is_niagara = false;
+    };
+    struct DeferredPpabpRestore {
+        UeComponentHandle comp = 0;
+        UeAnimInstanceHandle anim_inst = 0;
+    };
+    std::vector<DeferredDestroyAttachment> pending_destroy_attachments_;
+    std::vector<DeferredPpabpRestore> pending_ppabp_restores_;
+    size_t active_ground_trace_count_ = 0;
+    uint32_t min_ground_trace_interval_ms_ = 50u;
+    size_t ground_trace_cursor_ = 0;
+    uint64_t last_hover_test_ms_ = 0;
+    mutable std::unordered_set<std::string> bound_mod_ids_cache_;
+    mutable uint64_t bound_mod_ids_rev_ = 0;
 
     IUeEngineBackend* backend_ = nullptr;
     GlobalConfig cfg_ = GlobalConfig::Defaults();
+    AntiFadeProfileConfig anti_fade_profile_ = AntiFadeProfileConfig::Defaults();
+    HideUidProfileConfig hide_uid_profile_ = HideUidProfileConfig::Defaults();
     SpfUeAnimChain anim_chain_;
     SpfTransitionRunner transitions_;
 
@@ -245,6 +292,7 @@ private:
     uint64_t total_section_heals_ = 0;
     uint64_t entity_count_revision_ = 1;
     bool camera_fade_disabled_applied_ = false;
+    bool hide_uid_applied_ = false;
 
     struct OwnedAnimation {
         std::string mod_id;
@@ -288,6 +336,13 @@ private:
     bool prev_lmb_ = false;
     bool prev_rmb_ = false;
     bool prev_mmb_ = false;
+
+    // Reusable hot-path scratch buffers (zero steady-state heap allocs on 60Hz ticks!)
+    SectionAppearanceState eval_scratch_app_;
+    bool eval_scratch_in_use_ = false; // Re-entrancy guard (e.g., SpawnAndAttachMesh -> synchronous OnRegister)
+    std::vector<IUeEngineBackend::AnimScalarWrite> anim_scalar_batch_scratch_;
+    std::vector<IUeEngineBackend::AnimVectorWrite> anim_vec_batch_scratch_;
+    std::unordered_map<UeComponentHandle, uint8_t> interact_vis_cache_scratch_;
 };
 
 } // namespace spf

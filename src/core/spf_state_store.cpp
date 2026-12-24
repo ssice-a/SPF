@@ -602,7 +602,10 @@ bool SpfStateStore::SetParameterValue(
     if (!ValidateAndCoerce(decl, value, coerced, out_error)) return false;
 
     auto& st = states_[static_cast<size_t>(idx)];
-    const bool changed = std::fabs(st.configured[static_cast<size_t>(param_index)] - coerced) > 1e-6;
+    const bool had_anim_sample = st.has_anim_sample[static_cast<size_t>(param_index)] != 0;
+    const double prev_effective = st.effective[static_cast<size_t>(param_index)];
+    const bool changed = std::fabs(st.configured[static_cast<size_t>(param_index)] - coerced) > 1e-6 ||
+                         (had_anim_sample && std::fabs(prev_effective - coerced) > 1e-6);
     st.configured[static_cast<size_t>(param_index)] = coerced;
     // Manual write takes ownership from active animation channel (EFF semantics)
     st.has_anim_sample[static_cast<size_t>(param_index)] = 0;
@@ -1467,16 +1470,62 @@ double SampleAnimTrack(const AnimCurveTrackDecl& tr, double u_norm) {
 
 } // namespace
 
-bool SpfStateStore::AnyActiveCurveAnimation() const {
+bool SpfStateStore::AnyActiveCurveAnimation(
+    const std::unordered_set<std::string>* active_bound_mods,
+    const ExprEvalContext* env_ctx) const {
     if (global_paused_) return false;
     for (size_t mi : curve_programs_) {
         const auto& prog = programs_[mi];
+        if (active_bound_mods && prog.kind == ModKind::CharacterMod &&
+            active_bound_mods->count(prog.mod_id) == 0) {
+            continue; // Do not spin 60Hz curve animations for unloaded/unbound CharacterMods!
+        }
         const auto& st = states_[mi];
         for (size_t ai = 0; ai < prog.animations.size() && ai < st.anim_states.size(); ++ai) {
             const bool need_tick =
                 prog.animations[ai].HasCurveTracks() ||
                 (ai < prog.anim_uses_time_consumer.size() && prog.anim_uses_time_consumer[ai] != 0u);
-            if (need_tick && st.anim_states[ai].playing) return true;
+            if (!need_tick || !st.anim_states[ai].playing) continue;
+            if (env_ctx && !prog.animations[ai].when_expr.IsEmpty()) {
+                ExprEvalContext ctx = *env_ctx;
+                ctx.vars = st.effective.data();
+                ctx.var_count = st.effective.size();
+                ctx.interacts = st.interact_states.data();
+                ctx.interact_count = st.interact_states.size();
+                ctx.anims = st.anim_states.data();
+                ctx.anim_count = st.anim_states.size();
+                double wv = 0.0;
+                std::string err;
+                if (!EvalExpression(prog.animations[ai].when_expr, ctx, wv, err) || std::fabs(wv) < 1e-12) {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SpfStateStore::HasActiveContinuousMpcOverrides(const ExprEvalContext& env_ctx) const {
+    if (global_paused_ || !has_continuous_mpc_) return false;
+    for (size_t mi : mpc_programs_) {
+        const auto& prog = programs_[mi];
+        const auto& st = states_[mi];
+        ExprEvalContext ctx = env_ctx;
+        ctx.vars = st.effective.data();
+        ctx.var_count = st.effective.size();
+        ctx.interacts = st.interact_states.data();
+        ctx.interact_count = st.interact_states.size();
+        ctx.anims = st.anim_states.data();
+        ctx.anim_count = st.anim_states.size();
+        for (const auto& decl : prog.mpc_overrides) {
+            if (!decl.continuous) continue;
+            if (decl.when_expr.IsEmpty()) return true;
+            double cond = 0.0;
+            std::string err;
+            if (EvalExpression(decl.when_expr, ctx, cond, err) && std::fabs(cond) >= 1e-12) {
+                return true;
+            }
         }
     }
     return false;
@@ -1716,7 +1765,7 @@ bool SpfStateStore::EvaluateAppearance(
     bool include_interaction,
     uint32_t domain_mask,
     std::string_view scope_key) const {
-    out_state = SectionAppearanceState{};
+    out_state.Clear();
     const int idx = FindProgramIndex(mod_id);
     if (idx < 0) return false;
     const auto& prog = programs_[static_cast<size_t>(idx)];
@@ -1990,7 +2039,9 @@ bool SpfStateStore::EvaluateAppearance(
             }
             out_state.attachment_speed[at.id] = spd;
 
-            if (!at.niagara_scalars.empty() || !at.niagara_vectors.empty() || !at.niagara_colors.empty()) {
+            if (!at.niagara_scalars.empty() || !at.niagara_vectors.empty() || !at.niagara_colors.empty() ||
+                !at.niagara_override.mat_scalars.empty() || !at.niagara_override.mat_colors.empty() ||
+                at.niagara_ground_trace.enabled) {
                 NiagaraEvaluatedParams np;
                 for (const auto& ns : at.niagara_scalars) {
                     double v = 0.0;
@@ -2021,6 +2072,36 @@ bool SpfStateStore::EvaluateAppearance(
                     }
                     np.colors[nc.param_name] = rgba;
                 }
+                for (const auto& ms : at.niagara_override.mat_scalars) {
+                    double v = 0.0;
+                    std::string err;
+                    if (EvalExpression(ms.value_expr, ctx, v, err) && std::isfinite(v)) {
+                        np.mat_scalars[ms.param_name] = static_cast<float>(v);
+                    }
+                }
+                for (const auto& mc : at.niagara_override.mat_colors) {
+                    std::array<float, 4> rgba = {1.0f, 1.0f, 1.0f, 1.0f};
+                    for (size_t ci = 0; ci < 4; ++ci) {
+                        double v = 0.0;
+                        std::string err;
+                        if (EvalExpression(mc.rgba_exprs[ci], ctx, v, err) && std::isfinite(v)) {
+                            rgba[ci] = static_cast<float>(v);
+                        }
+                    }
+                    np.mat_colors[mc.param_name] = rgba;
+                }
+                if (at.niagara_ground_trace.enabled) {
+                    np.has_ground_trace = true;
+                    if (at.niagara_ground_trace.has_offset_expr) {
+                        for (size_t ci = 0; ci < 3; ++ci) {
+                            double v = 0.0;
+                            std::string err;
+                            if (EvalExpression(at.niagara_ground_trace.offset_exprs[ci], ctx, v, err) && std::isfinite(v)) {
+                                np.ground_trace_offset[ci] = static_cast<float>(v);
+                            }
+                        }
+                    }
+                }
                 out_state.attachment_niagara_params[at.id] = std::move(np);
             }
         }
@@ -2045,17 +2126,24 @@ void SpfStateStore::ResetInteraction(const std::string& mod_id, const ExprEvalCo
     RecomputeEffective(mi, env, nullptr);
 }
 
-bool SpfStateStore::AnyActiveSpringOrInteract() const {
+bool SpfStateStore::AnyActiveSpringOrInteract(
+    const std::unordered_set<std::string>* active_bound_mods) const {
     if (global_paused_) return false;
     for (size_t mi : dynamic_programs_) {
+        const auto& prog = programs_[mi];
+        if (active_bound_mods && prog.kind == ModKind::CharacterMod &&
+            active_bound_mods->count(prog.mod_id) == 0) {
+            continue; // Do not spin 60Hz springs/interacts for unloaded/unbound CharacterMods!
+        }
         const auto& st = states_[mi];
         if (st.spring_input_dirty) return true;
         for (size_t i = 0; i < st.interact_states.size(); ++i) {
             const auto& ist = st.interact_states[i];
+            const Vec3f rest_target = ist.dragging ? ist.raw_offset : Vec3f{};
             if (ist.dragging || ist.state_changed ||
-                LengthSq3(ist.smooth_offset - ist.raw_offset) > 1e-8f ||
+                LengthSq3(ist.smooth_offset - rest_target) > 1e-8f ||
                 LengthSq3(ist.velocity) > 1e-8f ||
-                (ist.stroke > 1e-4f && programs_[mi].interacts[i].stroke_decay > 0)) {
+                (ist.stroke > 1e-4f && prog.interacts[i].stroke_decay > 0)) {
                 return true;
             }
         }
@@ -2088,8 +2176,10 @@ bool SpfStateStore::StepSpringsAndInteracts(
         ctx.anim_count = st.anim_states.size();
 
         bool mod_changed = false;
+        bool interact_changed = false;
         bool shared_spring_changed = false;
         uint32_t step_dom_mask = 0u;
+        std::vector<int> changed_spring_vars;
         for (size_t ii = 0; ii < prog.interacts.size() && ii < st.interact_states.size(); ++ii) {
             const auto& decl = prog.interacts[ii];
             auto& ist = st.interact_states[ii];
@@ -2097,11 +2187,14 @@ bool SpfStateStore::StepSpringsAndInteracts(
             ctx.target_source = ist.source ? std::string_view(ist.source) : env_ctx.target_source;
             if (ist.state_changed) {
                 mod_changed = true;
+                interact_changed = true;
                 step_dom_mask |= prog.interact_dirty_domains;
             }
             ist.state_changed = false;
             const Vec3f prev_off = ist.smooth_offset;
             const float prev_stroke = ist.stroke;
+            const bool prev_hov = ist.hovered;
+            const bool prev_drag = ist.dragging;
             bool enabled = true;
             if (!decl.enabled_expr.IsEmpty()) {
                 double ev = 0.0;
@@ -2114,8 +2207,10 @@ bool SpfStateStore::StepSpringsAndInteracts(
                 ist.raw_offset = {};
             }
             ist.StepSpring(decl.spring_stiffness, decl.spring_damping, decl.max_distance, decl.stroke_decay, dt);
-            if (LengthSq3(ist.smooth_offset - prev_off) > 1e-8f || std::fabs(ist.stroke - prev_stroke) > 1e-5f) {
+            if (prev_hov != ist.hovered || prev_drag != ist.dragging ||
+                LengthSq3(ist.smooth_offset - prev_off) > 1e-8f || std::fabs(ist.stroke - prev_stroke) > 1e-5f) {
                 mod_changed = true;
+                interact_changed = true;
                 step_dom_mask |= prog.interact_dirty_domains;
             }
         }
@@ -2132,19 +2227,31 @@ bool SpfStateStore::StepSpringsAndInteracts(
             st.spring_states[si].Step(
                 target, sp.stiffness, sp.damping, dt,
                 sp.has_min, sp.min_value, sp.has_max, sp.max_value);
-            if (std::fabs(st.spring_states[si].value - prev_val) > 1e-5) {
+            if (std::fabs(st.spring_states[si].value - prev_val) > 1e-6 ||
+                (st.spring_states[si].value == target && prev_val != target)) {
                 mod_changed = true;
                 if (!sp.uses_interaction) shared_spring_changed = true;
-                if (sp.param_index >= 0 && static_cast<size_t>(sp.param_index) < prog.var_to_dirty_domains.size()) {
-                    step_dom_mask |= prog.var_to_dirty_domains[static_cast<size_t>(sp.param_index)];
+                if (sp.param_index >= 0) {
+                    changed_spring_vars.push_back(sp.param_index);
+                    if (static_cast<size_t>(sp.param_index) < prog.var_to_dirty_domains.size()) {
+                        step_dom_mask |= prog.var_to_dirty_domains[static_cast<size_t>(sp.param_index)];
+                    }
                 }
             }
         }
 
-        // Resample dependent springs once after outputs change, never
-        // perpetually re-arm a stationary program.
-        RecomputeEffective(static_cast<int>(mi), env_ctx, nullptr, mod_changed);
+        // Only recompute effective values when an interact or spring actually moved;
+        // pass sample_springs=false so stepping a spring NEVER self-re-dirties spring_input_dirty on rest frames!
         if (mod_changed) {
+            if (interact_changed || changed_spring_vars.empty()) {
+                RecomputeEffective(static_cast<int>(mi), env_ctx, nullptr, false);
+            } else {
+                RecomputeEffectiveIncremental(static_cast<int>(mi), changed_spring_vars, env_ctx, nullptr, false);
+            }
+            // If an interact or multi-spring chain moved, schedule one follow-up spring sample for downstream springs.
+            if (interact_changed || (prog.springs.size() > 1u && !changed_spring_vars.empty())) {
+                st.spring_input_dirty = true;
+            }
             any_changed = true;
             if (out_cmds && step_dom_mask != 0u) {
                 const bool local = !shared_spring_changed && !prog.interacts.empty();
@@ -2618,6 +2725,39 @@ std::vector<GlobalAttachmentEvaluation> SpfStateStore::EvaluateGlobalAttachments
                 }
                 if (ok) ev.niagara_params.colors[nc.param_name] = rgba;
             }
+            for (const auto& ms : at.niagara_override.mat_scalars) {
+                double v = 0.0;
+                std::string err;
+                if (EvalExpression(ms.value_expr, ctx, v, err) && std::isfinite(v)) {
+                    ev.niagara_params.mat_scalars[ms.param_name] = static_cast<float>(v);
+                }
+            }
+            for (const auto& mc : at.niagara_override.mat_colors) {
+                std::array<float, 4> rgba = {1.0f, 1.0f, 1.0f, 1.0f};
+                bool ok = true;
+                for (size_t ci = 0; ci < 4; ++ci) {
+                    double v = 0.0;
+                    std::string err;
+                    if (!EvalExpression(mc.rgba_exprs[ci], ctx, v, err) || !std::isfinite(v)) {
+                        ok = false;
+                        break;
+                    }
+                    rgba[ci] = static_cast<float>(v);
+                }
+                if (ok) ev.niagara_params.mat_colors[mc.param_name] = rgba;
+            }
+            if (at.niagara_ground_trace.enabled) {
+                ev.niagara_params.has_ground_trace = true;
+                if (at.niagara_ground_trace.has_offset_expr) {
+                    for (size_t ci = 0; ci < 3; ++ci) {
+                        double v = 0.0;
+                        std::string err;
+                        if (EvalExpression(at.niagara_ground_trace.offset_exprs[ci], ctx, v, err) && std::isfinite(v)) {
+                            ev.niagara_params.ground_trace_offset[ci] = static_cast<float>(v);
+                        }
+                    }
+                }
+            }
             out.push_back(std::move(ev));
         }
     }
@@ -2849,13 +2989,13 @@ bool SpfStateStore::LoadPersistedState(const std::string& path, std::string* out
 void SpfInputRouter::SetGlobalConfig(const GlobalConfig& cfg) { cfg_ = cfg; }
 
 void SpfInputRouter::SetWindowFocused(bool focused) {
-    focused_ = focused;
-    if (!focused_) key_down_.fill(0);
+    focused_.store(focused, std::memory_order_release);
+    if (!focused) key_down_.fill(0);
 }
 
 void SpfInputRouter::SetPanelOpen(bool open) { panel_open_.store(open, std::memory_order_release); }
 
-void SpfInputRouter::SetTextInputActive(bool active) { text_input_active_ = active; }
+void SpfInputRouter::SetTextInputActive(bool active) { text_input_active_.store(active, std::memory_order_release); }
 
 bool SpfInputRouter::OverlapsGlobalShortcut(
     const KeyBindingSpec& candidate,
@@ -2874,15 +3014,17 @@ InputDispatchResult SpfInputRouter::OnKeyEvent(
     SpfStateStore& store,
     const ExprEvalContext& env_ctx,
     const std::unordered_set<std::string>* active_mod_ids,
-    const std::unordered_set<std::string>* preferred_world_mod_ids) {
+    const std::unordered_set<std::string>* preferred_world_mod_ids,
+    bool allow_unfocused_global) {
     InputDispatchResult res;
     if (vk == 0 || vk >= 256) return res;
 
     const bool was_down = key_down_[vk] != 0;
     key_down_[vk] = pressed ? 1 : 0;
 
-    // Ignore key repeats and unfocused events (never fire phantom presses on refocus)
-    if (!focused_) return res;
+    // Ignore key repeats and unfocused events (never fire phantom presses on refocus).
+    // Exception: global hotkeys explicitly forwarded from the focused standalone SPF overlay window.
+    if (!focused_ && !allow_unfocused_global) return res;
     if (pressed && was_down) return res;
 
     const KeyBindingSpec cur{vk, modifiers, {}};
@@ -2911,6 +3053,8 @@ InputDispatchResult SpfInputRouter::OnKeyEvent(
             return res;
         }
     }
+
+    if (!focused_) return res;
 
     // When panel is open or typing in an input box, suppress mod gameplay hotkeys
     if (panel_open_ || text_input_active_ || store.IsGlobalPaused() ||
