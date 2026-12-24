@@ -39,8 +39,15 @@ SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
 1. **安装极光加载器**  
    前往 [Aurora GitHub 仓库](https://github.com/Daturaxoxo/Aurora)（或 [getaurora.moe](https://getaurora.moe)）下载安装极光加载器，首次打开按提示配置好《白银之城》游戏目录。
 
-2. **导入 `SPF.asi` 插件**  
-   从 Releases 下载 `SPF_Aurora_Plugin.zip`（或本地运行 `build.bat` 生成 `bin/SPF.asi`），在极光加载器中作为注入插件导入并启用；如需 29 个内置面板图标与外置配置模板，可将同版本 `SPF_Data_Pack.zip` 解压到游戏 Mod 目录（`SilverPalace/Content/Paks/AuroraMods/`）生成 `_SPF/` 目录。  
+2. **在极光加载器中安装 `SPF.asi` 插件（GUI 操作步骤）**  
+   1. 前往本仓库 [Releases](https://github.com/ssice-a/SPF/releases) 下载 **`SPF_Aurora_Plugin.zip`**（或 `SPF.asi`；本地编译产物固定在 `bin/SPF.asi`）。
+   2. 打开极光加载器，切换到《白银之城》**主页面**。
+   3. 点击主页面**左下角的菜单按钮**。
+   4. 在弹出的菜单中点击 **「加入第三方脚本」**。
+   5. 在文件选择框中选中刚下载的 **`SPF_Aurora_Plugin.zip`**（或解压后的 `SPF.asi`）完成导入并确认已启用。
+   6. （推荐可选）下载同版本的 **`SPF_Data_Pack.zip`**，手动解压到 `<游戏根目录>/SilverPalace/Content/Paks/AuroraMods/`，确认生成 `_SPF/` 文件夹（内含 29 个内置分类图标、外置配置模板及默认关闭的全局材质覆写包；不装也能正常运行，仅少图标与全局材质预设）。
+   > 升级新版本时，只需重复上述「左下角菜单 → 加入第三方脚本」重新导入新版 `SPF_Aurora_Plugin.zip` 即可，你的个人配置 `spf.ini`、`state.ini` 与 `game_profile.user.ini` 会保存在 `_SPF/` 中不受影响。
+   >
    > 如果你是从源码自行编译，可以直接运行仓库自带的部署脚本（会自动探测极光 Mod 目录，也可手动传入 `-AuroraModsDir`），自动打包 `SPF_Aurora_Plugin.zip` / `SPF_Data_Pack.zip` 并同步 `SPF.asi`、配置和 29 个内置图标；升级版本时会自动更新带版本号的 `game_profile.ini`，同时完整保留你的 `spf.ini` 和 `game_profile.user.ini`：
    > ```powershell
    > powershell -ExecutionPolicy Bypass -File tools\deploy_aurora.ps1
