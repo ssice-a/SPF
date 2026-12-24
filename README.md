@@ -102,6 +102,13 @@ SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
 - 资源与调度实用指南：[docs/resource-scheduling-guide.md](docs/resource-scheduling-guide.md)
 - 自定义 UMG 界面接入指南：[docs/umg-author-guide.md](docs/umg-author-guide.md)
 
+### 配套制作工具仓库（🚧 开发中，尚未完善）
+
+为进一步简化角色 Mod 的资产整理、`mod.ini` 生成、蓝图与粒子/交互对接，以下配套工具插件已单独建仓推进（目前均处于早期搭建阶段，暂未完工）：
+
+- **Blender 插件**：[ssice-a/SPF-blender](https://github.com/ssice-a/SPF-blender) — Blender 4.2+ 辅助插件（材质槽/形态键检视、`mod.ini` 生成、3D 交互区域可视化标注等，开发中）
+- **UE 5.4 插件**：[ssice-a/SPF-ue](https://github.com/ssice-a/SPF-ue) — UE 5.4 编辑器插件 `SpfToolkit`（`BFL_SpfApi`、物理/交互 AnimVar、Niagara 地面射线参数与 UMG 模板辅助等，开发中）
+
 ## 从源码编译与目录约定
 
 需要 Windows 10/11 (x64) 和 Visual Studio 2022（带 C++ 桌面开发工具链），在仓库根目录直接运行：

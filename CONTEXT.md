@@ -4,6 +4,10 @@
 - [架构与 mod.ini v1 规范](docs/architecture-and-spec.md)
 - [作者自定义 UMG 与壳层接入指南](docs/umg-author-guide.md)
 
+## 配套制作工具仓库（独立分仓 · 早期开发中）
+- Blender 插件：[ssice-a/SPF-blender](https://github.com/ssice-a/SPF-blender)（本地：`E:\vscode\SPF-blender`）
+- UE 5.4 编辑器插件：[ssice-a/SPF-ue](https://github.com/ssice-a/SPF-ue)（本地：`E:\vscode\SPF-ue`）
+
 ## 固定约束
 1. **零资源内嵌 DLL**：严禁将 PNG、图标图集、字体或着色器贴图二进制数组编译进 `SPF.asi`。所有 UI 图标沿用 UE 逻辑资源路径（`/Game/ModHub/Core/IC_Mod_*`），按需从外部 `assets/icons/builtin/`（`.dds` 优先、`.png` 兜底）或 `<ModDir>/icons/` 加载，并受 64 MB LRU 与 F10 代际回收约束。
 2. **100% UE 原生资产与原生物理，绝不重复造轮子**：
