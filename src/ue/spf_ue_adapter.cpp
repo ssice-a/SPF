@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -13,6 +14,21 @@
 namespace spf {
 
 namespace {
+
+struct ScopedUsAccum {
+    uint64_t& dst;
+    std::chrono::steady_clock::time_point t0;
+    explicit ScopedUsAccum(uint64_t& target) noexcept
+        : dst(target), t0(std::chrono::steady_clock::now()) {}
+    ~ScopedUsAccum() noexcept {
+        dst += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count());
+    }
+    ScopedUsAccum(const ScopedUsAccum&) = delete;
+    ScopedUsAccum& operator=(const ScopedUsAccum&) = delete;
+};
 
 bool WildcardSegmentMatchIgnoreCase(std::string_view text, std::string_view pattern) {
     size_t ti = 0, pi = 0;
@@ -1501,7 +1517,8 @@ void SpfUeRuntime::UpdateComponentPlayerPawnFlag(UeComponentHandle comp, bool is
 void SpfUeRuntime::ApplyCommands(
     const std::vector<RuntimeCommand>& cmds,
     const SpfStateStore& store,
-    const ExprEvalContext& env_ctx) {
+    const ExprEvalContext& env_ctx,
+    bool skip_hidden_continuous) {
     if (cmds.empty() || !backend_) return;
 
     // Zero-alloc 60Hz fast path: curve/spring ticks overwhelmingly emit 1-2 unscoped MorphsDirty/MaterialsDirty
@@ -1544,10 +1561,20 @@ void SpfUeRuntime::ApplyCommands(
                         auto target = components_.find(who->second);
                         if (target != components_.end() && target->second.HasMod(first_mod) &&
                             (target->second.source != EntitySource::Ui || cfg_.sync_ui_preview_with_world)) {
-                            if (backend_->IsComponentAlive(target->first)) {
-                                ApplyComponentState(target->second, *prog, store, env_ctx, nullptr, fast_mask, false);
-                            } else {
+                            if (!backend_->IsComponentAlive(target->first)) {
                                 OnComponentUnregistered(target->first);
+                            } else if (skip_hidden_continuous && backend_->IsComponentHiddenFast(target->first)) {
+                                target->second.slept_while_hidden = true;
+                                target->second.deferred_hidden_dirty_mask |= fast_mask;
+                                ++tick_perf_.hidden_skips;
+                            } else {
+                                uint32_t eff_mask = fast_mask;
+                                if (target->second.slept_while_hidden) {
+                                    eff_mask |= target->second.deferred_hidden_dirty_mask;
+                                    target->second.deferred_hidden_dirty_mask = 0u;
+                                    target->second.slept_while_hidden = false;
+                                }
+                                ApplyComponentState(target->second, *prog, store, env_ctx, nullptr, eff_mask, false);
                             }
                         }
                         return;
@@ -1561,7 +1588,19 @@ void SpfUeRuntime::ApplyCommands(
                         dead_fast.push_back(comp);
                         continue;
                     }
-                    ApplyComponentState(reg, *prog, store, env_ctx, nullptr, fast_mask, false);
+                    if (skip_hidden_continuous && backend_->IsComponentHiddenFast(comp)) {
+                        reg.slept_while_hidden = true;
+                        reg.deferred_hidden_dirty_mask |= fast_mask;
+                        ++tick_perf_.hidden_skips;
+                        continue;
+                    }
+                    uint32_t eff_mask = fast_mask;
+                    if (reg.slept_while_hidden) {
+                        eff_mask |= reg.deferred_hidden_dirty_mask;
+                        reg.deferred_hidden_dirty_mask = 0u;
+                        reg.slept_while_hidden = false;
+                    }
+                    ApplyComponentState(reg, *prog, store, env_ctx, nullptr, eff_mask, false);
                 }
                 for (UeComponentHandle dc : dead_fast) OnComponentUnregistered(dc);
                 return;
@@ -1739,13 +1778,27 @@ void SpfUeRuntime::ApplyCommands(
         } else if (global_pending_tr.decl != nullptr) {
             mod_tr = &global_pending_tr;
         }
+        const uint32_t dmask = mask & kDirtyAll;
+        const bool continuous_only_mask = (dmask & ~(kDirtyMorphs | kDirtyAnimVars | kDirtyMaterials)) == 0u;
         for (auto& [comp, reg] : components_) {
             if (!reg.HasMod(mod_id)) continue;
             if (reg.source == EntitySource::Ui && !cfg_.sync_ui_preview_with_world) continue;
+            if (skip_hidden_continuous && continuous_only_mask && backend_->IsComponentHiddenFast(comp)) {
+                reg.slept_while_hidden = true;
+                reg.deferred_hidden_dirty_mask |= dmask;
+                ++tick_perf_.hidden_skips;
+                continue;
+            }
+            uint32_t eff_mask = dmask;
+            if (reg.slept_while_hidden) {
+                eff_mask |= reg.deferred_hidden_dirty_mask;
+                reg.deferred_hidden_dirty_mask = 0u;
+                reg.slept_while_hidden = false;
+            }
             // UI preview intentionally skips dissolve transitions when rule specifies target.source != "ui"
             const PendingTransitionSpec* use_tr =
                 (mod_tr != nullptr && mod_tr->decl != nullptr && reg.source != EntitySource::Ui) ? mod_tr : nullptr;
-            ApplyComponentState(reg, *prog, store, env_ctx, use_tr, mask & kDirtyAll, false);
+            ApplyComponentState(reg, *prog, store, env_ctx, use_tr, eff_mask, false);
         }
     }
 
@@ -1912,6 +1965,7 @@ void SpfUeRuntime::RunSingleGroundTrace(
 
 void SpfUeRuntime::StepNiagaraGroundTraces(double dt) {
     if (!backend_ || dt <= 0.0 || active_ground_trace_count_ == 0) return;
+    ScopedUsAccum trace_timer(tick_perf_.trace_us);
     const double safe_dt = std::clamp(dt, 0.0, 0.25);
     bool pruned_any = false;
     size_t traces_this_tick = 0;
@@ -1926,15 +1980,43 @@ void SpfUeRuntime::StepNiagaraGroundTraces(double dt) {
             pruned_any = true;
             continue;
         }
+        const bool parent_hidden = backend_->IsComponentHiddenFast(parent_comp);
         for (auto rit = recs.begin(); rit != recs.end(); ) {
             auto& rec = *rit;
-            if (!rec.is_niagara || !rec.visible || !rec.ground_trace_enabled || rec.child_component == 0) {
+            if (!rec.is_niagara || !rec.visible || rec.child_component == 0) {
                 ++rit;
                 continue;
             }
             if (!backend_->IsComponentAlive(rec.child_component)) {
                 rit = recs.erase(rit);
                 pruned_any = true;
+                continue;
+            }
+            // Pooled/hidden parent actor (e.g. BP_*_Ultimate / PlotActor / benched character):
+            // Pause Niagara simulation & skip 20Hz LineTraceSingle completely; wake immediately on unhide!
+            if (parent_hidden) {
+                if (!rec.hidden_paused) {
+                    backend_->SetNiagaraVisible(rec.child_component, false);
+                    rec.hidden_paused = true;
+                    rec.ground_trace_accum = 0.0;
+                    rec.ground_trace_initialized = false;
+                }
+                ++tick_perf_.hidden_skips;
+                ++rit;
+                continue;
+            } else if (rec.hidden_paused) {
+                backend_->SetNiagaraVisible(rec.child_component, true);
+                rec.hidden_paused = false;
+                rec.ground_trace_accum = 0.0;
+                if (rec.ground_trace_enabled && traces_this_tick < kMaxTracesPerTick) {
+                    RunSingleGroundTrace(parent_comp, rec, true);
+                    ++traces_this_tick;
+                }
+                ++rit;
+                continue;
+            }
+            if (!rec.ground_trace_enabled) {
+                ++rit;
                 continue;
             }
             rec.ground_trace_accum += safe_dt;
@@ -1953,6 +2035,22 @@ void SpfUeRuntime::StepNiagaraGroundTraces(double dt) {
     }
     if (pruned_any) {
         RecountActiveGroundTraces();
+    }
+}
+
+void SpfUeRuntime::CollectComponentVisibilitySummary(
+    size_t& out_visible, size_t& out_hidden, size_t& out_niagara_paused) const {
+    out_visible = 0;
+    out_hidden = 0;
+    out_niagara_paused = 0;
+    for (const auto& [comp, _] : components_) {
+        if (backend_ && backend_->IsComponentHiddenFast(comp)) ++out_hidden;
+        else ++out_visible;
+    }
+    for (const auto& [_, recs] : attachments_) {
+        for (const auto& rec : recs) {
+            if (rec.is_niagara && rec.hidden_paused) ++out_niagara_paused;
+        }
     }
 }
 
@@ -2025,6 +2123,9 @@ void SpfUeRuntime::ApplyCameraAntiFade(bool disable_fade, bool force_reassert) {
                 backend_->SetMpcScalarParam(rule.asset_path, rule.param_name, rule.disable_value);
             }
         }
+        // We just pushed every MPC rule above; clear any reapply flag raised inside ApplyNativeCameraAntiFade(true)
+        // so immediate steady-state ReassertCameraAntiFade() calls incur zero redundant MPC writes.
+        backend_->ConsumeAntiFadeMpcNeedsReapply();
     } else if (camera_fade_disabled_applied_) {
         camera_fade_disabled_applied_ = false;
         backend_->ApplyNativeCameraAntiFade(false);
@@ -2042,8 +2143,17 @@ void SpfUeRuntime::ReassertCameraAntiFade() {
         ApplyCameraAntiFade(true);
         return;
     }
-    // Lightweight periodic re-assert: skip redundant 5x MPC string-key lookups when already applied in this world.
+    // Lightweight periodic re-assert: skip redundant 5x MPC string-key lookups when already applied in this world,
+    // UNLESS ApplyNativeCameraAntiFade(true) just discovered & patched a late-spawned game system (e.g. SPRoleManagerSystem)
+    // that had overwritten MPC_Weather during map load!
     backend_->ApplyNativeCameraAntiFade(true);
+    if (backend_->ConsumeAntiFadeMpcNeedsReapply()) {
+        for (const auto& rule : anti_fade_profile_.mpc_scalars) {
+            if (!rule.asset_path.empty() && !rule.param_name.empty()) {
+                backend_->SetMpcScalarParam(rule.asset_path, rule.param_name, rule.disable_value);
+            }
+        }
+    }
 }
 
 void SpfUeRuntime::ApplyHideUid(bool hide_uid, bool force_rescan) {
@@ -3143,6 +3253,7 @@ void SpfUeRuntime::ApplyComponentState(
     // write all inputs to the new instance even if their values did not change.
     bool refresh_vars = false;
     if ((dirty_mask & kDirtyPhysics) && !reg.is_poseable_mesh) {
+        ScopedUsAccum phys_timer(tick_perf_.physics_us);
         if (!allow_live_reinit && !prog.physics_layers.empty()) {
             pending_author_layers_.insert(reg.component);
         } else {
@@ -3165,6 +3276,7 @@ void SpfUeRuntime::ApplyComponentState(
 
     // 1) Layer 0 + Layer 2 arbitration for material section visibility & dissolve transitions (Diff-Only!)
     if (dirty_mask & kDirtySections) {
+        ScopedUsAccum sec_timer(tick_perf_.section_us);
         const auto prev_sections = std::move(state.section_visible);
         state.section_visible = std::move(app.section_visible);
         const bool multi_mod = reg.matched_mod_ids.size() > 1;
@@ -3240,6 +3352,7 @@ void SpfUeRuntime::ApplyComponentState(
 
     // 2) Morph targets (Diff-Only! Zero-alloc in-place fast path for single-mod; cooperative max-magnitude composite when stacked!)
     if (dirty_mask & kDirtyMorphs) {
+        ScopedUsAccum morph_timer(tick_perf_.morph_us);
         const bool multi_mod = reg.matched_mod_ids.size() > 1;
         if (!multi_mod) {
             for (const auto& [mname, w] : app.morph_values) {
@@ -3297,6 +3410,7 @@ void SpfUeRuntime::ApplyComponentState(
 
     // 3) Native UE AnimInstance / PostProcessAnimInstance variables ([AnimVar*], Diff-Only + single-lock batch push!)
     if ((dirty_mask & kDirtyAnimVars) && !reg.is_poseable_mesh) {
+        ScopedUsAccum anim_var_timer(tick_perf_.anim_var_us);
         anim_scalar_batch_scratch_.clear();
         anim_vec_batch_scratch_.clear();
         const bool multi_mod = reg.matched_mod_ids.size() > 1;
@@ -3495,6 +3609,7 @@ void SpfUeRuntime::ApplyComponentState(
     // Global [MaterialOverride*] rules are applied strictly via ApplyGlobalMaterialRulesToComponent so toggling
     // a global material LogicMod OFF cleanly restores CharacterMod slots via RecompositeMaterialSlot!
     if (dirty_mask & kDirtyMaterials) {
+        ScopedUsAccum mat_timer(tick_perf_.material_us);
         // Collect any slots where this mod dropped a previously applied asset/opacity/texture/scalar/vector override
         // (e.g. toggling a state off or a [MaterialOverride*] when= flipping false) for cooperative slot recomposition!
         std::unordered_set<int> dropped_slots;
@@ -3751,10 +3866,15 @@ void SpfUeRuntime::ApplyComponentState(
 
     // 5) Independent Attachments & Niagara User Params (only when DirtyAttachments!)
     if (dirty_mask & kDirtyAttachments) {
+        ScopedUsAccum att_timer(tick_perf_.attach_us);
         SyncAttachments(reg, prog, app, has_prev ? &state : nullptr);
         state.attachment_visible = std::move(app.attachment_visible);
         state.attachment_speed = std::move(app.attachment_speed);
         state.attachment_niagara_params = std::move(app.attachment_niagara_params);
+    }
+    if (reg.deferred_hidden_dirty_mask != 0u) {
+        reg.deferred_hidden_dirty_mask &= ~dirty_mask;
+        if (reg.deferred_hidden_dirty_mask == 0u) reg.slept_while_hidden = false;
     }
 }
 
@@ -3861,6 +3981,7 @@ void SpfUeRuntime::SyncAttachments(
             }
         };
 
+        const bool parent_hidden = backend_->IsComponentHiddenFast(reg.component);
         if (found == recs.end()) {
             const bool is_niagara = decl.mesh_path.empty() && decl.static_mesh_path.empty() && !decl.niagara_path.empty();
             const bool is_static = decl.mesh_path.empty() && !decl.static_mesh_path.empty();
@@ -3876,6 +3997,7 @@ void SpfUeRuntime::SyncAttachments(
                     rec.child_component = child;
                     rec.is_niagara = true;
                     rec.visible = want_vis;
+                    rec.hidden_paused = (want_vis && parent_hidden);
                     rec.ground_trace_enabled = decl.niagara_ground_trace.enabled;
                     rec.ground_trace_dist = decl.niagara_ground_trace.max_dist;
                     rec.ground_trace_interval = decl.niagara_ground_trace.interval;
@@ -3884,10 +4006,10 @@ void SpfUeRuntime::SyncAttachments(
                         rec.ground_trace_offset = npit->second.ground_trace_offset;
                     }
                     apply_niagara_params(child, true);
-                    if (rec.ground_trace_enabled && want_vis) {
+                    if (rec.ground_trace_enabled && want_vis && !parent_hidden) {
                         RunSingleGroundTrace(reg.component, rec, true);
                     }
-                    backend_->SetNiagaraVisible(child, want_vis);
+                    backend_->SetNiagaraVisible(child, want_vis && !parent_hidden);
                     recs.push_back(std::move(rec));
                 }
             } else if (is_static) {
@@ -3895,7 +4017,7 @@ void SpfUeRuntime::SyncAttachments(
                     reg.component, decl.static_mesh_path, decl.mount_bone, decl.offset);
                 if (child != 0) {
                     backend_->SetAttachmentVisible(child, want_vis);
-                    recs.push_back({prog.mod_id, decl.id, child, false, true, false, want_vis, 1.0f});
+                    recs.push_back({prog.mod_id, decl.id, child, false, true, false, want_vis, false, 1.0f});
                 }
             } else if (!decl.mesh_path.empty()) {
                 child = backend_->SpawnAndAttachMesh(
@@ -3906,7 +4028,7 @@ void SpfUeRuntime::SyncAttachments(
                     if (!decl.loop_anim_path.empty() && std::fabs(want_rate - 1.0f) > 1e-3f) {
                         backend_->SetAttachmentPlayRate(child, want_rate);
                     }
-                    recs.push_back({prog.mod_id, decl.id, child, false, false, false, want_vis, want_rate});
+                    recs.push_back({prog.mod_id, decl.id, child, false, false, false, want_vis, false, want_rate});
                 }
             }
         } else {
@@ -3925,20 +4047,26 @@ void SpfUeRuntime::SyncAttachments(
                         std::fabs(noff[2] - found->ground_trace_offset[2]) > 0.1f;
                     found->ground_trace_offset = noff;
                 }
-                apply_niagara_params(found->child_component, became_visible);
-                if (found->ground_trace_enabled && want_vis && (became_visible || offset_changed)) {
+                const bool effective_vis = want_vis && !parent_hidden;
+                const bool prev_effective_vis = found->visible && !found->hidden_paused;
+                const bool woke_up = (!prev_effective_vis && effective_vis);
+                apply_niagara_params(found->child_component, became_visible || woke_up);
+                if (found->ground_trace_enabled && effective_vis && (woke_up || offset_changed)) {
                     found->ground_trace_accum = 0.0;
-                    RunSingleGroundTrace(reg.component, *found, became_visible);
+                    RunSingleGroundTrace(reg.component, *found, woke_up);
                 }
-            }
-            if (found->visible != want_vis) {
-                if (found->is_niagara) backend_->SetNiagaraVisible(found->child_component, want_vis);
-                else backend_->SetAttachmentVisible(found->child_component, want_vis);
+                if (prev_effective_vis != effective_vis) {
+                    backend_->SetNiagaraVisible(found->child_component, effective_vis);
+                }
                 found->visible = want_vis;
-                if (!want_vis) {
+                found->hidden_paused = (want_vis && parent_hidden);
+                if (!effective_vis) {
                     found->ground_trace_accum = 0.0;
                     found->ground_trace_initialized = false;
                 }
+            } else if (found->visible != want_vis) {
+                backend_->SetAttachmentVisible(found->child_component, want_vis);
+                found->visible = want_vis;
             }
             if (!found->is_niagara && !found->is_static_mesh && !decl.loop_anim_path.empty() &&
                 std::fabs(found->last_play_rate - want_rate) > 1e-3f) {
@@ -4022,6 +4150,7 @@ void SpfUeRuntime::SyncGlobalAttachmentsForComponent(
             return r.is_global && r.mod_id == ev.mod_id && r.attachment_id == decl.id;
         });
 
+        const bool parent_hidden = backend_->IsComponentHiddenFast(reg.component);
         if (found == recs.end()) {
             // Lazy-spawn: never allocate GPU Niagara/Mesh components while effect toggle is OFF!
             if (!ev.visible) continue;
@@ -4038,6 +4167,7 @@ void SpfUeRuntime::SyncGlobalAttachmentsForComponent(
                     rec.is_niagara = true;
                     rec.is_global = true;
                     rec.visible = true;
+                    rec.hidden_paused = parent_hidden;
                     rec.ground_trace_enabled = decl.niagara_ground_trace.enabled;
                     rec.ground_trace_dist = decl.niagara_ground_trace.max_dist;
                     rec.ground_trace_interval = decl.niagara_ground_trace.interval;
@@ -4045,17 +4175,17 @@ void SpfUeRuntime::SyncGlobalAttachmentsForComponent(
                         rec.ground_trace_offset = ev.niagara_params.ground_trace_offset;
                     }
                     apply_global_niagara(child, ev.niagara_params, true);
-                    if (rec.ground_trace_enabled) {
+                    if (rec.ground_trace_enabled && !parent_hidden) {
                         RunSingleGroundTrace(reg.component, rec, true);
                     }
-                    backend_->SetNiagaraVisible(child, true);
+                    backend_->SetNiagaraVisible(child, !parent_hidden);
                     recs.push_back(std::move(rec));
                 }
             } else if (is_static) {
                 child = backend_->SpawnAndAttachStaticMesh(reg.component, decl.static_mesh_path, decl.mount_bone, decl.offset);
                 if (child != 0) {
                     backend_->SetAttachmentVisible(child, true);
-                    recs.push_back({ev.mod_id, decl.id, child, false, true, true, true, 1.0f});
+                    recs.push_back({ev.mod_id, decl.id, child, false, true, true, true, false, 1.0f});
                 }
             } else if (!decl.mesh_path.empty()) {
                 child = backend_->SpawnAndAttachMesh(
@@ -4066,7 +4196,7 @@ void SpfUeRuntime::SyncGlobalAttachmentsForComponent(
                     if (!decl.loop_anim_path.empty() && std::fabs(ev.play_rate - 1.0f) > 1e-3f) {
                         backend_->SetAttachmentPlayRate(child, ev.play_rate);
                     }
-                    recs.push_back({ev.mod_id, decl.id, child, false, false, true, true, ev.play_rate});
+                    recs.push_back({ev.mod_id, decl.id, child, false, false, true, true, false, ev.play_rate});
                 }
             }
         } else {
@@ -4084,22 +4214,28 @@ void SpfUeRuntime::SyncGlobalAttachmentsForComponent(
                         std::fabs(noff[2] - found->ground_trace_offset[2]) > 0.1f;
                     found->ground_trace_offset = noff;
                 }
+                const bool effective_vis = ev.visible && !parent_hidden;
+                const bool prev_effective_vis = found->visible && !found->hidden_paused;
+                const bool woke_up = (!prev_effective_vis && effective_vis);
                 if (ev.visible) {
-                    apply_global_niagara(found->child_component, ev.niagara_params, became_visible);
-                    if (found->ground_trace_enabled && (became_visible || offset_changed)) {
+                    apply_global_niagara(found->child_component, ev.niagara_params, became_visible || woke_up);
+                    if (found->ground_trace_enabled && effective_vis && (woke_up || offset_changed)) {
                         found->ground_trace_accum = 0.0;
-                        RunSingleGroundTrace(reg.component, *found, became_visible);
+                        RunSingleGroundTrace(reg.component, *found, woke_up);
                     }
                 }
-            }
-            if (found->visible != ev.visible) {
-                if (found->is_niagara) backend_->SetNiagaraVisible(found->child_component, ev.visible);
-                else backend_->SetAttachmentVisible(found->child_component, ev.visible);
+                if (prev_effective_vis != effective_vis) {
+                    backend_->SetNiagaraVisible(found->child_component, effective_vis);
+                }
                 found->visible = ev.visible;
-                if (!ev.visible) {
+                found->hidden_paused = (ev.visible && parent_hidden);
+                if (!effective_vis) {
                     found->ground_trace_accum = 0.0;
                     found->ground_trace_initialized = false;
                 }
+            } else if (found->visible != ev.visible) {
+                backend_->SetAttachmentVisible(found->child_component, ev.visible);
+                found->visible = ev.visible;
             }
             if (!found->is_niagara && !found->is_static_mesh && !decl.loop_anim_path.empty() &&
                 std::fabs(found->last_play_rate - ev.play_rate) > 1e-3f) {
@@ -4113,9 +4249,13 @@ void SpfUeRuntime::SyncGlobalAttachmentsForComponent(
     for (auto& rec : recs) {
         if (!rec.is_global || rec.child_component == 0) continue;
         if (touched_keys.count(make_key(rec.mod_id, rec.attachment_id)) == 0 && rec.visible) {
-            if (rec.is_niagara) backend_->SetNiagaraVisible(rec.child_component, false);
-            else backend_->SetAttachmentVisible(rec.child_component, false);
+            if (rec.is_niagara) {
+                if (!rec.hidden_paused) backend_->SetNiagaraVisible(rec.child_component, false);
+            } else {
+                backend_->SetAttachmentVisible(rec.child_component, false);
+            }
             rec.visible = false;
+            rec.hidden_paused = false;
             rec.ground_trace_accum = 0.0;
             rec.ground_trace_initialized = false;
         }

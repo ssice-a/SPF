@@ -509,7 +509,7 @@ AntiFadeProfileConfig AntiFadeProfileConfig::Defaults() {
     AntiFadeProfileConfig cfg;
     cfg.ignore_dither_system = "SPCameraGameSystem";
     cfg.ignore_dither_func = "SetIgnoreDither";
-    cfg.ignore_dither_reason = 3;
+    cfg.ignore_dither_reason = 4; // ECameraIgnoreDitherReason::CameraDebugger = 4
     cfg.field_rules = {
         {"SPRoleManagerSystem", "RoleManagerConfig", "", "DitherTriggerDistanceMin", 0.0f},
         {"SPRoleManagerSystem", "RoleManagerConfig", "", "DitherTriggerDistanceMax", 0.0f},
@@ -535,6 +535,7 @@ AntiFadeProfileConfig AntiFadeProfileConfig::Defaults() {
     cfg.mpc_scalars = {
         {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather", "CameraDitherRadiusWS", 0.0f, 100.0f},
         {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather_Local", "DitherByCameraDistance", 0.0f, 200.0f},
+        {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather_Local", "CameraDitherRange", 0.0f, 0.9f},
         {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character", "Opacity Sphere Num", 0.0f, 0.0f},
         {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character", "Opacity Sphere Radius", 0.0f, 30.0f},
         {"/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Character", "Opacity Sphere Value", 1.0f, 0.0f},

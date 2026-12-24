@@ -236,6 +236,13 @@ echo --- Running real DX12 preview smoke (5 frames) ---
 bin\tools\spf_ui_preview.exe --smoke-frames 5
 if %errorlevel% neq 0 goto :failed
 
+where python >nul 2>nul
+if %errorlevel% equ 0 (
+  echo --- Running static UE5 usmap/Shipping schema validation ---
+  python tools\scripts\verify_usmap_schema.py
+  if %errorlevel% neq 0 goto :failed
+)
+
 echo [OK] Production bin\SPF.asi, bin\tools\*, and all verification tests PASSED.
 popd
 exit /b 0

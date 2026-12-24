@@ -193,7 +193,7 @@ void SpfRuntimeHost::ReassertCameraAntiFadeIfEnabled(bool force) {
     if (!ue_bridge_.IsReady()) return;
     if (!config_.disable_camera_fade || store_.IsGlobalPaused()) return;
     const uint64_t now_ms = GetTickCount64();
-    if (!force && last_antifade_reassert_ms_ != 0 && (now_ms - last_antifade_reassert_ms_) < 1500u) {
+    if (!force && last_antifade_reassert_ms_ != 0 && (now_ms - last_antifade_reassert_ms_) < 350u) {
         return;
     }
     last_antifade_reassert_ms_ = now_ms;
@@ -493,6 +493,7 @@ bool SpfRuntimeHost::TryAutoDiscoverLiveUeSymbols() {
     ue_bridge_.Configure(refl.Profile(), refl.Symbols());
     if (cdos.player_controller_cdo) ue_bridge_.SetPlayerControllerClass(refl.GetObjectClass(cdos.player_controller_cdo));
     if (cdos.world_cdo) ue_bridge_.SetWorldClass(refl.GetObjectClass(cdos.world_cdo));
+    if (cdos.primitive_comp_cdo) ue_bridge_.SetPrimitiveComponentClass(refl.GetObjectClass(cdos.primitive_comp_cdo));
     if (cdos.live_game_engine) ue_bridge_.CacheLiveGameEngine(cdos.live_game_engine);
     if (cdos.widget_bp_lib_cdo) ue_bridge_.CacheWidgetLibrary(cdos.widget_bp_lib_cdo);
     if (cdos.kismet_sys_lib_cdo) ue_bridge_.CacheKismetLibrary(cdos.kismet_sys_lib_cdo);
@@ -1935,10 +1936,12 @@ bool SpfRuntimeHost::ExportDiagnosticsSnapshotLocked() {
             if (mi > 0) mods_str += ",";
             mods_str += reg.matched_mod_ids[mi];
         }
+        const bool is_hid = ue_bridge_.IsReady() && ue_bridge_.IsComponentHiddenFast(comp);
         std::snprintf(buf, sizeof(buf),
-                      "  - comp=0x%llX role=%s player=%d actor='%s' mesh='%s' mods=[%s]\n",
+                      "  - comp=0x%llX role=%s player=%d hidden=%d slept=%d actor='%s' mesh='%s' mods=[%s]\n",
                       static_cast<unsigned long long>(comp),
                       reg.role.c_str(), reg.is_player_pawn ? 1 : 0,
+                      is_hid ? 1 : 0, reg.slept_while_hidden ? 1 : 0,
                       reg.actor_name.c_str(), reg.mesh_short_name.c_str(),
                       mods_str.c_str());
         out += buf;
@@ -2234,6 +2237,8 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
 
     std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
     const auto lock_acquired = std::chrono::steady_clock::now();
+    ue_runtime_.ResetTickPerfBreakdown();
+    ue_bridge_.ResetSlowAssetRecord();
     uint64_t bind_us = 0, calibration_us = 0;
     auto elapsed_us = [](auto start) {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2275,6 +2280,11 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
             last_hide_uid_reassert_ms_ = 0;
             ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused(), true);
             ue_runtime_.ApplyHideUid(config_.hide_uid, true);
+            // Catch late-spawning SPGameSystems & PlayerPawn components after map load even when no character mods are bound.
+            if (config_.disable_camera_fade && !store_.IsGlobalPaused()) {
+                pending_reassert_antifade_uid_.store(true, std::memory_order_release);
+                SchedulePostBindVerify(500u, 2);
+            }
             ui_orchestrator_.OnMapTransition(store_, config_, ue_runtime_.CollectEntityCounts(), live_env);
         }
         if (pending_cutscene_resync_.exchange(false, std::memory_order_acq_rel)) {
@@ -2321,8 +2331,8 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 ue_runtime_.ResyncAllComponents(store_, live_env);
                 ui_orchestrator_.OnGenerationPublished(store_, config_, ue_runtime_.CollectEntityCounts(), live_env);
             }
-            ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
-            ue_runtime_.ApplyHideUid(config_.hide_uid, true);
+            // Query live PC & PlayerPawn BEFORE AntiFade so PC->GameSystemManager, PC->Outer UWorld fallback,
+            // and PlayerPawn DitherByCameraOption are immediately available on Frame 0!
             bool in_cutscene = false;
             void* player_pawn = nullptr;
             ue_bridge_.QueryLiveGameContext(in_cutscene, player_pawn, true);
@@ -2332,6 +2342,8 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
             const size_t bound = ue_vtable_hooker_.RunInitialMeshBindOnce(
                 ue_bridge_, discovered_cdos_, ue_runtime_, store_, live_env, now_ms);
             bind_us = elapsed_us(bind_start);
+            ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused());
+            ue_runtime_.ApplyHideUid(config_.hide_uid, true);
             const bool need_phys_retry = ue_runtime_.HasPendingPhysicsRetry();
             if (bound > 0 || need_phys_retry || ue_vtable_hooker_.TrackedLiveComponentCount() > 0) {
                 calibrate(false);
@@ -2350,6 +2362,8 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
             const bool map_changed = ue_bridge_.ConsumeMapContextChanged();
             if (ue_bridge_.ConsumePlayerPawnChanged()) {
                 ue_vtable_hooker_.RefreshPlayerPawnOwnership(ue_bridge_, ue_runtime_);
+                pending_reassert_antifade_uid_.store(true, std::memory_order_release);
+                SchedulePostBindVerify(150u, 1);
             }
             live_env.game_in_cutscene = live_env.game_in_cutscene || in_cutscene;
             if (map_changed) {
@@ -2358,6 +2372,10 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 last_hide_uid_reassert_ms_ = 0;
                 ue_runtime_.ApplyCameraAntiFade(config_.disable_camera_fade && !store_.IsGlobalPaused(), true);
                 ue_runtime_.ApplyHideUid(config_.hide_uid, true);
+                if (config_.disable_camera_fade && !store_.IsGlobalPaused()) {
+                    pending_reassert_antifade_uid_.store(true, std::memory_order_release);
+                    SchedulePostBindVerify(500u, 2);
+                }
                 ui_orchestrator_.OnMapTransition(store_, config_, ue_runtime_.CollectEntityCounts(), live_env);
             }
             if (live_env.game_in_cutscene != prev_in_cutscene_) {
@@ -2391,8 +2409,9 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 }
             }
             if (bound > 0 || ue_vtable_hooker_.TrackedLiveComponentCount() != prev_tracked) {
-                if (bound > 0 && !ue_vtable_hooker_.HasNativeShowMaterialSectionHook()) {
-                    SchedulePostBindVerify(150u, 2);
+                if (bound > 0) {
+                    pending_reassert_antifade_uid_.store(true, std::memory_order_release);
+                    SchedulePostBindVerify(150u, ue_vtable_hooker_.HasNativeShowMaterialSectionHook() ? 1 : 2);
                 }
                 BumpUiRevision();
                 if (panel_.IsOpen()) overlay_window_.Wake();
@@ -2420,6 +2439,10 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
             const bool want_reassert = pending_reassert_antifade_uid_.exchange(false, std::memory_order_acq_rel);
             if (want_reassert) {
                 ReassertCameraAntiFadeIfEnabled(false);
+                // Keep subsequent shots of a multi-shot map-transition verify armed for late-spawning SPGameSystems!
+                if (post_bind_verify_remaining_.load(std::memory_order_acquire) > 0) {
+                    pending_reassert_antifade_uid_.store(true, std::memory_order_release);
+                }
             }
             ReassertHideUidIfEnabled(false, bypass_uid_throttle);
             // Skip managed section polling completely once native C++ ShowMaterialSection detour is active!
@@ -2492,7 +2515,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
             }
         }
         if (!has_meta_cmds) {
-            ue_runtime_.ApplyCommands(frame_cmds, store_, live_env);
+            ue_runtime_.ApplyCommands(frame_cmds, store_, live_env, true);
         } else {
             std::vector<RuntimeCommand> apply_frame_cmds = frame_cmds;
             for (const auto& cmd : frame_cmds) {
@@ -2506,7 +2529,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                     store_.SetAnimationPlaying(cmd.mod_id, cmd.target_id, false, true, &apply_frame_cmds, cmd.source);
                 }
             }
-            ue_runtime_.ApplyCommands(apply_frame_cmds, store_, live_env);
+            ue_runtime_.ApplyCommands(apply_frame_cmds, store_, live_env, true);
         }
     }
     if (ui_orchestrator_.HasAnyActiveOverlay()) {
@@ -2544,24 +2567,35 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
         while (total_us > prev_max &&
                !perf_stats_.max_tick_us.compare_exchange_weak(prev_max, total_us, std::memory_order_relaxed)) {}
 
-        // Pure event-driven spike alert (ZERO periodic log spam!): warn ONLY on unexpected >= 3ms stalls.
+        // Pure event-driven spike alert (ZERO periodic log spam!): warn ONLY on unexpected >= 3ms stalls,
+        // including exact sub-phase breakdown, visible/hidden pooled component counts, and cold asset loads!
         if (total_us >= 3000u &&
             (perf_stats_.last_spike_log_ms == 0 || (now_ms - perf_stats_.last_spike_log_ms) >= 5000u)) {
             perf_stats_.last_spike_log_ms = now_ms;
+            const auto& tp = ue_runtime_.TickPerfBreakdown();
+            size_t vis_c = 0, hid_c = 0, npause_c = 0;
+            ue_runtime_.CollectComponentVisibilitySummary(vis_c, hid_c, npause_c);
+            std::string slow_asset;
+            uint64_t slow_asset_us = 0;
+            ue_bridge_.ConsumeSlowAssetRecord(slow_asset, slow_asset_us);
             SpfLogger::Instance().Log(
                 LogLevel::Warn, "PERF",
-                "Slow GameThread event: %lluus (lock_wait=%lluus discovery=%lluus bind=%lluus calibrate=%lluus anim=%lluus key=%lluus ui=%lluus initial=%d catch_up=%d tracked=%zu gobjects=%d ufunc_skip=%llu bone_q=%llu)",
+                "Slow GameThread event: %lluus (lock_wait=%lluus discovery=%lluus bind=%lluus calibrate=%lluus anim=%lluus key=%lluus ui=%lluus | sub: morph=%lluus animvar=%lluus mat=%lluus att=%lluus trace=%lluus sec=%lluus phys=%lluus hskip=%u | comps: vis=%zu hid=%zu npause=%zu | slow_asset=%s:%lluus | initial=%d catch_up=%d gobjects=%d)",
                 static_cast<unsigned long long>(total_us),
                 static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::microseconds>(
                     lock_acquired - tick_t0).count()),
                 static_cast<unsigned long long>(discovery_us), static_cast<unsigned long long>(bind_us),
                 static_cast<unsigned long long>(calibration_us), static_cast<unsigned long long>(anim_us),
                 static_cast<unsigned long long>(key_us), static_cast<unsigned long long>(elapsed_us(events_start)),
+                static_cast<unsigned long long>(tp.morph_us), static_cast<unsigned long long>(tp.anim_var_us),
+                static_cast<unsigned long long>(tp.material_us), static_cast<unsigned long long>(tp.attach_us),
+                static_cast<unsigned long long>(tp.trace_us), static_cast<unsigned long long>(tp.section_us),
+                static_cast<unsigned long long>(tp.physics_us), tp.hidden_skips,
+                vis_c, hid_c, npause_c,
+                slow_asset.empty() ? "none" : slow_asset.c_str(),
+                static_cast<unsigned long long>(slow_asset_us),
                 did_initial_bind ? 1 : 0, ue_vtable_hooker_.HasPendingDiscovery() ? 1 : 0,
-                ue_vtable_hooker_.TrackedLiveComponentCount(),
-                ue_bridge_.IsReady() ? ue_bridge_.CurrentGObjectsCount() : 0,
-                static_cast<unsigned long long>(ue_vtable_hooker_.UFuncFastSkips()),
-                static_cast<unsigned long long>(ue_bridge_.BoneQueryCount()));
+                ue_bridge_.IsReady() ? ue_bridge_.CurrentGObjectsCount() : 0);
         }
     };
 

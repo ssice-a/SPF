@@ -2853,12 +2853,20 @@ bool SpfUe54LiveBridge::ExecuteConsoleCommand(const std::string& cmd) {
 }
 
 void SpfUe54LiveBridge::SetAntiFadeProfile(const AntiFadeProfileConfig& prof) {
-    if (IsReady() && (!anti_fade_float_backups_.empty() || sp_camera_ignore_dither_applied_ || anti_fade_cvar_state_ != 0)) {
+    if (IsReady() &&
+        (!anti_fade_float_backups_.empty() || !anti_fade_dither_opt_backups_.empty() ||
+         sp_camera_ignore_dither_applied_ || anti_fade_cvar_state_ != 0)) {
         ApplyNativeCameraAntiFade(false);
     }
     anti_fade_profile_ = prof;
     anti_fade_profile_compiled_ = false;
     anti_fade_patched_configs_.clear();
+    cached_sp_system_classes_.clear();
+    cached_gsm_class_weak_ = {};
+    anti_fade_sys_classes_probed_ = false;
+    last_antifade_gobj_scan_ms_ = 0;
+    anti_fade_empty_diag_logged_ = false;
+    anti_fade_mpc_needs_reapply_ = false;
     cached_gsm_sig_valid_ = false;
     anti_fade_diag_mask_ = 0;
     EnsureAntiFadeProfileCompiled();
@@ -2916,7 +2924,7 @@ void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(std::vector<void*>& out_system
     if (nsys == 0) return;
 
     bool any_cached_died = false;
-    bool all_found = true;
+    size_t found_count = 0;
     for (size_t i = 0; i < nsys; ++i) {
         void* p = refl_.ResolveWeak(cached_sp_systems_[i]);
         if (!p && cached_sp_systems_[i].expected_ptr) {
@@ -2924,57 +2932,53 @@ void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(std::vector<void*>& out_system
             any_cached_died = true;
         }
         out_systems[i] = p;
-        if (!p) all_found = false;
+        if (p) ++found_count;
     }
-    if (all_found) {
+    if (found_count == nsys) {
         return; // O(1) fast path: all configured game systems already cached!
     }
 
-    void* world = ResolveLiveWorldFast();
-    if (!IsFastUserPtr(world) || !refl_.IsObjectAlive(world)) return;
-
     const auto& prof = refl_.Profile();
-    InvokeWithSeh([&]() {
-        if (off_world_game_instance_ == UINT32_MAX) {
-            uint32_t off = 0;
-            if (refl_.FindPropertyOffset(world, "OwningGameInstance", off, nullptr, false)) {
-                off_world_game_instance_ = off;
-            }
-        }
-        if (off_world_game_instance_ == UINT32_MAX) return;
-        void* gi = ReadAt<void*>(world, off_world_game_instance_);
-        if (!IsFastUserPtr(gi) || !refl_.IsObjectAlive(gi)) return;
+    const auto& syms = refl_.Symbols();
+    void* world = ResolveLiveWorldFast();
+    void* gi = nullptr;
+    void* pc = refl_.ResolveWeak(cached_pc_weak_);
+    if (!pc && world) pc = ResolvePlayerControllerFromWorldFast(world);
+    void* gsm = refl_.ResolveWeak(cached_gsm_weak_);
+    int32_t diag_map_num = -1;
+    size_t tmap_valid_entries = 0;
+    bool sig_cache_skipped = false;
 
-        if (off_gi_gsm_ == UINT32_MAX) {
-            uint32_t off = 0;
-            if (refl_.FindPropertyOffset(gi, "GameSystemManager", off, nullptr, false)) {
-                off_gi_gsm_ = off;
-            }
+    auto class_matches_hierarchy = [&](const void* cls_ptr, const std::string& target_name) -> bool {
+        const void* cur = cls_ptr;
+        for (int depth = 0; cur && depth < 8 && IsFastUserPtr(cur); ++depth) {
+            if (!refl_.IsObjectAlive(cur)) break;
+            if (EqualsIgnoreCase(refl_.GetObjectName(cur), target_name)) return true;
+            cur = ReadAt<const void*>(cur, prof.ustruct_super);
         }
-        if (off_gi_gsm_ == UINT32_MAX) return;
-        void* gsm = ReadAt<void*>(gi, off_gi_gsm_);
-        if (!IsFastUserPtr(gsm) || !refl_.IsObjectAlive(gsm)) return;
+        return false;
+    };
 
+    auto scan_gsm_tmaps = [&](void* target_gsm, bool allow_sig_skip) {
+        if (!IsFastUserPtr(target_gsm) || !refl_.IsObjectAlive(target_gsm)) return;
         if (off_gsm_map_ == UINT32_MAX) {
             uint32_t off = 0;
-            if (refl_.FindPropertyOffset(gsm, "m_mapGameSystem", off, nullptr, false)) {
+            if (refl_.FindPropertyOffset(target_gsm, "m_mapGameSystem", off, nullptr, false)) {
                 off_gsm_map_ = off;
             }
         }
         if (off_gsm_collected_map_ == UINT32_MAX) {
             uint32_t off = 0;
-            if (refl_.FindPropertyOffset(gsm, "CollectedGameSystem", off, nullptr, false)) {
+            if (refl_.FindPropertyOffset(target_gsm, "CollectedGameSystem", off, nullptr, false)) {
                 off_gsm_collected_map_ = off;
             }
         }
 
-        // O(1) fast skip when GameSystemManager, its sparse TMap AllocationFlags bitmask, and ArrayNum
-        // are unchanged AND no previously cached system just expired (handles BOTH absent dungeon systems
-        // AND UE TSparseArray free-list slot reuse without growing ArrayNum!).
-        auto compute_tmap_sig = [&](uint32_t map_off) -> uint64_t {
+        auto compute_tmap_sig = [&](uint32_t map_off, int32_t* out_num) -> uint64_t {
             if (map_off == UINT32_MAX) return 0xA5A5A5A5ULL;
-            const uint8_t* map_base = static_cast<const uint8_t*>(gsm) + map_off;
+            const uint8_t* map_base = static_cast<const uint8_t*>(target_gsm) + map_off;
             const int32_t array_num = ReadAt<int32_t>(map_base, 0x08);
+            if (out_num) *out_num = array_num;
             uint64_t sig = 14695981039346656037ULL ^ static_cast<uint32_t>(array_num);
             sig *= 1099511628211ULL;
             if (array_num > 0 && array_num <= 512) {
@@ -2999,36 +3003,27 @@ void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(std::vector<void*>& out_system
             }
             return sig;
         };
-        const uint64_t cur_map_sig = compute_tmap_sig(off_gsm_map_);
-        const uint64_t cur_coll_sig = compute_tmap_sig(off_gsm_collected_map_);
-        if (!any_cached_died &&
+
+        const uint64_t cur_map_sig = compute_tmap_sig(off_gsm_map_, &diag_map_num);
+        const uint64_t cur_coll_sig = compute_tmap_sig(off_gsm_collected_map_, nullptr);
+        if (allow_sig_skip && !any_cached_died &&
             cached_gsm_sig_valid_ &&
-            cached_gsm_weak_.expected_ptr == gsm &&
-            refl_.ResolveWeak(cached_gsm_weak_) == gsm &&
+            cached_gsm_weak_.expected_ptr == target_gsm &&
+            refl_.ResolveWeak(cached_gsm_weak_) == target_gsm &&
             cached_gsm_map_sig_ == cur_map_sig &&
             cached_gsm_collected_sig_ == cur_coll_sig) {
+            sig_cache_skipped = true;
             return;
         }
 
-        auto class_matches_hierarchy = [&](const void* cls_ptr, const std::string& target_name) -> bool {
-            const void* cur = cls_ptr;
-            for (int depth = 0; cur && depth < 8 && IsFastUserPtr(cur); ++depth) {
-                if (!refl_.IsObjectAlive(cur)) break;
-                if (EqualsIgnoreCase(refl_.GetObjectName(cur), target_name)) return true;
-                cur = ReadAt<const void*>(cur, prof.ustruct_super);
-            }
-            return false;
-        };
-
-        auto scan_system_tmap = [&](uint32_t map_off) {
-            if (map_off == UINT32_MAX) return;
-            const uint8_t* map_base = static_cast<const uint8_t*>(gsm) + map_off;
+        auto scan_single_tmap_stride = [&](uint32_t map_off, size_t elem_stride) -> size_t {
+            if (map_off == UINT32_MAX) return 0;
+            const uint8_t* map_base = static_cast<const uint8_t*>(target_gsm) + map_off;
             const uint8_t* elem_data = ReadAt<const uint8_t*>(map_base, 0x00);
             const int32_t array_num = ReadAt<int32_t>(map_base, 0x08);
             const int32_t array_max = ReadAt<int32_t>(map_base, 0x0C);
-            if (!IsFastUserPtr(elem_data) || array_num <= 0 || array_num > 512 || array_num > array_max) return;
+            if (!IsFastUserPtr(elem_data) || array_num <= 0 || array_num > 512 || array_num > array_max) return 0;
 
-            // Self-verify UE 5.4 TBitArray<TInlineAllocator<4>> AllocationFlags at +0x10
             const uint32_t* bit_words = nullptr;
             const int32_t num_bits = ReadAt<int32_t>(map_base, 0x28);
             const int32_t max_bits = ReadAt<int32_t>(map_base, 0x2C);
@@ -3041,20 +3036,21 @@ void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(std::vector<void*>& out_system
                 }
             }
 
-            constexpr size_t kElemStride = 24u;
+            size_t valid_pairs = 0;
             for (int32_t i = 0; i < array_num; ++i) {
                 if (bit_words) {
                     if ((bit_words[static_cast<size_t>(i) >> 5] & (1u << (static_cast<unsigned>(i) & 31u))) == 0u) {
                         continue;
                     }
                 }
-                const uint8_t* ep = elem_data + static_cast<size_t>(i) * kElemStride;
+                const uint8_t* ep = elem_data + static_cast<size_t>(i) * elem_stride;
                 void* key_cls = ReadAt<void*>(ep, 0x00);
                 void* sys_obj = ReadAt<void*>(ep, 0x08);
                 if (!IsFastUserPtr(key_cls) || !IsFastUserPtr(sys_obj)) continue;
                 if (!refl_.IsObjectAlive(key_cls) || !refl_.IsObjectAlive(sys_obj)) continue;
                 void* val_cls = refl_.GetObjectClass(sys_obj);
                 if (!IsFastUserPtr(val_cls) || !refl_.IsObjectAlive(val_cls)) continue;
+                ++valid_pairs;
 
                 for (size_t si = 0; si < nsys; ++si) {
                     if (out_systems[si]) continue;
@@ -3062,24 +3058,405 @@ void SpfUe54LiveBridge::DiscoverSpGameSystemsFast(std::vector<void*>& out_system
                         class_matches_hierarchy(val_cls, anti_fade_system_names_[si])) {
                         out_systems[si] = sys_obj;
                         cached_sp_systems_[si] = refl_.MakeWeak(sys_obj);
+                        ++found_count;
                     }
                 }
             }
+            return valid_pairs;
         };
 
-        scan_system_tmap(off_gsm_map_);
-        bool any_missing = false;
-        for (void* p : out_systems) {
-            if (!p) { any_missing = true; break; }
+        auto scan_single_tmap = [&](uint32_t map_off) {
+            size_t valid = scan_single_tmap_stride(map_off, 24u);
+            if (valid == 0 && map_off != UINT32_MAX) {
+                const int32_t arr_n = ReadAt<int32_t>(static_cast<const uint8_t*>(target_gsm) + map_off, 0x08);
+                if (arr_n > 0 && arr_n <= 512) {
+                    valid = scan_single_tmap_stride(map_off, 32u);
+                }
+            }
+            tmap_valid_entries += valid;
+        };
+
+        scan_single_tmap(off_gsm_map_);
+        if (found_count < nsys) {
+            scan_single_tmap(off_gsm_collected_map_);
         }
-        if (any_missing) {
-            scan_system_tmap(off_gsm_collected_map_);
+        cached_gsm_weak_ = refl_.MakeWeak(target_gsm);
+        // Only latch signature skip once the manager actually holds entries or matched systems
+        // (prevents an empty login-screen SPGameSystemManager from locking out later discovery!).
+        if (tmap_valid_entries > 0 || found_count > 0) {
+            cached_gsm_map_sig_ = cur_map_sig;
+            cached_gsm_collected_sig_ = cur_coll_sig;
+            cached_gsm_sig_valid_ = true;
         }
-        cached_gsm_weak_ = refl_.MakeWeak(gsm);
-        cached_gsm_map_sig_ = cur_map_sig;
-        cached_gsm_collected_sig_ = cur_coll_sig;
-        cached_gsm_sig_valid_ = true;
+    };
+
+    // Tier 1 + Tier 2: O(1) GameInstance / PlayerController -> SPGameSystemManager -> m_mapGameSystem
+    InvokeWithSeh([&]() {
+        if (!gsm) {
+            gi = ResolveLiveGameInstanceFast(world);
+            if (IsFastUserPtr(gi) && refl_.IsObjectAlive(gi)) {
+                if (off_gi_gsm_ == UINT32_MAX) {
+                    uint32_t off = 0;
+                    if (refl_.FindPropertyOffset(gi, "GameSystemManager", off, nullptr, false)) {
+                        off_gi_gsm_ = off;
+                    }
+                }
+                if (off_gi_gsm_ != UINT32_MAX) {
+                    void* cand = ReadAt<void*>(gi, off_gi_gsm_);
+                    if (IsFastUserPtr(cand) && refl_.IsObjectAlive(cand)) gsm = cand;
+                }
+            }
+        }
+        if (!gsm && IsFastUserPtr(pc) && refl_.IsObjectAlive(pc)) {
+            if (off_pc_gsm_ == UINT32_MAX) {
+                uint32_t off = 0;
+                if (refl_.FindPropertyOffset(pc, "GameSystemManager", off, nullptr, false)) {
+                    off_pc_gsm_ = off;
+                }
+            }
+            if (off_pc_gsm_ != UINT32_MAX) {
+                void* cand = ReadAt<void*>(pc, off_pc_gsm_);
+                if (IsFastUserPtr(cand) && refl_.IsObjectAlive(cand)) gsm = cand;
+            }
+        }
+        if (gsm) {
+            scan_gsm_tmaps(gsm, true);
+        }
     });
+
+    // Tier 3 (Unbreakable fallback): zero-alloc pointer-only GUObjectArray scan when GSM was unreachable,
+    // its TMap was empty/layout-changed, or 0 target systems matched (throttled >= 5s; reset on map transition!).
+    const bool need_gobj_fallback =
+        !sig_cache_skipped && (found_count < nsys) &&
+        (!gsm || tmap_valid_entries == 0 || found_count == 0);
+    size_t resolved_cls_hits = 0;
+    if (need_gobj_fallback && syms.gobjects && prof.gobjects_chunk_size > 0) {
+        const uint64_t now_ms = NowSteadyMs();
+        if (last_antifade_gobj_scan_ms_ == 0 || (now_ms >= last_antifade_gobj_scan_ms_ + 5000u)) {
+            last_antifade_gobj_scan_ms_ = now_ms;
+            const int32_t num_elems = std::min<int32_t>(
+                ReadAt<int32_t>(syms.gobjects, prof.gobjects_num_elements), 2'000'000);
+            const int32_t num_chunks = ReadAt<int32_t>(syms.gobjects, prof.gobjects_num_chunks);
+            const auto* chunks = ReadAt<const uint8_t* const*>(syms.gobjects, prof.gobjects_objects_ptr);
+
+            if (num_elems > 0 && IsFastUserPtr(chunks)) {
+                // Step 3A: Resolve UClass* for SPGameSystemManager + configured systems ONCE via CDOs
+                if (!anti_fade_sys_classes_probed_ || cached_sp_system_classes_.size() != nsys) {
+                    cached_sp_system_classes_.resize(nsys);
+                    InvokeWithSeh([&]() {
+                        for (int32_t i = 0; i < num_elems; ++i) {
+                            const uint32_t cidx = static_cast<uint32_t>(i) / prof.gobjects_chunk_size;
+                            if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) break;
+                            const uint8_t* chunk = chunks[cidx];
+                            if (!IsFastUserPtr(chunk)) continue;
+                            const uint8_t* item =
+                                chunk + static_cast<size_t>(static_cast<uint32_t>(i) % prof.gobjects_chunk_size) *
+                                            prof.fuobject_item_size;
+                            void* obj = ReadAt<void*>(item, prof.fuobject_item_object);
+                            const uint32_t flags = ReadAt<uint32_t>(item, prof.fuobject_item_flags);
+                            if (!IsFastUserPtr(obj) || (flags & prof.garbage_flags_mask) != 0) continue;
+                            int32_t uflags = 0;
+                            if (!SafeReadInt32Raw(static_cast<const uint8_t*>(obj) + prof.uobj_flags, uflags)) continue;
+                            if ((static_cast<uint32_t>(uflags) & kUObjDeadFlagsMask) != 0) continue;
+                            const bool is_cdo = (static_cast<uint32_t>(uflags) & 0x00000010u) != 0u;
+                            if (syms.module_base != 0 && !is_cdo) continue;
+
+                            const std::string name = refl_.GetObjectName(obj);
+                            if (name.size() > 9 && std::memcmp(name.data(), "Default__", 9) == 0) {
+                                const std::string_view cls_name(name.data() + 9, name.size() - 9);
+                                void* cls_ptr = refl_.GetObjectClass(obj);
+                                if (!IsFastUserPtr(cls_ptr) || !refl_.IsObjectAlive(cls_ptr)) continue;
+                                if (!cached_gsm_class_weak_.IsSet() &&
+                                    EqualsIgnoreCase(cls_name, "SPGameSystemManager")) {
+                                    cached_gsm_class_weak_ = refl_.MakeWeak(cls_ptr);
+                                }
+                                for (size_t si = 0; si < nsys; ++si) {
+                                    if (!cached_sp_system_classes_[si].IsSet() &&
+                                        EqualsIgnoreCase(cls_name, anti_fade_system_names_[si])) {
+                                        cached_sp_system_classes_[si] = refl_.MakeWeak(cls_ptr);
+                                    }
+                                }
+                            } else if (syms.module_base == 0 && EqualsIgnoreCase(refl_.GetClassName(obj), "Class")) {
+                                if (!cached_gsm_class_weak_.IsSet() &&
+                                    EqualsIgnoreCase(name, "SPGameSystemManager")) {
+                                    cached_gsm_class_weak_ = refl_.MakeWeak(obj);
+                                }
+                                for (size_t si = 0; si < nsys; ++si) {
+                                    if (!cached_sp_system_classes_[si].IsSet() &&
+                                        EqualsIgnoreCase(name, anti_fade_system_names_[si])) {
+                                        cached_sp_system_classes_[si] = refl_.MakeWeak(obj);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+
+                void* gsm_cls = refl_.ResolveWeak(cached_gsm_class_weak_);
+                std::vector<void*> target_clss(nsys, nullptr);
+                if (gsm_cls) ++resolved_cls_hits;
+                for (size_t si = 0; si < nsys && si < cached_sp_system_classes_.size(); ++si) {
+                    target_clss[si] = refl_.ResolveWeak(cached_sp_system_classes_[si]);
+                    if (target_clss[si]) ++resolved_cls_hits;
+                }
+                if (resolved_cls_hits > 0) {
+                    anti_fade_sys_classes_probed_ = true;
+                }
+
+                // Step 3B: Zero-alloc pure pointer scan for live SPGameSystemManager & SPGameSystem instances
+                if (resolved_cls_hits > 0) {
+                    void* found_gsm_via_gobj = nullptr;
+                    constexpr uint32_t kSkipFlags = 0x00000010u | 0x00000020u | kUObjDeadFlagsMask;
+                    InvokeWithSeh([&]() {
+                        for (int32_t i = 0; i < num_elems; ++i) {
+                            const uint32_t cidx = static_cast<uint32_t>(i) / prof.gobjects_chunk_size;
+                            if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) break;
+                            const uint8_t* chunk = chunks[cidx];
+                            if (!IsFastUserPtr(chunk)) continue;
+                            const uint8_t* item =
+                                chunk + static_cast<size_t>(static_cast<uint32_t>(i) % prof.gobjects_chunk_size) *
+                                            prof.fuobject_item_size;
+                            void* obj = ReadAt<void*>(item, prof.fuobject_item_object);
+                            const uint32_t flags = ReadAt<uint32_t>(item, prof.fuobject_item_flags);
+                            if (!IsFastUserPtr(obj) || (flags & prof.garbage_flags_mask) != 0) continue;
+                            int32_t uflags = 0;
+                            if (!SafeReadInt32Raw(static_cast<const uint8_t*>(obj) + prof.uobj_flags, uflags)) continue;
+                            if ((static_cast<uint32_t>(uflags) & kSkipFlags) != 0) continue;
+
+                            const void* cur = refl_.GetObjectClass(obj);
+                            for (int depth = 0; depth < 6 && IsFastUserPtr(cur); ++depth) {
+                                if (!gsm && !found_gsm_via_gobj && gsm_cls && cur == gsm_cls) {
+                                    found_gsm_via_gobj = obj;
+                                    cached_gsm_weak_ = refl_.MakeWeak(obj);
+                                }
+                                for (size_t si = 0; si < nsys; ++si) {
+                                    if (!out_systems[si] && target_clss[si] && cur == target_clss[si]) {
+                                        out_systems[si] = obj;
+                                        cached_sp_systems_[si] = refl_.MakeWeak(obj);
+                                        ++found_count;
+                                    }
+                                }
+                                if (prof.ustruct_super == 0) break;
+                                cur = ReadAt<const void*>(cur, prof.ustruct_super);
+                            }
+                            if ((gsm || found_gsm_via_gobj) && found_count == nsys) break;
+                        }
+                    });
+                    if (!gsm && found_gsm_via_gobj) {
+                        gsm = found_gsm_via_gobj;
+                        if (found_count < nsys) {
+                            InvokeWithSeh([&]() { scan_gsm_tmaps(gsm, false); });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (found_count == 0 && !anti_fade_empty_diag_logged_ && CurrentGObjectsCount() > 60000) {
+        anti_fade_empty_diag_logged_ = true;
+        SpfLogger::Instance().Log(
+            LogLevel::Warn, "UE54",
+            "AntiFade discovered 0 game systems (gobj=%d world=0x%llX gi=0x%llX pc=0x%llX gsm=0x%llX map_off=0x%X map_num=%d cls_hits=%zu/%zu)",
+            CurrentGObjectsCount(),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(world)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(gi)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pc)),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(gsm)),
+            off_gsm_map_ == UINT32_MAX ? 0u : off_gsm_map_,
+            diag_map_num,
+            resolved_cls_hits,
+            nsys + 1u);
+    }
+}
+
+bool SpfUe54LiveBridge::ApplyPrimitiveDitherByCameraOption(bool disable_fade, uint32_t& io_patched_count) {
+    // Silver Palace BasePass shader checks UPrimitiveComponent::DitherByCameraOption (EDitherByCameraOption):
+    //   0 = FollowMesh, 1 = ForceOn, 2 = ForceOff.
+    // Shipping builds ignore ExecuteConsoleCommand("r.DitherByCamera 0"), so calling
+    // UPrimitiveComponent::SetDitherByCameraOption(2) directly updates FPrimitiveSceneProxy via MarkRenderStateDirty()!
+    constexpr uint8_t kDitherByCameraForceOff = 2u;
+
+    auto invoke_set_dither_opt = [&](void* comp, uint8_t opt) -> bool {
+        if (!IsFastUserPtr(comp) || !refl_.IsObjectAlive(comp)) return false;
+        bool ok = false;
+        if (refl_.Symbols().process_event) {
+            ok = InvokeReflectedFunction(
+                comp, "SetDitherByCameraOption",
+                [&](void* buf, const std::vector<ReflectedParamInfo>& ps) {
+                    for (const auto& p : ps) {
+                        if (ParamNameMatches(p.name, {"NewOption", "Option", "InOption"})) {
+                            Ue54ReflectionReader::WriteIntParam(buf, p, static_cast<int64_t>(opt));
+                        }
+                    }
+                });
+        }
+        if (!ok && off_prim_dither_opt_ != UINT32_MAX) {
+            WriteAt<uint8_t>(comp, off_prim_dither_opt_, opt);
+            ok = true;
+        }
+        return ok;
+    };
+
+    if (!disable_fade) {
+        bool restored_any = false;
+        for (const auto& rec : anti_fade_dither_opt_backups_) {
+            void* comp = refl_.ResolveWeak(rec.comp_weak);
+            if (!comp) continue;
+            if (invoke_set_dither_opt(comp, rec.orig_opt)) {
+                ++io_patched_count;
+                restored_any = true;
+            }
+        }
+        if (!anti_fade_dither_opt_backups_.empty()) {
+            anti_fade_dither_opt_backups_.clear();
+            restored_any = true;
+        }
+        anti_fade_dither_opt_patched_.clear();
+        return restored_any;
+    }
+
+    const auto& prof = refl_.Profile();
+    auto is_primitive_comp = [&](void* comp) -> bool {
+        const void* cls = refl_.GetObjectClass(comp);
+        if (!IsFastUserPtr(cls) || !refl_.IsObjectAlive(cls)) return false;
+        if (primitive_component_class_ != nullptr) {
+            const void* cur = cls;
+            for (int depth = 0; depth < 12 && IsFastUserPtr(cur); ++depth) {
+                if (cur == primitive_component_class_) return true;
+                if (prof.ustruct_super == 0) break;
+                cur = ReadAt<const void*>(cur, prof.ustruct_super);
+            }
+            return false;
+        }
+        if (LookupCachedFunction(cls, "SetDitherByCameraOption") != nullptr) return true;
+        uint32_t probe_off = 0;
+        int32_t probe_esz = 0;
+        return refl_.FindPropertyOffset(comp, "DitherByCameraOption", probe_off, &probe_esz, false) && probe_esz == 1;
+    };
+
+    // 1) Fast O(N) drift check on already-backed-up components (~1ns/comp, 0 ProcessEvents in steady state!)
+    bool any_active = false;
+    InvokeWithSeh([&]() {
+        for (const auto& rec : anti_fade_dither_opt_backups_) {
+            void* comp = refl_.ResolveWeak(rec.comp_weak);
+            if (!comp) continue;
+            any_active = true;
+            const uint8_t cur = ReadAt<uint8_t>(comp, rec.offset);
+            if (cur != kDitherByCameraForceOff) {
+                invoke_set_dither_opt(comp, kDitherByCameraForceOff);
+            }
+        }
+    });
+
+    // 2) Gather active PlayerPawn + tracked components and their owner actors
+    std::vector<void*> actors;
+    std::vector<void*> direct_comps;
+    std::unordered_set<void*> seen_actors;
+    auto add_actor = [&](void* actor) {
+        if (IsFastUserPtr(actor) && refl_.IsObjectAlive(actor) && seen_actors.insert(actor).second &&
+            actors.size() < 32u) {
+            actors.push_back(actor);
+        }
+    };
+
+    if (void* pawn = GetCachedPlayerPawn()) {
+        add_actor(pawn);
+    } else if (void* pc = refl_.ResolveWeak(cached_pc_weak_)) {
+        if (off_pc_pawn_ != UINT32_MAX) {
+            void* raw_pawn = ReadAt<void*>(pc, off_pc_pawn_);
+            if (IsFastUserPtr(raw_pawn) && refl_.IsObjectAlive(raw_pawn)) add_actor(raw_pawn);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        for (const auto& kv : component_weaks_) {
+            if (direct_comps.size() >= 64u) break;
+            if (void* tc = refl_.ResolveWeak(kv.second)) {
+                direct_comps.push_back(tc);
+            }
+        }
+    }
+    for (void* tc : direct_comps) {
+        add_actor(refl_.GetObjectOuter(tc));
+    }
+
+    auto patch_prim = [&](void* comp) {
+        if (!IsFastUserPtr(comp) || !refl_.IsObjectAlive(comp)) return;
+        auto it = anti_fade_dither_opt_patched_.find(comp);
+        if (it != anti_fade_dither_opt_patched_.end() && refl_.ResolveWeak(it->second) == comp) {
+            return; // Already tracked & drift-checked above!
+        }
+        if (!is_primitive_comp(comp)) return;
+        if (off_prim_dither_opt_ == UINT32_MAX) {
+            uint32_t off = 0;
+            int32_t esz = 0;
+            if (!refl_.FindPropertyOffset(comp, "DitherByCameraOption", off, &esz, false) || esz != 1) {
+                return;
+            }
+            off_prim_dither_opt_ = off;
+        }
+        const uint8_t cur_opt = ReadAt<uint8_t>(comp, off_prim_dither_opt_);
+        if (cur_opt == kDitherByCameraForceOff) return;
+        if (anti_fade_dither_opt_backups_.size() >= 512u) return;
+        const UeWeakObjectHandle w = refl_.MakeWeak(comp);
+        anti_fade_dither_opt_backups_.push_back({w, off_prim_dither_opt_, cur_opt});
+        anti_fade_dither_opt_patched_[comp] = w;
+        if (invoke_set_dither_opt(comp, kDitherByCameraForceOff)) {
+            ++io_patched_count;
+            any_active = true;
+        }
+    };
+
+    // 3) Traverse RootComponent -> recursive USceneComponent::AttachChildren (zero UE TArray return leaks!)
+    InvokeWithSeh([&]() {
+        std::unordered_set<void*> visited_comps;
+        std::vector<void*> stack;
+        stack.reserve(32u);
+
+        for (void* actor : actors) {
+            uint32_t root_off = UINT32_MAX;
+            if (!refl_.FindPropertyOffset(actor, "RootComponent", root_off, nullptr, false)) continue;
+            off_actor_root_comp_ = root_off;
+            void* root = ReadAt<void*>(actor, root_off);
+            if (!IsFastUserPtr(root) || !refl_.IsObjectAlive(root)) continue;
+            if (visited_comps.insert(root).second) stack.push_back(root);
+        }
+        for (void* tc : direct_comps) {
+            if (visited_comps.insert(tc).second) stack.push_back(tc);
+        }
+
+        size_t walked = 0;
+        while (!stack.empty() && walked < 256u) {
+            void* sc = stack.back();
+            stack.pop_back();
+            ++walked;
+            if (!IsFastUserPtr(sc) || !refl_.IsObjectAlive(sc)) continue;
+
+            patch_prim(sc);
+
+            if (off_scene_attach_children_ == UINT32_MAX) {
+                uint32_t off = 0;
+                if (refl_.FindPropertyOffset(sc, "AttachChildren", off, nullptr, false)) {
+                    off_scene_attach_children_ = off;
+                }
+            }
+            if (off_scene_attach_children_ != UINT32_MAX) {
+                const auto children = ReadAt<UeTArray<void*>>(sc, off_scene_attach_children_);
+                if (IsFastUserPtr(children.data) && children.num > 0 && children.num <= 128 &&
+                    children.num <= children.max) {
+                    for (int32_t ci = 0; ci < children.num; ++ci) {
+                        void* ch = children.data[ci];
+                        if (IsFastUserPtr(ch) && refl_.IsObjectAlive(ch) && visited_comps.insert(ch).second) {
+                            stack.push_back(ch);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    return any_active;
 }
 
 bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
@@ -3132,6 +3509,10 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
             restored_any = true;
         }
         anti_fade_patched_configs_.clear();
+        uint32_t restored_dither_opt = 0;
+        if (ApplyPrimitiveDitherByCameraOption(false, restored_dither_opt)) {
+            restored_any = true;
+        }
         if (anti_fade_cvar_state_ != 0) {
             for (const auto& cv : anti_fade_profile_.cvars) {
                 if (!cv.name.empty() && !cv.restore_value.empty()) {
@@ -3141,12 +3522,13 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
             anti_fade_cvar_state_ = 0;
             restored_any = true;
         }
+        anti_fade_mpc_needs_reapply_ = false;
         anti_fade_diag_mask_ = 0;
         if (restored_any) {
             SpfLogger::Instance().Log(
                 LogLevel::Info, "UE54",
-                "Native anti-fade disabled & restored (fields=%zu cvars=%zu)",
-                restored_fields, anti_fade_profile_.cvars.size());
+                "Native anti-fade disabled & restored (fields=%zu dither_opt=%u cvars=%zu)",
+                restored_fields, restored_dither_opt, anti_fade_profile_.cvars.size());
         }
         return restored_any;
     }
@@ -3277,6 +3659,20 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
         }
     });
 
+    // Layer 5B: Direct per-component UPrimitiveComponent::SetDitherByCameraOption(ForceOff=2)
+    // Bypasses Shipping-locked r.DitherByCamera CVar on PlayerPawn head/hair/face/body/weapon + tracked comps!
+    uint32_t patched_dither_opt = 0;
+    if (ApplyPrimitiveDitherByCameraOption(true, patched_dither_opt)) {
+        applied_any = true;
+    }
+    if (patched_dither_opt > 0u) {
+        constexpr uint32_t kDitherOptBit = 1u << 29;
+        if ((anti_fade_diag_mask_ & kDitherOptBit) == 0u) {
+            new_diag_bits |= kDitherOptBit;
+            append_diag("DitherOpt=%u", patched_dither_opt);
+        }
+    }
+
     // Layer 6: Global UE renderer camera-dither CVars (once per enable / map load)
     if (anti_fade_cvar_state_ != 1 && !anti_fade_profile_.cvars.empty()) {
         int ok_cnt = 0;
@@ -3296,6 +3692,22 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
         }
     }
 
+    // Whenever ANY game system/config (bits 0..28) is newly discovered/patched (e.g., SPRoleManagerSystem
+    // spawning after map load and writing CameraDitherRadiusWS=100 into MPC_Weather), erase our anti-fade MPC
+    // cache entries and signal SpfUeRuntime::ReassertCameraAntiFade() to re-push MPC_Weather / MPC_Weather_Local!
+    if ((new_diag_bits & 0x1FFFFFFFu) != 0u) {
+        {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            for (const auto& rule : anti_fade_profile_.mpc_scalars) {
+                if (rule.asset_path.empty() || rule.param_name.empty()) continue;
+                const std::string cache_key =
+                    ToLowerAscii(NormalizeUePath(rule.asset_path)) + "|" + ToLowerAscii(rule.param_name);
+                mpc_scalar_cache_.erase(cache_key);
+            }
+        }
+        anti_fade_mpc_needs_reapply_ = true;
+    }
+
     if (new_diag_bits != 0u) {
         anti_fade_diag_mask_ |= new_diag_bits;
         SpfLogger::Instance().Log(
@@ -3304,6 +3716,12 @@ bool SpfUe54LiveBridge::ApplyNativeCameraAntiFade(bool disable_fade) {
             anti_fade_diag_mask_, diag_detail.c_str());
     }
     return applied_any;
+}
+
+bool SpfUe54LiveBridge::ConsumeAntiFadeMpcNeedsReapply() {
+    const bool v = anti_fade_mpc_needs_reapply_;
+    anti_fade_mpc_needs_reapply_ = false;
+    return v;
 }
 
 void SpfUe54LiveBridge::InvalidateAntiFadeMpcCache() {
@@ -3348,12 +3766,13 @@ std::string SpfUe54LiveBridge::BuildUpdateResilienceDiagnostics() const {
     out += buf;
 
     std::snprintf(buf, sizeof(buf),
-                  "  AntiFade: configured_systems=%zu field_rules=%zu cvars=%zu mpcs=%zu | live_backups=%zu ignore_dither=%d cvar_state=%d\n",
+                  "  AntiFade: configured_systems=%zu field_rules=%zu cvars=%zu mpcs=%zu | live_backups=%zu dither_opt=%zu ignore_dither=%d cvar_state=%d\n",
                   anti_fade_system_names_.size(),
                   anti_fade_profile_.field_rules.size(),
                   anti_fade_profile_.cvars.size(),
                   anti_fade_profile_.mpc_scalars.size(),
                   anti_fade_float_backups_.size(),
+                  anti_fade_dither_opt_backups_.size(),
                   sp_camera_ignore_dither_applied_ ? 1 : 0,
                   anti_fade_cvar_state_);
     out += buf;
@@ -3450,18 +3869,27 @@ std::string SpfUe54LiveBridge::BuildUpdateResilienceDiagnostics() const {
 }
 
 void SpfUe54LiveBridge::RestoreAntiFadeMemoryOnly() {
-    if (anti_fade_float_backups_.empty()) return;
-    InvokeWithSeh([&]() {
-        for (const auto& rec : anti_fade_float_backups_) {
-            void* obj = refl_.ResolveWeak(rec.obj_weak);
-            if (!obj) continue;
-            WriteAt<float>(obj, rec.offset, rec.orig_value);
-        }
-    });
+    if (!anti_fade_float_backups_.empty() || !anti_fade_dither_opt_backups_.empty()) {
+        InvokeWithSeh([&]() {
+            for (const auto& rec : anti_fade_float_backups_) {
+                void* obj = refl_.ResolveWeak(rec.obj_weak);
+                if (!obj) continue;
+                WriteAt<float>(obj, rec.offset, rec.orig_value);
+            }
+            for (const auto& rec : anti_fade_dither_opt_backups_) {
+                void* comp = refl_.ResolveWeak(rec.comp_weak);
+                if (!comp) continue;
+                WriteAt<uint8_t>(comp, rec.offset, rec.orig_opt);
+            }
+        });
+    }
     anti_fade_float_backups_.clear();
     anti_fade_patched_configs_.clear();
+    anti_fade_dither_opt_backups_.clear();
+    anti_fade_dither_opt_patched_.clear();
     sp_camera_ignore_dither_applied_ = false;
     anti_fade_cvar_state_ = 0;
+    anti_fade_mpc_needs_reapply_ = false;
     anti_fade_diag_mask_ = 0;
 }
 

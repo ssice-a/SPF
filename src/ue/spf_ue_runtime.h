@@ -120,10 +120,18 @@ public:
     void UpdateComponentPlayerPawnFlag(UeComponentHandle comp, bool is_player_pawn);
 
     // Apply dirty state / runtime commands produced by hotkeys, panel, or F10 reload across all active components.
+    // Pass skip_hidden_continuous=true for 60Hz curve/spring/interact ticks so hidden pooled actors sleep at 0 CPU
+    // and catch up seamlessly on their first visible tick.
     void ApplyCommands(
         const std::vector<RuntimeCommand>& cmds,
         const SpfStateStore& store,
-        const ExprEvalContext& env_ctx);
+        const ExprEvalContext& env_ctx,
+        bool skip_hidden_continuous = false);
+
+    void ResetTickPerfBreakdown() { tick_perf_ = {}; }
+    const RuntimeTickPerfBreakdown& TickPerfBreakdown() const { return tick_perf_; }
+    void CollectComponentVisibilitySummary(
+        size_t& out_visible, size_t& out_hidden, size_t& out_niagara_paused) const;
 
     // Per-frame compositor tick: steps Layer-2 [Transition*] dissolve progress & updates MID scalars/visibility.
     void StepFrame(double dt);
@@ -291,6 +299,7 @@ private:
     std::unordered_map<UeComponentHandle, CachedMaterialHeaders> cached_mat_headers_;
     uint64_t total_section_heals_ = 0;
     uint64_t entity_count_revision_ = 1;
+    RuntimeTickPerfBreakdown tick_perf_{};
     bool camera_fade_disabled_applied_ = false;
     bool hide_uid_applied_ = false;
 

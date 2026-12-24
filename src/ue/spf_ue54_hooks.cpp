@@ -863,11 +863,15 @@ void SpfUe54ClassVTableHooker::DispatchHookedUFunctionExec(
                 // feed it directly so QueryLiveGameContext resolves in O(1) (~10ns) with ZERO 488k GUObjectArray scan!
                 self->bridge_->NotifyLivePlayerController(context);
                 self->bridge_->QueryLiveGameContext(in_cut, pawn, true);
-                if (self->bridge_->ConsumePlayerPawnChanged()) {
+                const bool pawn_changed = self->bridge_->ConsumePlayerPawnChanged();
+                if (pawn_changed) {
                     self->RefreshPlayerPawnOwnership(*self->bridge_, self->ctx_->ue_runtime);
                 }
                 if (self->on_context_change_cb_) {
                     self->on_context_change_cb_(in_cut);
+                }
+                if (pawn_changed && self->on_lifecycle_change_cb_) {
+                    self->on_lifecycle_change_cb_();
                 }
             }
             const uint64_t ctx_us = timer.StopAndGetUs();

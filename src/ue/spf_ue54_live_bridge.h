@@ -84,6 +84,7 @@ public:
     void CacheMaterialLibrary(void* cdo) { cached_kml_cdo_weak_ = refl_.MakeWeak(cdo); }
     void CacheGameplayStatics(void* cdo) { cached_gps_cdo_weak_ = refl_.MakeWeak(cdo); }
     void SetWorldClass(const void* world_class) { world_class_ = world_class; }
+    void SetPrimitiveComponentClass(const void* prim_class) { primitive_component_class_ = prim_class; }
     // O(1) event-driven cleanup called directly from OnUnregister() — replaces 30s periodic cache sweeps!
     void EvictComponentCaches(UeComponentHandle comp);
     size_t TrackedCacheEntryCount() const;
@@ -241,6 +242,19 @@ public:
     bool QueryMaterialSectionVisible(UeComponentHandle comp, int lod, int section_index, bool& out_visible) override;
     bool IsComponentOnScreen(UeComponentHandle comp, EntitySource source, bool& out_on_screen) override;
     ComponentVisibilityStatus QueryComponentVisibility(UeComponentHandle comp, EntitySource source) override;
+    bool IsComponentHiddenFast(UeComponentHandle comp) const override;
+    void ResetSlowAssetRecord() {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        last_slow_asset_path_.clear();
+        last_slow_asset_us_ = 0;
+    }
+    void ConsumeSlowAssetRecord(std::string& out_path, uint64_t& out_us) {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        out_path = std::move(last_slow_asset_path_);
+        out_us = last_slow_asset_us_;
+        last_slow_asset_path_.clear();
+        last_slow_asset_us_ = 0;
+    }
     void EnsureMorphTargetCompatible(UeComponentHandle comp) override {
         EnsureMorphTargetCompatibleOnComponent(comp);
     }
@@ -287,6 +301,7 @@ public:
         float r, float g, float b, float a) override;
     bool ApplyNativeCameraAntiFade(bool disable_fade) override;
     void InvalidateAntiFadeMpcCache() override;
+    bool ConsumeAntiFadeMpcNeedsReapply() override;
     void RestoreAntiFadeMemoryOnly();
     bool ApplyNativeHideUid(bool hide_uid, bool force_rescan = false) override;
     bool InspectWidgetTreeForHideUid(void* root_widget);
@@ -651,6 +666,7 @@ private:
     bool ExecuteConsoleCommand(const std::string& cmd);
     void EnsureAntiFadeProfileCompiled();
     void DiscoverSpGameSystemsFast(std::vector<void*>& out_systems);
+    bool ApplyPrimitiveDitherByCameraOption(bool disable_fade, uint32_t& io_patched_count);
     void EnsureHideUidProfileCompiled();
     bool MatchHideUidClassGroup(const void* uclass, int32_t& out_group_idx, bool& out_is_user_widget);
     bool ReadWidgetVisibilityFast(void* widget, uint8_t& out_vis);
@@ -672,6 +688,7 @@ private:
     void TrackCompMidPtrLocked(UeComponentHandle comp, void* mid_ptr);
     void TrackCompMontageKeyLocked(UeComponentHandle comp, const std::string& mkey);
     void* ResolveLiveWorldFast() const;
+    void* ResolveLiveGameInstanceFast(void* world) const;
     void* ResolvePlayerControllerFromWorldFast(void* world) const;
     UeWidgetHandle CreateWidgetForPlayer(void* uclass, void* world, void* owning_pc);
     bool ReadWritePlayerShowMouseCursor(void* pc, bool write, bool new_val, bool& out_cur);
@@ -1116,6 +1133,7 @@ private:
     mutable std::unordered_map<const void*, CachedAnimClassCdo> anim_cdo_cache_;
     const void* player_controller_class_ = nullptr;
     const void* world_class_ = nullptr;
+    const void* primitive_component_class_ = nullptr;
     const void* user_widget_class_ = nullptr;
     UeWeakObjectHandle cached_pc_weak_{};
     UeWeakObjectHandle cached_engine_weak_{};
@@ -1125,7 +1143,9 @@ private:
     UeWeakObjectHandle cached_gps_cdo_weak_{};
     UeWeakObjectHandle cached_player_pawn_weak_{};
     mutable uint32_t off_engine_game_viewport_ = UINT32_MAX;
+    mutable uint32_t off_engine_game_instance_ = UINT32_MAX;
     mutable uint32_t off_viewport_world_ = UINT32_MAX;
+    mutable uint32_t off_viewport_game_instance_ = UINT32_MAX;
     mutable uint32_t off_world_game_instance_ = UINT32_MAX;
     mutable uint32_t off_gi_local_players_ = UINT32_MAX;
     mutable uint32_t off_lp_player_controller_ = UINT32_MAX;
@@ -1162,16 +1182,23 @@ private:
     bool has_logged_context_ = false;
     bool map_context_changed_ = false;
     bool player_pawn_changed_ = false;
-    bool comp_vis_props_probed_ = false;
-    uint32_t off_scene_comp_visible_ = UINT32_MAX;
-    uint8_t scene_comp_visible_boff_ = 0;
-    uint8_t scene_comp_visible_bmask_ = 0;
-    uint8_t scene_comp_visible_fmask_ = 0;
-    bool actor_hidden_prop_probed_ = false;
-    uint32_t off_actor_hidden_ = UINT32_MAX;
-    uint8_t actor_hidden_boff_ = 0;
-    uint8_t actor_hidden_bmask_ = 0;
-    uint8_t actor_hidden_fmask_ = 0;
+    mutable bool comp_vis_props_probed_ = false;
+    mutable uint32_t off_scene_comp_visible_ = UINT32_MAX;
+    mutable uint8_t scene_comp_visible_boff_ = 0;
+    mutable uint8_t scene_comp_visible_bmask_ = 0;
+    mutable uint8_t scene_comp_visible_fmask_ = 0;
+    mutable uint32_t off_scene_comp_hidden_in_game_ = UINT32_MAX;
+    mutable uint8_t scene_comp_hig_boff_ = 0;
+    mutable uint8_t scene_comp_hig_bmask_ = 0;
+    mutable uint8_t scene_comp_hig_fmask_ = 0;
+    mutable bool actor_hidden_prop_probed_ = false;
+    mutable uint32_t off_actor_hidden_ = UINT32_MAX;
+    mutable uint8_t actor_hidden_boff_ = 0;
+    mutable uint8_t actor_hidden_bmask_ = 0;
+    mutable uint8_t actor_hidden_fmask_ = 0;
+    mutable UeWeakObjectHandle actor_hidden_owner_cls_weak_{};
+    std::string last_slow_asset_path_;
+    uint64_t last_slow_asset_us_ = 0;
     uint64_t last_context_query_tick_ms_ = 0;
     uint64_t last_pc_scan_tick_ms_ = 0;
     bool cached_in_cutscene_ = false;
@@ -1218,21 +1245,38 @@ private:
         uint32_t cached_cfg_prop_off = UINT32_MAX;
         std::vector<size_t> rule_indices;
     };
+    struct AntiFadeDitherOptBackup {
+        UeWeakObjectHandle comp_weak;
+        uint32_t offset = 0;
+        uint8_t orig_opt = 0;
+    };
     AntiFadeProfileConfig anti_fade_profile_ = AntiFadeProfileConfig::Defaults();
     bool anti_fade_profile_compiled_ = false;
     size_t anti_fade_ignore_dither_sys_idx_ = SIZE_MAX;
     std::vector<std::string> anti_fade_system_names_;
     std::vector<UeWeakObjectHandle> cached_sp_systems_;
+    std::vector<UeWeakObjectHandle> cached_sp_system_classes_;
+    UeWeakObjectHandle cached_gsm_class_weak_{};
+    bool anti_fade_sys_classes_probed_ = false;
+    uint64_t last_antifade_gobj_scan_ms_ = 0;
+    bool anti_fade_empty_diag_logged_ = false;
+    bool anti_fade_mpc_needs_reapply_ = false;
     std::vector<CompiledAntiFadeGroup> anti_fade_groups_;
     std::vector<AntiFadeFloatBackup> anti_fade_float_backups_;
     std::unordered_map<void*, UeWeakObjectHandle> anti_fade_patched_configs_;
+    std::vector<AntiFadeDitherOptBackup> anti_fade_dither_opt_backups_;
+    std::unordered_map<void*, UeWeakObjectHandle> anti_fade_dither_opt_patched_;
     UeWeakObjectHandle cached_gsm_weak_{};
     uint64_t cached_gsm_map_sig_ = 0;
     uint64_t cached_gsm_collected_sig_ = 0;
     bool cached_gsm_sig_valid_ = false;
     uint32_t off_gi_gsm_ = UINT32_MAX;
+    uint32_t off_pc_gsm_ = UINT32_MAX;
     uint32_t off_gsm_map_ = UINT32_MAX;
     uint32_t off_gsm_collected_map_ = UINT32_MAX;
+    uint32_t off_actor_root_comp_ = UINT32_MAX;
+    uint32_t off_scene_attach_children_ = UINT32_MAX;
+    uint32_t off_prim_dither_opt_ = UINT32_MAX;
     bool sp_camera_ignore_dither_applied_ = false;
     int anti_fade_cvar_state_ = 0; // 0=inactive/restored, 1=applied in current world, 2=applied before map transition (needs re-apply or restore)
     uint32_t anti_fade_diag_mask_ = 0;

@@ -744,6 +744,38 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches() {
             ++it;
         }
     }
+    anti_fade_dither_opt_backups_.erase(
+        std::remove_if(anti_fade_dither_opt_backups_.begin(), anti_fade_dither_opt_backups_.end(),
+                       [&](const AntiFadeDitherOptBackup& b) { return !refl_.ResolveWeak(b.comp_weak); }),
+        anti_fade_dither_opt_backups_.end());
+    for (auto it = anti_fade_dither_opt_patched_.begin(); it != anti_fade_dither_opt_patched_.end(); ) {
+        if (!refl_.ResolveWeak(it->second)) {
+            it = anti_fade_dither_opt_patched_.erase(it);
+            ++evicted;
+        } else {
+            ++it;
+        }
+    }
+    if (cached_gsm_class_weak_.expected_ptr && !refl_.ResolveWeak(cached_gsm_class_weak_)) {
+        cached_gsm_class_weak_ = {};
+        anti_fade_sys_classes_probed_ = false;
+        ++evicted;
+    }
+    if (actor_hidden_owner_cls_weak_.expected_ptr && !refl_.ResolveWeak(actor_hidden_owner_cls_weak_)) {
+        actor_hidden_owner_cls_weak_ = {};
+        actor_hidden_prop_probed_ = false;
+        off_actor_hidden_ = UINT32_MAX;
+        ++evicted;
+    }
+    for (auto& cw : cached_sp_system_classes_) {
+        if (cw.expected_ptr && !refl_.ResolveWeak(cw)) {
+            cw = {};
+            anti_fade_sys_classes_probed_ = false;
+            ++evicted;
+        }
+    }
+    last_antifade_gobj_scan_ms_ = 0;
+    anti_fade_empty_diag_logged_ = false;
     if (cached_gps_cdo_weak_.expected_ptr && !refl_.ResolveWeak(cached_gps_cdo_weak_)) {
         cached_gps_cdo_weak_ = {};
         ++evicted;
@@ -2135,7 +2167,7 @@ ComponentVisibilityStatus SpfUe54LiveBridge::QueryComponentVisibility(UeComponen
         return st;
     }
 
-    // Probe direct FProperty bitfield offsets ONCE so visibility checks avoid 3 redundant ProcessEvents per call!
+    // Probe direct FProperty bitfield offsets ONCE so visibility checks avoid redundant ProcessEvents per call!
     if (!comp_vis_props_probed_) {
         comp_vis_props_probed_ = true;
         uint32_t off = 0;
@@ -2146,6 +2178,16 @@ ComponentVisibilityStatus SpfUe54LiveBridge::QueryComponentVisibility(UeComponen
                 scene_comp_visible_boff_ = bs.byte_off;
                 scene_comp_visible_bmask_ = bs.byte_mask;
                 scene_comp_visible_fmask_ = bs.field_mask;
+            }
+        }
+        uint32_t hig_off = 0;
+        if (const void* hf = refl_.FindPropertyField(obj, "bHiddenInGame", hig_off, nullptr, false)) {
+            const BoolBitSpec bs = ExtractBoolBitSpec(refl_, hf);
+            if (bs.byte_mask != 0) {
+                off_scene_comp_hidden_in_game_ = hig_off;
+                scene_comp_hig_boff_ = bs.byte_off;
+                scene_comp_hig_bmask_ = bs.byte_mask;
+                scene_comp_hig_fmask_ = bs.field_mask;
             }
         }
     }
@@ -2169,6 +2211,14 @@ ComponentVisibilityStatus SpfUe54LiveBridge::QueryComponentVisibility(UeComponen
                            }
                        }
                    })) {
+    }
+    if (off_scene_comp_hidden_in_game_ != UINT32_MAX) {
+        const bool comp_hig = ReadBoolBitSpec(
+            obj, off_scene_comp_hidden_in_game_,
+            {scene_comp_hig_boff_, scene_comp_hig_bmask_, scene_comp_hig_fmask_});
+        any_checked = true;
+        if (comp_hig) comp_visible = false;
+        has_vis = true;
     }
     if (has_vis) {
         any_checked = true;
@@ -2196,20 +2246,51 @@ ComponentVisibilityStatus SpfUe54LiveBridge::QueryComponentVisibility(UeComponen
     }
     if (owner && refl_.IsObjectAlive(owner)) {
         if (!actor_hidden_prop_probed_) {
-            actor_hidden_prop_probed_ = true;
             uint32_t off = 0;
             if (const void* hf = refl_.FindPropertyField(owner, "bHidden", off, nullptr, false)) {
                 const BoolBitSpec bs = ExtractBoolBitSpec(refl_, hf);
                 if (bs.byte_mask != 0) {
+                    actor_hidden_prop_probed_ = true;
                     off_actor_hidden_ = off;
                     actor_hidden_boff_ = bs.byte_off;
                     actor_hidden_bmask_ = bs.byte_mask;
                     actor_hidden_fmask_ = bs.field_mask;
+                    // Record the base UClass (AActor) that declares bHidden so non-AActor outers are never read at off_actor_hidden_.
+                    const void* cur_cls = refl_.GetObjectClass(owner);
+                    const void* owner_cls = cur_cls;
+                    const uint32_t super_off = refl_.Profile().ustruct_super;
+                    for (int depth = 0; depth < 16 && IsFastUserPtr(cur_cls); ++depth) {
+                        uint32_t tmp_off = 0;
+                        if (!refl_.FindPropertyOffset(cur_cls, "bHidden", tmp_off, nullptr, true)) break;
+                        owner_cls = cur_cls;
+                        if (super_off == 0) break;
+                        cur_cls = ReadAt<const void*>(cur_cls, super_off);
+                    }
+                    if (IsFastUserPtr(owner_cls)) {
+                        actor_hidden_owner_cls_weak_ = refl_.MakeWeak(owner_cls);
+                    }
+                }
+            }
+        }
+        bool owner_is_actor_cls = (off_actor_hidden_ != UINT32_MAX);
+        if (owner_is_actor_cls && actor_hidden_owner_cls_weak_.IsSet()) {
+            const void* base_cls = refl_.ResolveWeak(actor_hidden_owner_cls_weak_);
+            if (base_cls) {
+                owner_is_actor_cls = false;
+                const void* cur_cls = refl_.GetObjectClass(owner);
+                const uint32_t super_off = refl_.Profile().ustruct_super;
+                for (int depth = 0; depth < 16 && IsFastUserPtr(cur_cls); ++depth) {
+                    if (cur_cls == base_cls) {
+                        owner_is_actor_cls = true;
+                        break;
+                    }
+                    if (super_off == 0) break;
+                    cur_cls = ReadAt<const void*>(cur_cls, super_off);
                 }
             }
         }
         bool has_hidden = false;
-        if (off_actor_hidden_ != UINT32_MAX) {
+        if (owner_is_actor_cls) {
             owner_hidden = ReadBoolBitSpec(
                 owner, off_actor_hidden_,
                 {actor_hidden_boff_, actor_hidden_bmask_, actor_hidden_fmask_});
@@ -2286,6 +2367,102 @@ bool SpfUe54LiveBridge::IsComponentOnScreen(UeComponentHandle comp, EntitySource
     if (!st.supported) return false;
     out_on_screen = st.visible_unhidden && st.recently_rendered;
     return true;
+}
+
+bool SpfUe54LiveBridge::IsComponentHiddenFast(UeComponentHandle comp) const {
+    if (comp == 0) return true;
+    const void* obj = reinterpret_cast<const void*>(comp);
+    if (!IsFastUserPtr(obj) || !IsComponentAlive(comp)) return true;
+
+    bool hidden = false;
+    InvokeWithSeh([&]() {
+        if (!comp_vis_props_probed_) {
+            comp_vis_props_probed_ = true;
+            uint32_t off = 0;
+            if (const void* vf = refl_.FindPropertyField(obj, "bVisible", off, nullptr, false)) {
+                const BoolBitSpec bs = ExtractBoolBitSpec(refl_, vf);
+                if (bs.byte_mask != 0) {
+                    off_scene_comp_visible_ = off;
+                    scene_comp_visible_boff_ = bs.byte_off;
+                    scene_comp_visible_bmask_ = bs.byte_mask;
+                    scene_comp_visible_fmask_ = bs.field_mask;
+                }
+            }
+            uint32_t hig_off = 0;
+            if (const void* hf = refl_.FindPropertyField(obj, "bHiddenInGame", hig_off, nullptr, false)) {
+                const BoolBitSpec bs = ExtractBoolBitSpec(refl_, hf);
+                if (bs.byte_mask != 0) {
+                    off_scene_comp_hidden_in_game_ = hig_off;
+                    scene_comp_hig_boff_ = bs.byte_off;
+                    scene_comp_hig_bmask_ = bs.byte_mask;
+                    scene_comp_hig_fmask_ = bs.field_mask;
+                }
+            }
+        }
+        if (off_scene_comp_visible_ != UINT32_MAX &&
+            !ReadBoolBitSpec(obj, off_scene_comp_visible_,
+                             {scene_comp_visible_boff_, scene_comp_visible_bmask_, scene_comp_visible_fmask_})) {
+            hidden = true;
+            return;
+        }
+        if (off_scene_comp_hidden_in_game_ != UINT32_MAX &&
+            ReadBoolBitSpec(obj, off_scene_comp_hidden_in_game_,
+                            {scene_comp_hig_boff_, scene_comp_hig_bmask_, scene_comp_hig_fmask_})) {
+            hidden = true;
+            return;
+        }
+        const void* owner = refl_.GetObjectOuter(obj);
+        if (!IsFastUserPtr(owner) || !refl_.IsObjectAlive(owner)) return;
+        if (!actor_hidden_prop_probed_) {
+            uint32_t off = 0;
+            if (const void* hf = refl_.FindPropertyField(owner, "bHidden", off, nullptr, false)) {
+                const BoolBitSpec bs = ExtractBoolBitSpec(refl_, hf);
+                if (bs.byte_mask != 0) {
+                    actor_hidden_prop_probed_ = true;
+                    off_actor_hidden_ = off;
+                    actor_hidden_boff_ = bs.byte_off;
+                    actor_hidden_bmask_ = bs.byte_mask;
+                    actor_hidden_fmask_ = bs.field_mask;
+                    const void* cur_cls = refl_.GetObjectClass(owner);
+                    const void* owner_cls = cur_cls;
+                    const uint32_t super_off = refl_.Profile().ustruct_super;
+                    for (int depth = 0; depth < 16 && IsFastUserPtr(cur_cls); ++depth) {
+                        uint32_t tmp_off = 0;
+                        if (!refl_.FindPropertyOffset(cur_cls, "bHidden", tmp_off, nullptr, true)) break;
+                        owner_cls = cur_cls;
+                        if (super_off == 0) break;
+                        cur_cls = ReadAt<const void*>(cur_cls, super_off);
+                    }
+                    if (IsFastUserPtr(owner_cls)) {
+                        actor_hidden_owner_cls_weak_ = refl_.MakeWeak(owner_cls);
+                    }
+                }
+            }
+        }
+        if (off_actor_hidden_ == UINT32_MAX) return;
+        if (actor_hidden_owner_cls_weak_.IsSet()) {
+            const void* base_cls = refl_.ResolveWeak(actor_hidden_owner_cls_weak_);
+            if (base_cls) {
+                bool is_actor = false;
+                const void* cur_cls = refl_.GetObjectClass(owner);
+                const uint32_t super_off = refl_.Profile().ustruct_super;
+                for (int depth = 0; depth < 16 && IsFastUserPtr(cur_cls); ++depth) {
+                    if (cur_cls == base_cls) {
+                        is_actor = true;
+                        break;
+                    }
+                    if (super_off == 0) break;
+                    cur_cls = ReadAt<const void*>(cur_cls, super_off);
+                }
+                if (!is_actor) return;
+            }
+        }
+        if (ReadBoolBitSpec(owner, off_actor_hidden_,
+                            {actor_hidden_boff_, actor_hidden_bmask_, actor_hidden_fmask_})) {
+            hidden = true;
+        }
+    });
+    return hidden;
 }
 
 void* SpfUe54LiveBridge::FindKismetSystemLibraryCdo() {
@@ -2461,6 +2638,7 @@ void* SpfUe54LiveBridge::ResolveObjectByPath(std::string_view ue_path, bool requ
         }
     }
 
+    const auto cold_t0 = std::chrono::steady_clock::now();
     void* resolved = nullptr;
     bool kismet_load_invoked = false;
     OwnedUeFString path_w(ue_path);
@@ -2480,8 +2658,16 @@ void* SpfUe54LiveBridge::ResolveObjectByPath(std::string_view ue_path, bool requ
     if (!resolved && !(kismet_load_invoked && !ue_path.empty() && ue_path.front() == '/')) {
         resolved = refl_.FindLoadedObjectByPathOrName(ue_path, require_class);
     }
+    const uint64_t cold_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - cold_t0)
+            .count());
 
     std::lock_guard<std::mutex> lk(cache_mu_);
+    if (cold_us >= 1000u && cold_us > last_slow_asset_us_) {
+        last_slow_asset_us_ = cold_us;
+        last_slow_asset_path_ = std::string(ue_path);
+    }
     if (resolved && refl_.IsObjectAlive(resolved)) {
         if (asset_ptr_cache_.size() >= 4096u) {
             for (auto it = asset_ptr_cache_.begin(); it != asset_ptr_cache_.end(); ) {
@@ -2588,6 +2774,78 @@ void* SpfUe54LiveBridge::ResolveLiveWorldFast() const {
                 if (off_viewport_world_ != UINT32_MAX) {
                     void* w = ReadAt<void*>(vp, off_viewport_world_);
                     if (IsFastUserPtr(w) && refl_.IsObjectAlive(w)) return w;
+                }
+            }
+        }
+    }
+    // Fallback #3: derive live UWorld directly from cached live APlayerController's OuterPrivate chain
+    // (APlayerController -> ULevel -> UWorld) when GWorld & GameEngine->GameViewport->World are unavailable.
+    if (void* pc = refl_.ResolveWeak(cached_pc_weak_)) {
+        void* cur = refl_.GetObjectOuter(pc);
+        for (int hop = 0; hop < 4 && IsFastUserPtr(cur) && refl_.IsObjectAlive(cur); ++hop) {
+            const void* cls = refl_.GetObjectClass(cur);
+            if (world_class_ != nullptr) {
+                if (cls == world_class_) return cur;
+            } else if (EqualsIgnoreCase(refl_.GetClassName(cur), "World")) {
+                return cur;
+            }
+            cur = refl_.GetObjectOuter(cur);
+        }
+    }
+    return nullptr;
+}
+
+void* SpfUe54LiveBridge::ResolveLiveGameInstanceFast(void* world) const {
+    if (IsFastUserPtr(world) && refl_.IsObjectAlive(world)) {
+        if (off_world_game_instance_ == UINT32_MAX) {
+            uint32_t off = 0;
+            if (refl_.FindPropertyOffset(world, "OwningGameInstance", off, nullptr, false)) {
+                off_world_game_instance_ = off;
+            }
+        }
+        if (off_world_game_instance_ != UINT32_MAX) {
+            void* gi = ReadAt<void*>(world, off_world_game_instance_);
+            if (IsFastUserPtr(gi) && refl_.IsObjectAlive(gi)) return gi;
+        }
+    }
+    void* engine = nullptr;
+    if (refl_.Symbols().gengine_ptr && IsFastUserPtr(refl_.Symbols().gengine_ptr)) {
+        engine = *refl_.Symbols().gengine_ptr;
+    }
+    if (!IsFastUserPtr(engine) || !refl_.IsObjectAlive(engine)) {
+        engine = refl_.ResolveWeak(cached_engine_weak_);
+    }
+    if (IsFastUserPtr(engine) && refl_.IsObjectAlive(engine)) {
+        if (off_engine_game_instance_ == UINT32_MAX) {
+            uint32_t off = 0;
+            if (refl_.FindPropertyOffset(engine, "GameInstance", off, nullptr, false)) {
+                off_engine_game_instance_ = off;
+            }
+        }
+        if (off_engine_game_instance_ != UINT32_MAX) {
+            void* gi = ReadAt<void*>(engine, off_engine_game_instance_);
+            if (IsFastUserPtr(gi) && refl_.IsObjectAlive(gi)) return gi;
+        }
+        if (off_engine_game_viewport_ == UINT32_MAX) {
+            uint32_t off = 0;
+            if (refl_.FindPropertyOffset(engine, "GameViewport", off, nullptr, false)) {
+                off_engine_game_viewport_ = off;
+            } else {
+                off_engine_game_viewport_ = refl_.Profile().engine_game_viewport;
+            }
+        }
+        if (off_engine_game_viewport_ != UINT32_MAX) {
+            void* vp = ReadAt<void*>(engine, off_engine_game_viewport_);
+            if (IsFastUserPtr(vp) && refl_.IsObjectAlive(vp)) {
+                if (off_viewport_game_instance_ == UINT32_MAX) {
+                    uint32_t gioff = 0;
+                    if (refl_.FindPropertyOffset(vp, "GameInstance", gioff, nullptr, false)) {
+                        off_viewport_game_instance_ = gioff;
+                    }
+                }
+                if (off_viewport_game_instance_ != UINT32_MAX) {
+                    void* gi = ReadAt<void*>(vp, off_viewport_game_instance_);
+                    if (IsFastUserPtr(gi) && refl_.IsObjectAlive(gi)) return gi;
                 }
             }
         }

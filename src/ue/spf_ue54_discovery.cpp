@@ -563,6 +563,7 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
                 out_cdos.scene_comp_cdo = obj;
             } else if (!out_cdos.primitive_comp_cdo && EqualsIgnoreCase(name, "Default__PrimitiveComponent")) {
                 out_cdos.primitive_comp_cdo = obj;
+                bridge.SetPrimitiveComponentClass(refl.GetObjectClass(obj));
             } else if (!out_cdos.world_cdo && EqualsIgnoreCase(name, "Default__World")) {
                 out_cdos.world_cdo = obj;
                 bridge.SetWorldClass(refl.GetObjectClass(obj));

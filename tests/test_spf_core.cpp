@@ -12904,7 +12904,7 @@ void TestSilverPalaceNativeAntiFadeAndZeroScanMpc() {
 
     // Enable built-in native anti-fade -> must hit all 6 layers cleanly!
     Check(bridge.ApplyNativeCameraAntiFade(true), "native_antifade_enable_ok");
-    Check(cap.ignore_dither_calls == 1 && cap.last_ignore_dither == true && cap.last_ignore_reason == 3,
+    Check(cap.ignore_dither_calls == 1 && cap.last_ignore_dither == true && cap.last_ignore_reason == 4,
           "native_antifade_calls_set_ignore_dither_camera_debugger");
     Check(cap.console_cmds.size() == 2 &&
               cap.console_cmds[0] == "r.DitherByCamera 0" &&
@@ -12947,7 +12947,7 @@ void TestSilverPalaceNativeAntiFadeAndZeroScanMpc() {
     // Disable built-in native anti-fade -> must restore EVERY SINGLE original value losslessly!
     cap.console_cmds.clear();
     Check(bridge.ApplyNativeCameraAntiFade(false), "native_antifade_disable_restore_ok");
-    Check(cap.ignore_dither_calls == 2 && cap.last_ignore_dither == false && cap.last_ignore_reason == 3,
+    Check(cap.ignore_dither_calls == 2 && cap.last_ignore_dither == false && cap.last_ignore_reason == 4,
           "native_antifade_restore_clears_ignore_dither");
     Check(cap.console_cmds.size() == 2 &&
               cap.console_cmds[0] == "r.DitherByCamera 1" &&
@@ -15346,6 +15346,615 @@ scalar.Tint = 0.75
     }
 }
 
+struct AntiFadeFallbackPeCapture {
+    Ue54ReflectionReader* refl = nullptr;
+    int ignore_dither_calls = 0;
+    bool last_ignore_dither = false;
+    int64_t last_ignore_reason = -1;
+    int dither_opt_calls = 0;
+    std::unordered_map<void*, uint8_t> dither_opt_last;
+    uint32_t dither_opt_field_off = 0x58u;
+    int mpc_set_scalar_calls = 0;
+    std::unordered_map<std::string, float> mpc_values;
+};
+AntiFadeFallbackPeCapture* g_af_fb_pe = nullptr;
+
+void __fastcall FakeAntiFadeFallbackProcessEvent(void* uobj, void* ufunc, void* params) {
+    if (!g_af_fb_pe || !g_af_fb_pe->refl || !ufunc || !params) return;
+    const std::string fn = g_af_fb_pe->refl->GetObjectName(ufunc);
+    const auto ps = g_af_fb_pe->refl->EnumerateFunctionParams(ufunc);
+    if (fn == "SetIgnoreDither") {
+        ++g_af_fb_pe->ignore_dither_calls;
+        for (const auto& p : ps) {
+            if (p.name == "In_IgnoreDither") g_af_fb_pe->last_ignore_dither = Ue54ReflectionReader::ReadBoolParam(params, p);
+            else if (p.name == "Reason") g_af_fb_pe->last_ignore_reason = Ue54ReflectionReader::ReadIntParam(params, p);
+        }
+    } else if (fn == "SetDitherByCameraOption") {
+        ++g_af_fb_pe->dither_opt_calls;
+        for (const auto& p : ps) {
+            if (p.name == "NewOption") {
+                const uint8_t v = static_cast<uint8_t>(Ue54ReflectionReader::ReadIntParam(params, p) & 0xFF);
+                g_af_fb_pe->dither_opt_last[uobj] = v;
+                if (uobj) {
+                    std::memcpy(static_cast<uint8_t*>(uobj) + g_af_fb_pe->dither_opt_field_off, &v, 1u);
+                }
+            }
+        }
+    } else if (fn == "SetScalarParameterValue") {
+        ++g_af_fb_pe->mpc_set_scalar_calls;
+        std::string pname;
+        float pval = -999.0f;
+        for (const auto& p : ps) {
+            if (p.name == "ParameterName") {
+                UeFName fn_p{};
+                std::memcpy(&fn_p, static_cast<const uint8_t*>(params) + p.offset, sizeof(UeFName));
+                pname = g_af_fb_pe->refl->ResolveFName(fn_p);
+            } else if (p.name == "ParameterValue") {
+                pval = static_cast<float>(Ue54ReflectionReader::ReadFloatOrDoubleParam(params, p));
+            }
+        }
+        if (!pname.empty()) g_af_fb_pe->mpc_values[pname] = pval;
+    }
+}
+
+void TestAntiFadeResilientFallbacksAndPrimitiveDitherOpt() {
+    const Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+    FakeUe54Memory mem;
+
+    void* gobj_array = mem.AllocBlob(0x40);
+    void* chunk0 = mem.AllocBlob(256u * prof.fuobject_item_size);
+    void** chunks = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 2));
+    chunks[0] = chunk0;
+    FakeUe54Memory::Put<void*>(gobj_array, prof.gobjects_objects_ptr, chunks);
+    FakeUe54Memory::Put<int32_t>(gobj_array, prof.gobjects_num_chunks, 1);
+    int32_t next_idx = 0;
+    auto reg_obj = [&](void* obj) {
+        const int32_t idx = next_idx++;
+        FakeUe54Memory::Put<int32_t>(obj, prof.uobj_internal_index, idx);
+        uint8_t* item = static_cast<uint8_t*>(chunk0) + static_cast<size_t>(idx) * prof.fuobject_item_size;
+        FakeUe54Memory::Put<void*>(item, prof.fuobject_item_object, obj);
+        FakeUe54Memory::Put<uint32_t>(item, prof.fuobject_item_flags, 0u);
+        FakeUe54Memory::Put<int32_t>(item, prof.fuobject_item_serial, 9000 + idx);
+        FakeUe54Memory::Put<int32_t>(gobj_array, prof.gobjects_num_elements, next_idx);
+    };
+
+    const uint32_t pay_off = prof.fprop_offset_internal + 0x2Cu;
+    auto make_struct_prop = [&](const std::string& name, uint32_t off, int32_t esz, void* inner_struct, void* next) {
+        void* fp = mem.MakeProp(prof, name, off, esz, 0x0ULL, next, "StructProperty");
+        FakeUe54Memory::Put<void*>(fp, pay_off, inner_struct);
+        return fp;
+    };
+    auto make_arr_prop = [&](const std::string& name, uint32_t off, void* inner_prop, void* next) {
+        void* fp = mem.MakeProp(prof, name, off, 16, 0x0ULL, next, "ArrayProperty");
+        FakeUe54Memory::Put<void*>(fp, pay_off, inner_prop);
+        return fp;
+    };
+
+    void* cls_class = mem.MakeObject(prof, nullptr, nullptr, "Class", 0x100);
+    FakeUe54Memory::Put<void*>(cls_class, prof.uobj_class, cls_class);
+
+    // KismetMaterialLibrary + MPC_Weather & MPC_Weather_Local
+    void* cls_kml = mem.MakeObject(prof, cls_class, nullptr, "KismetMaterialLibrary", 0x100);
+    void* p_ms_val = mem.MakeProp(prof, "ParameterValue", 0x18, 4, 0x80ULL, nullptr, "FloatProperty");
+    void* p_ms_nam = mem.MakeProp(prof, "ParameterName", 0x10, static_cast<int32_t>(sizeof(UeFName)), 0x80ULL, p_ms_val, "NameProperty");
+    void* p_ms_col = mem.MakeProp(prof, "Collection", 0x08, 8, 0x80ULL, p_ms_nam, "ObjectProperty");
+    void* p_ms_w = mem.MakeProp(prof, "WorldContextObject", 0x00, 8, 0x80ULL, p_ms_col, "ObjectProperty");
+    void* fn_set_mpc = mem.MakeFunction(prof, cls_kml, "SetScalarParameterValue", p_ms_w, 0x20, nullptr);
+    FakeUe54Memory::Put<void*>(cls_kml, prof.ustruct_children, fn_set_mpc);
+    void* kml_cdo = mem.MakeObject(prof, cls_kml, nullptr, "Default__KismetMaterialLibrary", 0x60);
+
+    void* st_mpc_scalar = mem.MakeObject(prof, cls_class, nullptr, "CollectionScalarParameter", 0x100);
+    void* fp_mpc_pname = mem.MakeProp(prof, "ParameterName", 0x00, static_cast<int32_t>(sizeof(UeFName)), 0x0ULL, nullptr, "NameProperty");
+    FakeUe54Memory::Put<void*>(st_mpc_scalar, prof.ustruct_child_properties, fp_mpc_pname);
+    void* cls_mpc = mem.MakeObject(prof, cls_class, nullptr, "MaterialParameterCollection", 0x100);
+    void* fp_mpc_inner = make_struct_prop("ScalarParameters", 0x00, 0x20, st_mpc_scalar, nullptr);
+    void* fp_mpc_arr = make_arr_prop("ScalarParameters", 0x40, fp_mpc_inner, nullptr);
+    FakeUe54Memory::Put<void*>(cls_mpc, prof.ustruct_child_properties, fp_mpc_arr);
+
+    auto make_mpc = [&](const std::string& pkg_path, const std::string& obj_name, const std::vector<std::string>& params) {
+        void* pkg = mem.MakeObject(prof, nullptr, nullptr, pkg_path, 0x40);
+        void* mpc = mem.MakeObject(prof, cls_mpc, pkg, obj_name, 0x80);
+        void* buf = mem.AllocBlob(0x20u * std::max<size_t>(1u, params.size()));
+        for (size_t i = 0; i < params.size(); ++i) {
+            FakeUe54Memory::Put<UeFName>(buf, static_cast<uint32_t>(i * 0x20u), mem.AllocName(params[i]));
+        }
+        FakeUe54Memory::Put<void*>(mpc, 0x40, buf);
+        FakeUe54Memory::Put<int32_t>(mpc, 0x48, static_cast<int32_t>(params.size()));
+        FakeUe54Memory::Put<int32_t>(mpc, 0x4C, static_cast<int32_t>(params.size()));
+        reg_obj(pkg);
+        reg_obj(mpc);
+        return mpc;
+    };
+    make_mpc("/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather", "MPC_Weather", {"CameraDitherRadiusWS"});
+    make_mpc("/Game/MasterMaterial/MaterialConfig/Parameter/MPC_Weather_Local", "MPC_Weather_Local",
+             {"DitherByCameraDistance", "CameraDitherRange"});
+
+    // World <- Level <- SPPlayerController (NO GWorld, NO GEngine -> tests PC Outer UWorld fallback + PC->GameSystemManager!)
+    void* cls_world = mem.MakeObject(prof, cls_class, nullptr, "World", 0x100);
+    void* fp_w_gi = mem.MakeProp(prof, "OwningGameInstance", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+    FakeUe54Memory::Put<void*>(cls_world, prof.ustruct_child_properties, fp_w_gi);
+    void* cls_level = mem.MakeObject(prof, cls_class, nullptr, "Level", 0x100);
+    void* obj_world = mem.MakeObject(prof, cls_world, nullptr, "BigWorld_Fallback", 0x80); // OwningGameInstance == nullptr!
+    void* obj_level = mem.MakeObject(prof, cls_level, obj_world, "PersistentLevel", 0x60);
+
+    // AActor -> RootComponent, USceneComponent -> AttachChildren, UPrimitiveComponent -> DitherByCameraOption + SetDitherByCameraOption
+    void* cls_scene = mem.MakeObject(prof, cls_class, nullptr, "SceneComponent", 0x100);
+    void* fp_attach_children = mem.MakeProp(prof, "AttachChildren", 0x40, 16, 0x0ULL, nullptr, "ArrayProperty");
+    FakeUe54Memory::Put<void*>(cls_scene, prof.ustruct_child_properties, fp_attach_children);
+
+    void* cls_prim = mem.MakeObject(prof, cls_class, nullptr, "PrimitiveComponent", 0x100);
+    FakeUe54Memory::Put<void*>(cls_prim, prof.ustruct_super, cls_scene);
+    void* fp_dither_opt = mem.MakeProp(prof, "DitherByCameraOption", 0x58, 1, 0x0ULL, nullptr, "EnumProperty");
+    FakeUe54Memory::Put<void*>(cls_prim, prof.ustruct_child_properties, fp_dither_opt);
+    void* p_new_opt = mem.MakeProp(prof, "NewOption", 0x00, 1, 0x80ULL, nullptr, "EnumProperty");
+    void* fn_set_dither_opt = mem.MakeFunction(prof, cls_prim, "SetDitherByCameraOption", p_new_opt, 0x04, nullptr);
+    FakeUe54Memory::Put<void*>(cls_prim, prof.ustruct_children, fn_set_dither_opt);
+
+    void* cls_skel = mem.MakeObject(prof, cls_class, nullptr, "SkeletalMeshComponent", 0x100);
+    FakeUe54Memory::Put<void*>(cls_skel, prof.ustruct_super, cls_prim);
+
+    void* cls_actor = mem.MakeObject(prof, cls_class, nullptr, "Actor", 0x100);
+    void* fp_root_comp = mem.MakeProp(prof, "RootComponent", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+    FakeUe54Memory::Put<void*>(cls_actor, prof.ustruct_child_properties, fp_root_comp);
+
+    // PlayerPawn with Root(Capsule Prim) -> [BodyMesh(Skel), SpringArm(Scene, non-Prim!), HeadMesh(Skel) -> [HairMesh(Skel)]]
+    void* obj_pawn = mem.MakeObject(prof, cls_actor, obj_level, "BP_RosyPawn_0", 0x80);
+    void* comp_root = mem.MakeObject(prof, cls_prim, obj_pawn, "CapsuleRoot", 0x80);
+    void* comp_body = mem.MakeObject(prof, cls_skel, obj_pawn, "BodyMesh", 0x80);
+    void* comp_spring = mem.MakeObject(prof, cls_scene, obj_pawn, "SpringArm", 0x80);
+    void* comp_head = mem.MakeObject(prof, cls_skel, obj_pawn, "HeadMesh", 0x80);
+    void* comp_hair = mem.MakeObject(prof, cls_skel, obj_pawn, "HairMesh", 0x80);
+    FakeUe54Memory::Put<uint8_t>(comp_root, 0x58, 0u);  // FollowMesh
+    FakeUe54Memory::Put<uint8_t>(comp_body, 0x58, 1u);  // ForceOn
+    FakeUe54Memory::Put<uint8_t>(comp_head, 0x58, 0u);  // FollowMesh
+    FakeUe54Memory::Put<uint8_t>(comp_hair, 0x58, 1u);  // ForceOn
+    FakeUe54Memory::Put<void*>(obj_pawn, 0x40, comp_root);
+
+    void** root_kids = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 3));
+    root_kids[0] = comp_body;
+    root_kids[1] = comp_spring;
+    root_kids[2] = comp_head;
+    FakeUe54Memory::Put<void*>(comp_root, 0x40, root_kids);
+    FakeUe54Memory::Put<int32_t>(comp_root, 0x48, 3);
+    FakeUe54Memory::Put<int32_t>(comp_root, 0x4C, 3);
+
+    void** head_kids = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 1));
+    head_kids[0] = comp_hair;
+    FakeUe54Memory::Put<void*>(comp_head, 0x40, head_kids);
+    FakeUe54Memory::Put<int32_t>(comp_head, 0x48, 1);
+    FakeUe54Memory::Put<int32_t>(comp_head, 0x4C, 1);
+
+    // SPPlayerController (has Pawn + direct GameSystemManager!)
+    void* cls_pc = mem.MakeObject(prof, cls_class, nullptr, "SPPlayerController", 0x100);
+    void* fp_pc_gsm = mem.MakeProp(prof, "GameSystemManager", 0x48, 8, 0x0ULL, nullptr, "ObjectProperty");
+    void* fp_pc_pawn = mem.MakeProp(prof, "Pawn", 0x40, 8, 0x0ULL, fp_pc_gsm, "ObjectProperty");
+    FakeUe54Memory::Put<void*>(cls_pc, prof.ustruct_child_properties, fp_pc_pawn);
+    void* obj_pc = mem.MakeObject(prof, cls_pc, obj_level, "SPPlayerController_0", 0x80);
+    FakeUe54Memory::Put<void*>(obj_pc, 0x40, obj_pawn);
+
+    // SPCameraGameSystem + RoleManagerConfig + BP_RoleManagerSystem_C (with Default__ CDOs for Tier 3!)
+    void* cls_cam_sys = mem.MakeObject(prof, cls_class, nullptr, "SPCameraGameSystem", 0x100);
+    void* p_reason = mem.MakeProp(prof, "Reason", 0x01, 1, 0x80ULL, nullptr, "EnumProperty");
+    void* p_ign = mem.MakeProp(prof, "In_IgnoreDither", 0x00, 1, 0x80ULL, p_reason, "BoolProperty");
+    void* fn_ign = mem.MakeFunction(prof, cls_cam_sys, "SetIgnoreDither", p_ign, 0x04, nullptr);
+    FakeUe54Memory::Put<void*>(cls_cam_sys, prof.ustruct_children, fn_ign);
+    void* cdo_cam_sys = mem.MakeObject(prof, cls_cam_sys, nullptr, "Default__SPCameraGameSystem", 0x60);
+    FakeUe54Memory::Put<uint32_t>(cdo_cam_sys, prof.uobj_flags, 0x10u);
+    void* obj_cam_sys = mem.MakeObject(prof, cls_cam_sys, nullptr, "SPCameraGameSystem_0", 0x80);
+
+    void* cls_role_cfg = mem.MakeObject(prof, cls_class, nullptr, "RoleManagerConfig", 0x100);
+    void* fp_rc1 = mem.MakeProp(prof, "DitherTriggerDistanceMin", 0x40, 4, 0x0ULL, nullptr, "FloatProperty");
+    FakeUe54Memory::Put<void*>(cls_role_cfg, prof.ustruct_child_properties, fp_rc1);
+    void* obj_role_cfg = mem.MakeObject(prof, cls_role_cfg, nullptr, "DA_RoleManagerConfig", 0x80);
+    FakeUe54Memory::Put<float>(obj_role_cfg, 0x40, 150.0f);
+
+    void* cls_role_sys = mem.MakeObject(prof, cls_class, nullptr, "SPRoleManagerSystem", 0x100);
+    void* fp_rm_cfg = mem.MakeProp(prof, "RoleManagerConfig", 0x40, 8, 0x0ULL, nullptr, "ObjectProperty");
+    FakeUe54Memory::Put<void*>(cls_role_sys, prof.ustruct_child_properties, fp_rm_cfg);
+    void* cdo_role_sys = mem.MakeObject(prof, cls_role_sys, nullptr, "Default__SPRoleManagerSystem", 0x60);
+    FakeUe54Memory::Put<uint32_t>(cdo_role_sys, prof.uobj_flags, 0x10u);
+    void* cls_bp_role_sys = mem.MakeObject(prof, cls_class, nullptr, "BP_RoleManagerSystem_C", 0x100);
+    FakeUe54Memory::Put<void*>(cls_bp_role_sys, prof.ustruct_super, cls_role_sys);
+    void* obj_role_sys = mem.MakeObject(prof, cls_bp_role_sys, nullptr, "BP_RoleManagerSystem_C_0", 0x80);
+    FakeUe54Memory::Put<void*>(obj_role_sys, 0x40, obj_role_cfg);
+
+    // SPGameSystemManager attached ONLY to SPPlayerController (world->OwningGameInstance is null!)
+    struct FakeMapElem {
+        void* key;
+        void* val;
+        int32_t hash_next;
+        int32_t hash_idx;
+    };
+    auto* map_elems = static_cast<FakeMapElem*>(mem.AllocBlob(sizeof(FakeMapElem) * 2));
+    map_elems[0] = {cls_cam_sys, obj_cam_sys, -1, 0};
+    map_elems[1] = {cls_role_sys, obj_role_sys, -1, 1};
+    void* cls_gsm = mem.MakeObject(prof, cls_class, nullptr, "SPGameSystemManager", 0x100);
+    void* fp_gsm_map = mem.MakeProp(prof, "m_mapGameSystem", 0x40, 0x50, 0x0ULL, nullptr, "MapProperty");
+    FakeUe54Memory::Put<void*>(cls_gsm, prof.ustruct_child_properties, fp_gsm_map);
+    void* obj_gsm = mem.MakeObject(prof, cls_gsm, nullptr, "SPGameSystemManager_0", 0xC0);
+    FakeUe54Memory::Put<void*>(obj_gsm, 0x40 + 0x00, map_elems);
+    FakeUe54Memory::Put<int32_t>(obj_gsm, 0x40 + 0x08, 1); // Start with ONLY SPCameraGameSystem; SPRoleManagerSystem spawns late!
+    FakeUe54Memory::Put<int32_t>(obj_gsm, 0x40 + 0x0C, 2);
+    FakeUe54Memory::Put<uint32_t>(obj_gsm, 0x40 + 0x10, 0x01u);
+    FakeUe54Memory::Put<int32_t>(obj_gsm, 0x40 + 0x28, 1);
+    FakeUe54Memory::Put<int32_t>(obj_gsm, 0x40 + 0x2C, 128);
+    FakeUe54Memory::Put<void*>(obj_pc, 0x48, obj_gsm);
+
+    for (void* o : {kml_cdo, obj_world, obj_level, obj_pawn, comp_root, comp_body, comp_spring, comp_head, comp_hair,
+                    obj_pc, cdo_cam_sys, obj_cam_sys, obj_role_cfg, cdo_role_sys, obj_gsm}) {
+        reg_obj(o);
+    }
+    mem.RegisterReflectionMetadataInGObjects(prof, gobj_array, 256, &next_idx);
+
+    SpfUe54LiveBridge bridge;
+    Ue54SymbolTable syms{};
+    syms.gnames = &mem.name_pool;
+    syms.gobjects = gobj_array;
+    // Deliberately leave gworld_ptr == nullptr and gengine_ptr == nullptr!
+    syms.process_event = &FakeAntiFadeFallbackProcessEvent;
+    bridge.Configure(prof, syms);
+    bridge.SetPlayerControllerClass(cls_pc);
+    bridge.SetWorldClass(cls_world);
+    bridge.SetPrimitiveComponentClass(cls_prim);
+    bridge.CacheMaterialLibrary(kml_cdo);
+    bridge.NotifyLivePlayerController(obj_pc);
+
+    AntiFadeFallbackPeCapture cap;
+    cap.refl = &bridge.Reflection();
+    g_af_fb_pe = &cap;
+
+    bool in_cut = false;
+    void* live_pawn = nullptr;
+    bridge.QueryLiveGameContext(in_cut, live_pawn, true);
+    Check(live_pawn == obj_pawn, "antifade_fb_query_context_caches_player_pawn");
+
+    // 1) Enable via SpfUeRuntime:
+    //    - Finds UWorld via pc->Outer(Level)->Outer(World) (no GWorld/GEngine!)
+    //    - Finds SPGameSystemManager via pc->GameSystemManager (no OwningGameInstance!)
+    //    - Calls SetIgnoreDither(true, 4) + SetDitherByCameraOption(2) on Root, Body, Head, Hair (skips SpringArm!)
+    //    - Pushes MPC_Weather.CameraDitherRadiusWS=0 and MPC_Weather_Local.CameraDitherRange=0
+    SpfUeRuntime rt;
+    rt.SetBackend(&bridge);
+    rt.ApplyCameraAntiFade(true);
+
+    auto rd_u8 = [](void* base, uint32_t off) {
+        uint8_t v = 0xFFu;
+        std::memcpy(&v, static_cast<const uint8_t*>(base) + off, 1u);
+        return v;
+    };
+    auto rd_f = [](void* base, uint32_t off) {
+        float v = -999.0f;
+        std::memcpy(&v, static_cast<const uint8_t*>(base) + off, 4u);
+        return v;
+    };
+    Check(cap.ignore_dither_calls == 1 && cap.last_ignore_dither == true && cap.last_ignore_reason == 4,
+          "antifade_fb_pc_gsm_discovered_camera_system_and_reason_4");
+    Check(cap.dither_opt_calls == 4 &&
+              rd_u8(comp_root, 0x58) == 2u && rd_u8(comp_body, 0x58) == 2u &&
+              rd_u8(comp_head, 0x58) == 2u && rd_u8(comp_hair, 0x58) == 2u &&
+              cap.dither_opt_last.count(comp_spring) == 0,
+          "antifade_fb_dither_opt_force_off_on_pawn_attach_tree_skips_non_primitive");
+    Check(cap.mpc_set_scalar_calls >= 3 &&
+              std::fabs(cap.mpc_values["CameraDitherRadiusWS"]) < 1e-4f &&
+              std::fabs(cap.mpc_values["CameraDitherRange"]) < 1e-4f,
+          "antifade_fb_pc_outer_world_enables_mpc_push_including_camera_dither_range");
+
+    // 2) Steady-state ReassertCameraAntiFade() MUST emit 0 extra MPC calls and 0 extra SetDitherByCameraOption calls!
+    cap.mpc_set_scalar_calls = 0;
+    cap.dither_opt_calls = 0;
+    rt.ReassertCameraAntiFade();
+    Check(cap.mpc_set_scalar_calls == 0 && cap.dither_opt_calls == 0,
+          "antifade_fb_steady_state_reassert_zero_extra_mpc_and_dither_opt");
+
+    // 3) Simulate game reverting Hair's DitherByCameraOption back to 1 -> Reassert heals ONLY Hair!
+    FakeUe54Memory::Put<uint8_t>(comp_hair, 0x58, 1u);
+    rt.ReassertCameraAntiFade();
+    Check(cap.dither_opt_calls == 1 && rd_u8(comp_hair, 0x58) == 2u,
+          "antifade_fb_reassert_heals_reverted_dither_opt");
+
+    // 4) Late-spawn SPRoleManagerSystem into GSM -> Reassert patches RoleManagerConfig AND auto re-pushes MPCs!
+    reg_obj(cls_bp_role_sys);
+    reg_obj(obj_role_sys);
+    FakeUe54Memory::Put<int32_t>(obj_gsm, 0x40 + 0x08, 2);
+    FakeUe54Memory::Put<uint32_t>(obj_gsm, 0x40 + 0x10, 0x03u);
+    FakeUe54Memory::Put<int32_t>(obj_gsm, 0x40 + 0x28, 2);
+    cap.mpc_set_scalar_calls = 0;
+    rt.ReassertCameraAntiFade();
+    Check(std::fabs(rd_f(obj_role_cfg, 0x40)) < 1e-4f && cap.mpc_set_scalar_calls >= 3,
+          "antifade_fb_late_role_manager_patches_config_and_reapplies_mpcs");
+    // Immediately following steady-state re-assert is back to 0 extra MPC calls!
+    cap.mpc_set_scalar_calls = 0;
+    rt.ReassertCameraAntiFade();
+    Check(cap.mpc_set_scalar_calls == 0, "antifade_fb_post_late_role_manager_back_to_zero_extra_mpc");
+
+    // 5) Lossless disable restore returns exact original DitherByCameraOption (0, 1, 0, 1) and RoleManagerConfig!
+    rt.ApplyCameraAntiFade(false);
+    Check(rd_u8(comp_root, 0x58) == 0u && rd_u8(comp_body, 0x58) == 1u &&
+              rd_u8(comp_head, 0x58) == 0u && rd_u8(comp_hair, 0x58) == 1u &&
+              std::fabs(rd_f(obj_role_cfg, 0x40) - 150.0f) < 1e-4f,
+          "antifade_fb_disable_restores_dither_opt_and_role_config");
+
+    // 6) Tier 3 pointer-only GUObjectArray fallback: disconnect PC->GameSystemManager completely and use a fresh bridge!
+    FakeUe54Memory::Put<void*>(obj_pc, 0x48, nullptr);
+    SpfUe54LiveBridge gobj_bridge;
+    gobj_bridge.Configure(prof, syms);
+    gobj_bridge.SetPlayerControllerClass(cls_pc);
+    gobj_bridge.SetWorldClass(cls_world);
+    gobj_bridge.SetPrimitiveComponentClass(cls_prim);
+    gobj_bridge.NotifyLivePlayerController(obj_pc);
+    bool dummy_cut = false;
+    void* dummy_pawn = nullptr;
+    gobj_bridge.QueryLiveGameContext(dummy_cut, dummy_pawn, true);
+
+    cap.ignore_dither_calls = 0;
+    Check(gobj_bridge.ApplyNativeCameraAntiFade(true), "antifade_fb_tier3_gobj_fallback_enables");
+    Check(cap.ignore_dither_calls == 1 &&
+              std::fabs(rd_f(obj_role_cfg, 0x40)) < 1e-4f &&
+              rd_u8(comp_body, 0x58) == 2u && rd_u8(comp_hair, 0x58) == 2u,
+          "antifade_fb_tier3_gobj_fallback_finds_cam_role_subclass_and_dither_opt");
+
+    // Memory-only shutdown restore restores BOTH float configs AND DitherByCameraOption bytes without UE calls!
+    gobj_bridge.RestoreAntiFadeMemoryOnly();
+    Check(std::fabs(rd_f(obj_role_cfg, 0x40) - 150.0f) < 1e-4f &&
+              rd_u8(comp_root, 0x58) == 0u && rd_u8(comp_body, 0x58) == 1u &&
+              rd_u8(comp_head, 0x58) == 0u && rd_u8(comp_hair, 0x58) == 1u,
+          "antifade_fb_memory_only_restore_restores_dither_opt_and_floats");
+
+    g_af_fb_pe = nullptr;
+}
+
+void TestPooledHiddenActorAutoSleepAndWakeup() {
+    // 1) Verify SpfUe54LiveBridge::IsComponentHiddenFast reads bVisible, bHiddenInGame, and Actor::bHidden
+    //    directly with ZERO ProcessEvents, and safely ignores non-AActor outers (UPackage)!
+    {
+        const Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+        FakeUe54Memory mem;
+
+        void* gobj_array = mem.AllocBlob(0x40);
+        void* chunk0 = mem.AllocBlob(64u * prof.fuobject_item_size);
+        void** chunks = static_cast<void**>(mem.AllocBlob(sizeof(void*) * 2));
+        chunks[0] = chunk0;
+        FakeUe54Memory::Put<void*>(gobj_array, prof.gobjects_objects_ptr, chunks);
+        FakeUe54Memory::Put<int32_t>(gobj_array, prof.gobjects_num_chunks, 1);
+        int32_t next_idx = 0;
+        auto reg_obj = [&](void* obj) {
+            const int32_t idx = next_idx++;
+            FakeUe54Memory::Put<int32_t>(obj, prof.uobj_internal_index, idx);
+            uint8_t* item = static_cast<uint8_t*>(chunk0) + static_cast<size_t>(idx) * prof.fuobject_item_size;
+            FakeUe54Memory::Put<void*>(item, prof.fuobject_item_object, obj);
+            FakeUe54Memory::Put<uint32_t>(item, prof.fuobject_item_flags, 0u);
+            FakeUe54Memory::Put<int32_t>(item, prof.fuobject_item_serial, 9500 + idx);
+            FakeUe54Memory::Put<int32_t>(gobj_array, prof.gobjects_num_elements, next_idx);
+        };
+
+        const uint32_t pay_off = prof.fprop_offset_internal + 0x2Cu;
+        auto make_bool_bit_prop = [&](const std::string& name, uint32_t off, uint8_t bit_mask, void* next) {
+            void* fp = mem.MakeProp(prof, name, off, 1, 0x0ULL, next, "BoolProperty");
+            FakeUe54Memory::Put<uint8_t>(fp, pay_off + 0u, 1u);       // FieldSize
+            FakeUe54Memory::Put<uint8_t>(fp, pay_off + 1u, 0u);       // ByteOffset
+            FakeUe54Memory::Put<uint8_t>(fp, pay_off + 2u, bit_mask); // ByteMask
+            FakeUe54Memory::Put<uint8_t>(fp, pay_off + 3u, bit_mask); // FieldMask
+            return fp;
+        };
+
+        void* cls_class = mem.MakeObject(prof, nullptr, nullptr, "Class", 0x100);
+        FakeUe54Memory::Put<void*>(cls_class, prof.uobj_class, cls_class);
+
+        void* cls_pkg = mem.MakeObject(prof, cls_class, nullptr, "Package", 0x100);
+        void* cls_actor = mem.MakeObject(prof, cls_class, nullptr, "Actor", 0x100);
+        void* fp_actor_hid = make_bool_bit_prop("bHidden", 0x48, 0x04u, nullptr);
+        FakeUe54Memory::Put<void*>(cls_actor, prof.ustruct_child_properties, fp_actor_hid);
+
+        void* cls_ult_actor = mem.MakeObject(prof, cls_class, nullptr, "BP_RosyDefault_Ultimate_C", 0x100);
+        FakeUe54Memory::Put<void*>(cls_ult_actor, prof.ustruct_super, cls_actor);
+
+        void* cls_scene = mem.MakeObject(prof, cls_class, nullptr, "SceneComponent", 0x100);
+        void* fp_hig = make_bool_bit_prop("bHiddenInGame", 0x40, 0x02u, nullptr);
+        void* fp_vis = make_bool_bit_prop("bVisible", 0x40, 0x01u, fp_hig);
+        FakeUe54Memory::Put<void*>(cls_scene, prof.ustruct_child_properties, fp_vis);
+
+        void* cls_skel = mem.MakeObject(prof, cls_class, nullptr, "SkeletalMeshComponent", 0x100);
+        FakeUe54Memory::Put<void*>(cls_skel, prof.ustruct_super, cls_scene);
+
+        void* obj_ult_actor = mem.MakeObject(prof, cls_ult_actor, nullptr, "BP_RosyDefault_Ultimate_C_1", 0x80);
+        void* comp_ult = mem.MakeObject(prof, cls_skel, obj_ult_actor, "BodyMesh_Ult", 0x80);
+        // Non-AActor outer (UPackage) with bit 0x04 set at 0x48 — MUST NOT falsely count as Actor::bHidden!
+        void* obj_pkg = mem.MakeObject(prof, cls_pkg, nullptr, "/Engine/Transient", 0x80);
+        FakeUe54Memory::Put<uint8_t>(obj_pkg, 0x48, 0x04u);
+        void* comp_pkg_outer = mem.MakeObject(prof, cls_skel, obj_pkg, "TransientMesh", 0x80);
+
+        // Initially visible: bVisible=1, bHiddenInGame=0, Actor::bHidden=0
+        FakeUe54Memory::Put<uint8_t>(comp_ult, 0x40, 0x01u);
+        FakeUe54Memory::Put<uint8_t>(obj_ult_actor, 0x48, 0x00u);
+        FakeUe54Memory::Put<uint8_t>(comp_pkg_outer, 0x40, 0x01u);
+
+        for (void* o : {obj_ult_actor, comp_ult, obj_pkg, comp_pkg_outer}) reg_obj(o);
+        mem.RegisterReflectionMetadataInGObjects(prof, gobj_array, 64, &next_idx);
+
+        SpfUe54LiveBridge bridge;
+        Ue54SymbolTable syms{};
+        syms.gnames = &mem.name_pool;
+        syms.gobjects = gobj_array;
+        // Deliberately nullptr process_event to prove IsComponentHiddenFast uses ZERO ProcessEvents!
+        syms.process_event = nullptr;
+        bridge.Configure(prof, syms);
+
+        const auto h_ult = reinterpret_cast<UeComponentHandle>(comp_ult);
+        const auto h_pkg = reinterpret_cast<UeComponentHandle>(comp_pkg_outer);
+        bridge.RegisterTrackedComponent(h_ult);
+        bridge.RegisterTrackedComponent(h_pkg);
+
+        Check(!bridge.IsComponentHiddenFast(h_ult), "pooled_hide_fast_visible_initially");
+        // 1A) SceneComponent::bVisible == false
+        FakeUe54Memory::Put<uint8_t>(comp_ult, 0x40, 0x00u);
+        Check(bridge.IsComponentHiddenFast(h_ult), "pooled_hide_fast_detects_bvisible_false");
+        // 1B) SceneComponent::bHiddenInGame == true
+        FakeUe54Memory::Put<uint8_t>(comp_ult, 0x40, 0x03u); // bVisible=1, bHiddenInGame=1
+        Check(bridge.IsComponentHiddenFast(h_ult), "pooled_hide_fast_detects_bhidden_in_game");
+        // 1C) Actor::bHidden == true
+        FakeUe54Memory::Put<uint8_t>(comp_ult, 0x40, 0x01u); // bVisible=1, bHiddenInGame=0
+        FakeUe54Memory::Put<uint8_t>(obj_ult_actor, 0x48, 0x04u); // Actor::bHidden=1
+        Check(bridge.IsComponentHiddenFast(h_ult), "pooled_hide_fast_detects_actor_bhidden");
+        // 1D) Non-AActor outer (UPackage) is NEVER falsely read at Actor::bHidden offset!
+        Check(!bridge.IsComponentHiddenFast(h_pkg), "pooled_hide_fast_ignores_non_actor_outer");
+        // 1E) Restored to visible
+        FakeUe54Memory::Put<uint8_t>(obj_ult_actor, 0x48, 0x00u);
+        Check(!bridge.IsComponentHiddenFast(h_ult), "pooled_hide_fast_returns_visible_on_unhide");
+    }
+
+    // 2) End-to-end SpfUeRuntime pooled-actor auto-sleep & seamless wake-up for 60Hz Morphs + 20Hz Niagara Ground Traces
+    {
+        struct SleepMockBackend final : public IUeEngineBackend {
+            std::unordered_map<UeComponentHandle, bool> hidden_map;
+            std::unordered_map<UeComponentHandle, int> morph_calls;
+            std::unordered_map<UeComponentHandle, float> last_morph;
+            std::unordered_map<UeComponentHandle, int> trace_calls;
+            std::unordered_map<UeComponentHandle, bool> niagara_vis;
+            std::unordered_map<UeComponentHandle, int> niagara_vis_calls;
+            int niagara_spawns = 0;
+            UeComponentHandle next_child = 0x9000u;
+
+            bool IsComponentAlive(UeComponentHandle) const override { return true; }
+            bool IsComponentHiddenFast(UeComponentHandle comp) const override {
+                auto it = hidden_map.find(comp);
+                return it != hidden_map.end() && it->second;
+            }
+            void SetMaterialSectionVisible(UeComponentHandle, int, int, bool) override {}
+            void SetMorphTargetWeight(UeComponentHandle comp, const std::string&, float w) override {
+                ++morph_calls[comp];
+                last_morph[comp] = w;
+            }
+            void SetMaterialScalarParam(UeComponentHandle, int, const std::string&, float) override {}
+            UeComponentHandle SpawnAndAttachMesh(
+                UeComponentHandle, const std::string&, const std::string&, bool,
+                const std::array<float, 9>&, const std::string&, const std::string&) override { return 0; }
+            void SetAttachmentVisible(UeComponentHandle, bool) override {}
+            void DestroyAttachment(UeComponentHandle) override {}
+            void PlayAnimationAsset(UeComponentHandle, const std::string&, AnimPlayMode, bool, float) override {}
+            void StopAnimationAsset(UeComponentHandle, const std::string&) override {}
+            UeAnimInstanceHandle CreateSecondaryAnimInstance(UeComponentHandle, const std::string&) override { return 0; }
+            void DestroySecondaryAnimInstance(UeComponentHandle, UeAnimInstanceHandle) override {}
+            void ResetSecondaryDynamics(UeAnimInstanceHandle) override {}
+            UeComponentHandle SpawnAndAttachNiagaraEx(
+                UeComponentHandle, const std::string&, const AttachmentDecl&) override {
+                ++niagara_spawns;
+                return ++next_child;
+            }
+            void SetNiagaraVisible(UeComponentHandle child, bool vis) override {
+                niagara_vis[child] = vis;
+                ++niagara_vis_calls[child];
+            }
+            bool TraceNiagaraGround(
+                UeComponentHandle parent_comp, UeComponentHandle,
+                const std::array<float, 3>&, float, NiagaraGroundTraceResult& out_res) override {
+                ++trace_calls[parent_comp];
+                out_res.traced = true;
+                out_res.has_ground = true;
+                out_res.ground_offset_z = -85.0f;
+                return true;
+            }
+        };
+
+        const std::string ini = R"(
+[Mod]
+format=1
+id=rosy_sleep_test
+name=Rosy Sleep
+type=mod
+[TargetBody]
+meshes=/Game/Hero/SK_Rosy_Body
+[ToggleGroupSkirt]
+id=skirt
+label=Skirt
+key=NumPadTwo
+managed=4
+state.0.label=Show
+state.0.hide=
+state.1.label=Hide
+state.1.hide=4
+[ParameterDrive]
+variable=$drive
+type=float
+default=0.1
+min=0.0
+max=1.0
+[MorphVagina]
+channel=VaginaOpen
+value=$drive
+[AttachPetals]
+niagara=/Game/SPF/Rosy/VFX/NS_Rosy_SkirtPetals.NS_Rosy_SkirtPetals
+visible=$group_skirt < 0.5
+niagara.ground_trace=true
+niagara.ground_trace_interval=0.05
+)";
+        IniDocument doc;
+        ModProgram prog;
+        Check(ParseIniText(ini, "rosy_sleep.ini", doc) && CompileModProgramFromIni(doc, "", prog),
+              "pooled_sleep_ini_compiles");
+
+        SpfStateStore store;
+        store.PublishGeneration({prog});
+        SleepMockBackend bk;
+        SpfUeRuntime rt;
+        rt.SetBackend(&bk);
+        ExprEvalContext env;
+
+        const UeComponentHandle comp_world = 0x1001u;
+        const UeComponentHandle comp_ult = 0x2002u;
+        bk.hidden_map[comp_world] = false;
+        bk.hidden_map[comp_ult] = false; // Visible during active Ultimate cast!
+
+        Check(rt.OnComponentMeshBound(comp_world, "/Game/Hero/SK_Rosy_Body", "SK_Rosy_Body",
+                                      EntitySource::World, false, false, store, env, true),
+              "pooled_sleep_world_binds");
+        Check(rt.OnComponentMeshBound(comp_ult, "/Game/Hero/SK_Rosy_Body", "SK_Rosy_Body",
+                                      EntitySource::World, false, false, store, env, false),
+              "pooled_sleep_ult_binds_visible_plays_vfx");
+        const UeComponentHandle child_world = 0x9001u;
+        const UeComponentHandle child_ult = 0x9002u;
+        Check(bk.niagara_spawns == 2 && bk.niagara_vis[child_world] && bk.niagara_vis[child_ult],
+              "pooled_sleep_both_visible_spawn_and_play_niagara");
+
+        // Ultimate finishes -> game hides comp_ult back into actor pool!
+        bk.hidden_map[comp_ult] = true;
+        bk.morph_calls.clear();
+        bk.trace_calls.clear();
+        rt.ResetTickPerfBreakdown();
+
+        // Simulate 10 continuous 60Hz ticks + 20Hz ground traces while comp_ult is hidden in pool:
+        std::vector<RuntimeCommand> cmds;
+        const int drive_idx = prog.FindVar("$drive");
+        for (int i = 1; i <= 10; ++i) {
+            cmds.clear();
+            store.SetParameterValue("rosy_sleep_test", drive_idx, 0.1 + 0.08 * i, EventSource::Panel, env, cmds);
+            rt.ApplyCommands(cmds, store, env, true); // skip_hidden_continuous = true!
+            rt.StepNiagaraGroundTraces(0.05);
+        }
+        size_t vis_c = 0, hid_c = 0, npause_c = 0;
+        rt.CollectComponentVisibilitySummary(vis_c, hid_c, npause_c);
+        Check(bk.morph_calls[comp_world] == 10 && bk.morph_calls[comp_ult] == 0,
+              "pooled_sleep_hidden_ult_skips_60hz_morphs_while_world_runs");
+        Check(bk.trace_calls[comp_world] == 10 && bk.trace_calls[comp_ult] == 0 && !bk.niagara_vis[child_ult],
+              "pooled_sleep_hidden_ult_pauses_niagara_and_skips_20hz_traces");
+        Check(vis_c == 1 && hid_c == 1 && npause_c == 1 && rt.TickPerfBreakdown().hidden_skips >= 20u,
+              "pooled_sleep_visibility_summary_and_perf_breakdown_accurate");
+
+        // User casts 2nd Ultimate -> game unhides comp_ult!
+        // Must wake Niagara (0 new spawns!), run fresh trace, and flush latest $drive=0.90 on Frame 0!
+        bk.hidden_map[comp_ult] = false;
+        const int spawns_before = bk.niagara_spawns;
+        rt.StepNiagaraGroundTraces(0.05);
+        Check(bk.niagara_spawns == spawns_before && bk.niagara_vis[child_ult] && bk.trace_calls[comp_ult] == 1,
+              "pooled_sleep_ult_unhide_wakes_niagara_and_traces_zero_respawn");
+
+        cmds.clear();
+        store.SetParameterValue("rosy_sleep_test", drive_idx, 0.92, EventSource::Panel, env, cmds);
+        rt.ApplyCommands(cmds, store, env, true);
+        Check(bk.morph_calls[comp_ult] == 1 && std::fabs(bk.last_morph[comp_ult] - 0.92f) < 1e-4f,
+              "pooled_sleep_ult_unhide_flushes_deferred_morph_immediately");
+    }
+}
+
 void RunTestGuarded(const char* name, void (*fn)()) {
     __try {
         fn();
@@ -15415,6 +16024,8 @@ int main() {
     SPF_RUN_TEST(TestNiagaraGroundTraceSchemeB);
     SPF_RUN_TEST(TestBatch1ArchitectureFixes);
     SPF_RUN_TEST(TestUe4ssGradeStabilityAndPerfHardening);
+    SPF_RUN_TEST(TestAntiFadeResilientFallbacksAndPrimitiveDitherOpt);
+    SPF_RUN_TEST(TestPooledHiddenActorAutoSleepAndWakeup);
 #undef SPF_RUN_TEST
 
     std::printf("[SPF Core Tests] PASS=%d  FAIL=%d\n", g_pass, g_fail);

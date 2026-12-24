@@ -36,7 +36,7 @@ struct AntiFadeFieldRule {
 struct AntiFadeProfileConfig {
     std::string ignore_dither_system;
     std::string ignore_dither_func;
-    int64_t ignore_dither_reason = 3;
+    int64_t ignore_dither_reason = 4; // ECameraIgnoreDitherReason::CameraDebugger = 4
     std::vector<AntiFadeFieldRule> field_rules;
     std::vector<AntiFadeCvarRule> cvars;
     std::vector<AntiFadeMpcRule> mpc_scalars;

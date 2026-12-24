@@ -53,6 +53,8 @@ struct UeRegisteredComponent {
     int32_t ue_obj_index = -1;
     int32_t ue_obj_serial = 0;
     uint64_t bound_time_ms = 0;
+    uint32_t deferred_hidden_dirty_mask = 0u; // Continuous domains skipped while pooled/hidden; flushed on first visible tick
+    bool slept_while_hidden = false;
     std::string matched_mod_id;               // Primary matched mod (matched_mod_ids[0]), empty if global-only
     std::vector<std::string> matched_mod_ids; // All stacked CharacterMods matching this mesh (ordered by load priority)
 
@@ -99,6 +101,7 @@ struct UeAttachmentRuntimeRecord {
     bool is_static_mesh = false;
     bool is_global = false;
     bool visible = true;
+    bool hidden_paused = false; // Temporarily deactivated while parent actor is hidden in UE actor pool
     float last_play_rate = 1.0f;
     bool ground_trace_enabled = false;
     std::array<float, 3> ground_trace_offset = {0.0f, 0.0f, 0.0f};
@@ -219,8 +222,19 @@ struct PhysicsComponentDiagnostic {
 
 struct ComponentVisibilityStatus {
     bool supported = false;
-    bool visible_unhidden = false;   // USceneComponent::IsVisible() && !Owner->IsHidden()
+    bool visible_unhidden = false;   // USceneComponent::IsVisible() && !bHiddenInGame && !Owner->IsHidden()
     bool recently_rendered = false;  // UPrimitiveComponent::WasRecentlyRendered(0.5f)
+};
+
+struct RuntimeTickPerfBreakdown {
+    uint64_t morph_us = 0;
+    uint64_t anim_var_us = 0;
+    uint64_t material_us = 0;
+    uint64_t attach_us = 0;
+    uint64_t trace_us = 0;
+    uint64_t section_us = 0;
+    uint64_t physics_us = 0;
+    uint32_t hidden_skips = 0;
 };
 
 // Clean UE 5.4 Engine Backend seam implemented by live UE 5.4 bridge (or mock in offline tests).
@@ -258,6 +272,10 @@ public:
         }
         return st;
     }
+    // Ultra-fast (~3ns, zero-ProcessEvent) check for hidden/pooled actors (USceneComponent::bVisible==false,
+    // USceneComponent::bHiddenInGame==true, or Owner->AActor::bHidden==true).
+    // Returns true ONLY when the backend definitively reads a hidden bit; offline mocks default to false.
+    virtual bool IsComponentHiddenFast(UeComponentHandle /*comp*/) const { return false; }
     virtual void EnsureMorphTargetCompatible(UeComponentHandle /*comp*/) {}
     virtual void SetMorphTargetWeight(UeComponentHandle comp, const std::string& morph_name, float weight) = 0;
     virtual void SetMaterialScalarParam(UeComponentHandle comp, int slot_index, const std::string& param_name, float value) = 0;
@@ -331,6 +349,9 @@ public:
     }
     // Invalidate cached anti-fade MPC/CVar state before a forced re-assert (e.g. cutscene exit / map load).
     virtual void InvalidateAntiFadeMpcCache() {}
+    // True when ApplyNativeCameraAntiFade(true) just discovered/patched a new game system so MPC scalars
+    // overwritten during map load must be re-pushed immediately (while keeping steady-state re-assert at 0 MPCs).
+    virtual bool ConsumeAntiFadeMpcNeedsReapply() { return false; }
 
     // Native engine-level visible UID widget suppression (lossless ESlateVisibility backup/restore).
     // Returns true if any target UID widget was suppressed or restored.
