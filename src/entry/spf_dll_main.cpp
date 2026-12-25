@@ -8,6 +8,7 @@
 
 #include "assets/spf_embedded_seed.h"
 #include "assets/spf_iostore_scanner.h"
+#include "core/spf_i18n.h"
 #include "core/spf_log.h"
 #include "entry/spf_runtime_host.h"
 
@@ -597,6 +598,9 @@ void SpfRuntimeHost::Shutdown(bool allow_ue_calls) {
         store_.SetPanelMemory(mem);
         ui_orchestrator_.Shutdown(allow_ue_calls);
     }
+    if (config_dirty_.load(std::memory_order_acquire)) {
+        FlushConfigSaveIfDue(0, true);
+    }
     state_dirty_.store(true, std::memory_order_release);
     FlushStateSaveIfDue(0, true);
     resources_.ReleaseAll();
@@ -735,7 +739,9 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
             ModProgram prog;
             const std::string ini_utf8 = WideToUtf8(ini_p.wstring());
             if (ParseIniFile(ini_utf8, doc)) {
-                CompileModProgramFromIni(doc, dir_str, prog, game_profile);
+                if (CompileModProgramFromIni(doc, dir_str, prog, game_profile)) {
+                    ApplyExternalModTranslations(prog, data_root_dir_);
+                }
             } else {
                 prog.mod_dir = dir_str;
                 prog.source_path = ini_utf8;
@@ -764,6 +770,7 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
         }
     };
 
+    ReloadExternalI18nExtensions(data_root_dir_);
     if (!mods_dir.empty()) {
         SpfLogger::Instance().Log(LogLevel::Info, "MOD", "Scanning mods_dir: %s", mods_dir.c_str());
         scan_dir(mods_dir);
@@ -965,6 +972,44 @@ void SpfRuntimeHost::FlushStateSaveIfDue(uint64_t now_ms, bool force_sync) {
     }
     // Atomic write executes completely OFF the GameThread!
     WriteTextFileAtomic(state_file_path_, serialized);
+}
+
+void SpfRuntimeHost::MarkConfigDirty(uint32_t debounce_ms) {
+    config_dirty_.store(true, std::memory_order_release);
+    config_save_due_ms_.store(GetTickCount64() + static_cast<uint64_t>(debounce_ms), std::memory_order_release);
+    WakeWorker();
+}
+
+void SpfRuntimeHost::FlushConfigSaveIfDue(uint64_t now_ms, bool force_sync) {
+    if ((!force_sync && !initialized_.load(std::memory_order_acquire)) || config_ini_path_.empty()) return;
+    if (!force_sync) {
+        if (!config_dirty_.load(std::memory_order_acquire)) return;
+        const uint64_t due = config_save_due_ms_.load(std::memory_order_acquire);
+        if (due != 0 && now_ms < due) return;
+    }
+    if (!config_dirty_.exchange(false, std::memory_order_acq_rel) && !force_sync) return;
+    config_save_due_ms_.store(0, std::memory_order_release);
+
+    GlobalConfig cfg_copy;
+    std::string cfg_path;
+    {
+        std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
+        cfg_copy = config_;
+        cfg_path = config_ini_path_;
+    }
+    // Suppress self-write watcher notifications BEFORE atomic MoveFileExW so WorkerThread never self-reloads!
+    self_cfg_suppress_until_ms_.store(GetTickCount64() + 1500u, std::memory_order_release);
+    if (!SaveGlobalConfig(cfg_path, cfg_copy)) return;
+    std::error_code ec;
+    const std::filesystem::path p(Utf8ToWideLocal(cfg_path));
+    if (std::filesystem::is_regular_file(p, ec) && !ec) {
+        const auto sz = std::filesystem::file_size(p, ec);
+        const auto ft = ec ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(p, ec);
+        if (!ec) {
+            std::lock_guard<std::mutex> slk(self_cfg_stamp_mu_);
+            self_cfg_stamp_ = {static_cast<uint64_t>(sz), static_cast<int64_t>(ft.time_since_epoch().count())};
+        }
+    }
 }
 
 void SpfRuntimeHost::RebuildWatchedVkTable() {
@@ -1296,8 +1341,9 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
             win32_input_.RequestGameThreadPump();
         }
 
-        // 2) Flush debounced async state.ini write OFF the GameThread (0 GameThread disk I/O!)
+        // 2) Flush debounced async state.ini & spf.ini writes OFF the GameThread (0 GameThread disk I/O!)
         FlushStateSaveIfDue(now_ms, false);
+        FlushConfigSaveIfDue(now_ms, false);
 
         // 3) Compute exact sleep timeout: INFINITE when idle (0% CPU, 0 wakes/sec, 0 GameThread heartbeats!)
         DWORD wait_ms = INFINITE;
@@ -1325,6 +1371,9 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
         tighten_wait(post_bind_verify_due_ms_.load(std::memory_order_acquire));
         if (state_dirty_.load(std::memory_order_acquire)) {
             tighten_wait(state_save_due_ms_.load(std::memory_order_acquire));
+        }
+        if (config_dirty_.load(std::memory_order_acquire)) {
+            tighten_wait(config_save_due_ms_.load(std::memory_order_acquire));
         }
         if (SpfLogger::Instance().HasPendingBytes()) {
             if (wait_ms == INFINITE || 250u < wait_ms) wait_ms = 250u;
@@ -1542,7 +1591,11 @@ void SpfRuntimeHost::SyncDraftIntoInspectorSnapshot(
 void SpfRuntimeHost::RefreshMaterialInspectorSnapshotOnGameThread(
     UeComponentHandle preferred_comp,
     const std::string& preferred_mod_id) {
-    const bool en = EqualsIgnoreCase(config_.language, "en");
+    const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+    const auto ext_i18n = GetExternalI18nSnapshot();
+    auto tr = [&](const char* zh, const char* en) -> const char* {
+        return TranslateUiText(lang, zh, en, ext_i18n.get());
+    };
     cached_materials_snap_.reset();
     mat_inspector_snap_.meshes.clear();
     mat_inspector_snap_.allow_section_toggle = true;
@@ -1551,7 +1604,7 @@ void SpfRuntimeHost::RefreshMaterialInspectorSnapshotOnGameThread(
         mat_inspector_snap_.slots.clear();
         mat_inspector_snap_.presets.clear();
         mat_inspector_snap_.slot_groups.clear();
-        mat_inspector_snap_.status_msg = en ? "Waiting for UE reflection..." : "等待 UE 反射初始化...";
+        mat_inspector_snap_.status_msg = tr("等待 UE 反射初始化...", "Waiting for UE reflection...");
         return;
     }
     ue_vtable_hooker_.PruneDeadTrackedComponents(ue_bridge_, ue_runtime_);
@@ -1598,7 +1651,7 @@ void SpfRuntimeHost::RefreshMaterialInspectorSnapshotOnGameThread(
         mat_inspector_snap_.saved_custom_mod_id.clear();
         mat_inspector_snap_.third_party_pak_name.clear();
         mat_inspector_snap_.author_wbp_path.clear();
-        mat_inspector_snap_.status_msg = en ? "No active skeletal meshes in scene" : "当前场景暂无可检查的骨骼网格";
+        mat_inspector_snap_.status_msg = tr("当前场景暂无可检查的骨骼网格", "No active skeletal meshes in scene");
         return;
     }
 
@@ -1608,13 +1661,15 @@ void SpfRuntimeHost::RefreshMaterialInspectorSnapshotOnGameThread(
     mat_inspector_snap_.inspected_short_name = matched->short_name;
     mat_inspector_snap_.slots.clear();
     if (ue_bridge_.InspectComponentMaterials(matched->component, mat_inspector_snap_.slots)) {
-        mat_inspector_snap_.status_msg = en
-            ? ("Loaded " + std::to_string(mat_inspector_snap_.slots.size()) + " live material slot(s)")
-            : ("已读取 " + std::to_string(mat_inspector_snap_.slots.size()) + " 个实时材质槽");
+        char mbuf[128];
+        std::snprintf(mbuf, sizeof(mbuf),
+                      tr("已读取 %zu 个实时材质槽", "Loaded %zu live material slot(s)"),
+                      mat_inspector_snap_.slots.size());
+        mat_inspector_snap_.status_msg = mbuf;
     } else {
-        mat_inspector_snap_.status_msg = en
-            ? "Failed to read material slots (component may be unloading)"
-            : "未能读取该网格材质槽 (对象可能正在卸载)";
+        mat_inspector_snap_.status_msg = tr(
+            "未能读取该网格材质槽 (对象可能正在卸载)",
+            "Failed to read material slots (component may be unloading)");
     }
     SyncDraftIntoInspectorSnapshot(matched->asset_path, matched->short_name);
 }
@@ -1637,12 +1692,16 @@ bool SpfRuntimeHost::SaveLiveMaterialEditsToCustomIni(
     const std::string& asset_path,
     const std::string& short_name) {
     if (asset_path.empty()) return false;
-    const bool en = EqualsIgnoreCase(config_.language, "en");
+    const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+    const auto ext_i18n = GetExternalI18nSnapshot();
+    auto tr = [&](const char* zh, const char* en) -> const char* {
+        return TranslateUiText(lang, zh, en, ext_i18n.get());
+    };
     auto& draft = GetOrLoadMeshProfileDraft(asset_path, short_name);
     if (draft.IsEmpty()) {
-        mat_inspector_snap_.status_msg = en
-            ? "No slot edits, presets, or slot groups to save"
-            : "当前尚未修改槽位显隐/透明度，也未添加预设或槽位组，无需保存";
+        mat_inspector_snap_.status_msg = tr(
+            "当前尚未修改槽位显隐/透明度，也未添加预设或槽位组，无需保存",
+            "No slot edits, presets, or slot groups to save");
         return false;
     }
 
@@ -1656,6 +1715,9 @@ bool SpfRuntimeHost::SaveLiveMaterialEditsToCustomIni(
         mod_id = imp->mod_id;
         draft.author = "SPF Imported Pak";
         if (draft.display_name.empty()) draft.display_name = imp->display_name;
+        if (draft.display_name_en.empty()) {
+            if (const std::string* en_nm = imp->display_name_i18n.Find("en")) draft.display_name_en = *en_nm;
+        }
         const std::string cur_norm = NormalizeUePath(asset_path);
         for (const auto& mp : imp->target_mesh_paths) {
             const std::string mpn = NormalizeUePath(mp);
@@ -1679,7 +1741,10 @@ bool SpfRuntimeHost::SaveLiveMaterialEditsToCustomIni(
     draft.asset_path = NormalizeUePath(asset_path);
     draft.short_name = short_name;
     if (draft.display_name.empty()) {
-        draft.display_name = FormatFriendlyCharacterName(asset_path, short_name, &game_profile_) + " · 槽位控制";
+        draft.display_name = FormatFriendlyCharacterName(asset_path, short_name, &game_profile_, false) + " · 槽位控制";
+        if (draft.display_name_en.empty()) {
+            draft.display_name_en = FormatFriendlyCharacterName(asset_path, short_name, &game_profile_, true) + " · Slot Controls";
+        }
     }
 
     const std::filesystem::path out_file(Utf8ToWideLocal(ini_path));
@@ -1687,7 +1752,7 @@ bool SpfRuntimeHost::SaveLiveMaterialEditsToCustomIni(
     std::filesystem::create_directories(out_file.parent_path(), ec);
     const std::string serialized = SerializeCustomMeshProfileIni(draft, trans_parent, op_param);
     if (!WriteTextFileAtomic(ini_path, serialized)) {
-        mat_inspector_snap_.status_msg = (en ? "Failed to save INI: " : "保存 INI 失败: ") + ini_path;
+        mat_inspector_snap_.status_msg = std::string(tr("保存 INI 失败: ", "Failed to save INI: ")) + ini_path;
         return false;
     }
     SpfLogger::Instance().Log(
@@ -1704,14 +1769,21 @@ bool SpfRuntimeHost::SaveLiveMaterialEditsToCustomIni(
         RefreshRuntimeWakeAndPointerStateLocked();
     }
     RefreshMaterialInspectorSnapshotOnGameThread(comp_handle);
+    const std::string show_disp = TranslateRawModLabel(
+        (lang == "en" && !draft.display_name_en.empty()) ? draft.display_name_en : draft.display_name,
+        lang, ext_i18n.get());
     mat_inspector_snap_.status_msg = in_place_imported
-        ? ((en ? "Updated imported mod config: " : "已更新导入 Mod 配置: ") + draft.display_name)
-        : ((en ? "Saved slot config: _SPF\\custom\\" : "已保存角色槽位配置: _SPF\\custom\\") + mod_id + "\\mod.ini");
+        ? (std::string(tr("已更新导入 Mod 配置: ", "Updated imported mod config: ")) + show_disp)
+        : (std::string(tr("已保存角色槽位配置: _SPF\\custom\\", "Saved slot config: _SPF\\custom\\")) + mod_id + "\\mod.ini");
     return true;
 }
 
 bool SpfRuntimeHost::DeleteLiveMeshCustomIni(const std::string& asset_path, const std::string& short_name) {
-    const bool en = EqualsIgnoreCase(config_.language, "en");
+    const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+    const auto ext_i18n = GetExternalI18nSnapshot();
+    auto tr = [&](const char* zh, const char* en) -> const char* {
+        return TranslateUiText(lang, zh, en, ext_i18n.get());
+    };
     std::string mod_id;
     const std::string ini_path = ResolveCustomProfileIniPath(short_name, mod_id);
     std::error_code ec;
@@ -1720,6 +1792,7 @@ bool SpfRuntimeHost::DeleteLiveMeshCustomIni(const std::string& asset_path, cons
         CustomMeshProfileDraft clean;
         clean.mod_id = imp->mod_id;
         clean.display_name = imp->display_name;
+        if (const std::string* en_nm = imp->display_name_i18n.Find("en")) clean.display_name_en = *en_nm;
         clean.author = "SPF Imported Pak";
         clean.asset_path = NormalizeUePath(asset_path);
         clean.short_name = short_name;
@@ -1743,9 +1816,9 @@ bool SpfRuntimeHost::DeleteLiveMeshCustomIni(const std::string& asset_path, cons
                 RefreshRuntimeWakeAndPointerStateLocked();
             }
             RefreshMaterialInspectorSnapshotOnGameThread(0);
-            mat_inspector_snap_.status_msg = en
-                ? "Cleared slot & preset edits on imported mod"
-                : "已清空导入 Mod 的槽位/预设配置";
+            mat_inspector_snap_.status_msg = tr(
+                "已清空导入 Mod 的槽位/预设配置",
+                "Cleared slot & preset edits on imported mod");
             return true;
         }
         return false;
@@ -1765,14 +1838,19 @@ bool SpfRuntimeHost::DeleteLiveMeshCustomIni(const std::string& asset_path, cons
             RefreshRuntimeWakeAndPointerStateLocked();
         }
         RefreshMaterialInspectorSnapshotOnGameThread(0);
-        mat_inspector_snap_.status_msg = (en ? "Removed custom slot config: " : "已移除自定义槽位配置: ") + mod_id;
+        mat_inspector_snap_.status_msg =
+            std::string(tr("已移除自定义槽位配置: ", "Removed custom slot config: ")) + mod_id;
         return true;
     }
     return false;
 }
 
 void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
-    const bool en = EqualsIgnoreCase(config_.language, "en");
+    const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+    const auto ext_i18n = GetExternalI18nSnapshot();
+    auto tr = [&](const char* zh, const char* en) -> const char* {
+        return TranslateUiText(lang, zh, en, ext_i18n.get());
+    };
     third_party_pak_snap_.paks.clear();
     third_party_pak_snap_.scanned = true;
     cached_third_party_snap_.reset();
@@ -1780,7 +1858,7 @@ void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
                                      ? ResolvePluginPath(config_.mods_dir)
                                      : AutoDetectAuroraModsDir();
     if (mods_dir.empty()) {
-        third_party_pak_snap_.status_msg = en ? "AuroraMods directory not found" : "未定位到 AuroraMods 目录";
+        third_party_pak_snap_.status_msg = tr("未定位到 AuroraMods 目录", "AuroraMods directory not found");
         return;
     }
 
@@ -1841,25 +1919,31 @@ void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
     }
 
     if (third_party_pak_snap_.paks.empty()) {
-        third_party_pak_snap_.status_msg = en
-            ? "No unimported third-party character Paks found (all have mod.ini or none present)"
-            : "未发现尚未导入的第三方角色 Pak（均已有 mod.ini 或当前目录无纯 Pak）";
+        third_party_pak_snap_.status_msg = tr(
+            "未发现尚未导入的第三方角色 Pak（均已有 mod.ini 或当前目录无纯 Pak）",
+            "No unimported third-party character Paks found (all have mod.ini or none present)");
     } else {
-        third_party_pak_snap_.status_msg = en
-            ? ("Found " + std::to_string(third_party_pak_snap_.paks.size()) + " third-party character Pak(s)")
-            : ("扫描到 " + std::to_string(third_party_pak_snap_.paks.size()) + " 个第三方角色 Pak");
+        char sbuf[160];
+        std::snprintf(sbuf, sizeof(sbuf),
+                      tr("扫描到 %zu 个第三方角色 Pak", "Found %zu third-party character Pak(s)"),
+                      third_party_pak_snap_.paks.size());
+        third_party_pak_snap_.status_msg = sbuf;
     }
     cached_third_party_snap_.reset();
 }
 
 bool SpfRuntimeHost::ImportThirdPartyPakLocked(const std::string& target_path, bool enable_ppabp) {
     if (target_path.empty()) return false;
-    const bool en = EqualsIgnoreCase(config_.language, "en");
+    const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+    const auto ext_i18n = GetExternalI18nSnapshot();
+    auto tr = [&](const char* zh, const char* en) -> const char* {
+        return TranslateUiText(lang, zh, en, ext_i18n.get());
+    };
     DiscoveredPakArchiveInfo info;
     if (!InspectModDirectoryOrUtoc(target_path, info) || info.skeletal_mesh_paths.empty()) {
-        third_party_pak_snap_.status_msg = en
-            ? "Import failed: no character skeletal mesh found in this Pak"
-            : "导入失败：未能从该 Pak 中识别到角色骨骼网格";
+        third_party_pak_snap_.status_msg = tr(
+            "导入失败：未能从该 Pak 中识别到角色骨骼网格",
+            "Import failed: no character skeletal mesh found in this Pak");
         cached_third_party_snap_.reset();
         return false;
     }
@@ -1903,7 +1987,7 @@ bool SpfRuntimeHost::ImportThirdPartyPakLocked(const std::string& target_path, b
 
     const std::string out_utf8 = WideToUtf8(out_file.wstring());
     if (!WriteTextFileAtomic(out_utf8, ini_text)) {
-        third_party_pak_snap_.status_msg = (en ? "Failed to write mod.ini: " : "写入 mod.ini 失败: ") + out_utf8;
+        third_party_pak_snap_.status_msg = std::string(tr("写入 mod.ini 失败: ", "Failed to write mod.ini: ")) + out_utf8;
         cached_third_party_snap_.reset();
         return false;
     }
@@ -1916,9 +2000,12 @@ bool SpfRuntimeHost::ImportThirdPartyPakLocked(const std::string& target_path, b
     ue_vtable_hooker_.ScheduleCatchUpSweep();
     WakeWorker();
     ScanThirdPartyPaksLocked();
-    third_party_pak_snap_.status_msg = en
-        ? ("Imported '" + info.folder_name + "' — configure visibility & hotkeys in Characters -> Materials")
-        : ("已导入「" + info.folder_name + "」并生效，请前往「角色 → 材质槽」配置显隐与快捷键");
+    char ibuf[320];
+    std::snprintf(ibuf, sizeof(ibuf),
+                  tr("已导入「%s」并生效，请前往「角色 → 材质槽」配置显隐与快捷键",
+                     "Imported '%s' — configure visibility & hotkeys in Characters -> Materials"),
+                  info.folder_name.c_str());
+    third_party_pak_snap_.status_msg = ibuf;
     cached_third_party_snap_.reset();
     return true;
 }
@@ -2167,6 +2254,12 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
     const bool prev_hide_uid = view.config.hide_uid;
     const bool prev_mat_only = view.config.material_mods_only;
     const bool prev_sync_ui = view.config.sync_ui_preview_with_world;
+    const bool prev_badges = view.config.show_entity_badges;
+    const bool prev_hdr_quick = view.config.show_header_quick_controls;
+    const bool prev_footer = view.config.show_footer_bar;
+    const bool prev_auto_tr = view.config.auto_translate_mod_labels;
+    const bool prev_auto_reload = view.config.auto_hot_reload;
+    const std::string prev_hk_policy = view.config.hotkey_conflict_policy;
     const std::string prev_lang = view.config.language;
     ExprEvalContext env;
     static const std::unordered_map<std::string, EntityCountSummary> kEmptyCounts;
@@ -2191,6 +2284,12 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
         (prev_hide_uid != view.config.hide_uid) ||
         (prev_mat_only != view.config.material_mods_only) ||
         (prev_sync_ui != view.config.sync_ui_preview_with_world) ||
+        (prev_badges != view.config.show_entity_badges) ||
+        (prev_hdr_quick != view.config.show_header_quick_controls) ||
+        (prev_footer != view.config.show_footer_bar) ||
+        (prev_auto_tr != view.config.auto_translate_mod_labels) ||
+        (prev_auto_reload != view.config.auto_hot_reload) ||
+        (prev_hk_policy != view.config.hotkey_conflict_policy) ||
         (prev_lang != view.config.language);
     // While dragging panel opacity slider, defer writing config_.background_opacity until release so
     // drag frames NEVER acquire runtime_mutex_ (0 GameThread contention!).
@@ -2231,6 +2330,18 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
         if (prev_mat_only != view.config.material_mods_only) config_.material_mods_only = view.config.material_mods_only;
         if (prev_sync_ui != view.config.sync_ui_preview_with_world) {
             config_.sync_ui_preview_with_world = view.config.sync_ui_preview_with_world;
+        }
+        if (prev_badges != view.config.show_entity_badges) config_.show_entity_badges = view.config.show_entity_badges;
+        if (prev_hdr_quick != view.config.show_header_quick_controls) {
+            config_.show_header_quick_controls = view.config.show_header_quick_controls;
+        }
+        if (prev_footer != view.config.show_footer_bar) config_.show_footer_bar = view.config.show_footer_bar;
+        if (prev_auto_tr != view.config.auto_translate_mod_labels) {
+            config_.auto_translate_mod_labels = view.config.auto_translate_mod_labels;
+        }
+        if (prev_auto_reload != view.config.auto_hot_reload) config_.auto_hot_reload = view.config.auto_hot_reload;
+        if (prev_hk_policy != view.config.hotkey_conflict_policy) {
+            config_.hotkey_conflict_policy = view.config.hotkey_conflict_policy;
         }
         if (prev_lang != view.config.language) {
             config_.language = view.config.language;
@@ -2822,8 +2933,16 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 const bool prev_sync_ui = ue_runtime_.Config().sync_ui_preview_with_world;
                 const bool prev_disable_fade = ue_runtime_.Config().disable_camera_fade;
                 const bool prev_hide_uid = ue_runtime_.Config().hide_uid;
-                SaveGlobalConfigAndSuppressWatchLocked();
+                const std::string prev_lang_code = ResolveEffectiveLanguageCode(ue_runtime_.Config().language);
+                // Offload atomic MoveFileExW(WRITE_THROUGH) disk flush to WorkerThread (0ms GameThread disk stall!)
+                MarkConfigDirty(250u);
                 auto_hot_reload_cached_.store(config_.auto_hot_reload, std::memory_order_release);
+                if (prev_lang_code != ResolveEffectiveLanguageCode(config_.language)) {
+                    mat_inspector_snap_.status_msg.clear();
+                    third_party_pak_snap_.status_msg.clear();
+                    cached_materials_snap_.reset();
+                    cached_third_party_snap_.reset();
+                }
                 SpfLogger::Instance().SetLevel(ParseLogLevel(config_.log_level));
                 input_router_.SetGlobalConfig(config_);
                 ue_runtime_.SetGlobalConfig(config_);
@@ -3030,10 +3149,11 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                     ue_runtime_.ResyncAllComponents(store_, live_env);
                 }
                 RefreshMaterialInspectorSnapshotOnGameThread(ev.comp_handle);
-                const bool en_msg = EqualsIgnoreCase(config_.language, "en");
+                const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+                const auto ext_i18n = GetExternalI18nSnapshot();
                 mat_inspector_snap_.status_msg = (ev.index < 0)
-                    ? (en_msg ? "Restored all material slots & visibility" : "已整身还原材质与槽位显隐")
-                    : ((en_msg ? "Restored Slot " : "已还原 Slot ") + std::to_string(ev.index));
+                    ? std::string(TranslateUiText(lang, "已整身还原材质与槽位显隐", "Restored all material slots & visibility", ext_i18n.get()))
+                    : (std::string(TranslateUiText(lang, "已还原 Slot ", "Restored Slot ", ext_i18n.get())) + std::to_string(ev.index));
                 break;
             }
             case UiPanelEvent::Kind::SaveLiveMaterialPresetIni:
@@ -3054,17 +3174,20 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                     }
                 }
                 std::sort(pr.hidden_slots.begin(), pr.hidden_slots.end());
-                const bool en_msg = EqualsIgnoreCase(config_.language, "en");
+                const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+                const auto ext_i18n = GetExternalI18nSnapshot();
                 if (pr.label.empty()) {
                     pr.label = pr.hidden_slots.empty() && pr.opacities.empty()
-                                   ? (en_msg ? "Show All" : "全部显示")
-                                   : ((en_msg ? "Preset " : "预设 ") + std::to_string(draft.presets.size() + 1));
+                                   ? "全部显示"
+                                   : ("预设 " + std::to_string(draft.presets.size() + 1));
                 }
                 draft.presets.push_back(std::move(pr));
                 SyncDraftIntoInspectorSnapshot(ev.binding_id, mat_inspector_snap_.inspected_short_name);
-                mat_inspector_snap_.status_msg = en_msg
-                    ? "Captured current visibility & opacity as preset (click Save Config to persist)"
-                    : "已捕获当前槽位显隐与透明度为预设 (点击「保存配置」持久化)";
+                mat_inspector_snap_.status_msg = TranslateUiText(
+                    lang,
+                    "已捕获当前槽位显隐与透明度为预设 (点击「保存配置」持久化)",
+                    "Captured current visibility & opacity as preset (click Save Config to persist)",
+                    ext_i18n.get());
                 break;
             }
             case UiPanelEvent::Kind::ApplyLiveMeshPreset: {
@@ -3104,8 +3227,13 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                     }
                 }
                 mat_inspector_mutated = true;
+                const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+                const auto ext_i18n = GetExternalI18nSnapshot();
+                const std::string pr_disp = config_.auto_translate_mod_labels
+                    ? TranslateRawModLabel(pr.label, lang, ext_i18n.get())
+                    : pr.label;
                 mat_inspector_snap_.status_msg =
-                    (EqualsIgnoreCase(config_.language, "en") ? "Applied preset: " : "已应用预览预设: ") + pr.label;
+                    std::string(TranslateUiText(lang, "已应用预览预设: ", "Applied preset: ", ext_i18n.get())) + pr_disp;
                 break;
             }
             case UiPanelEvent::Kind::DeleteLiveMeshPreset: {
@@ -3114,9 +3242,13 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 if (ev.index >= 0 && static_cast<size_t>(ev.index) < draft.presets.size()) {
                     draft.presets.erase(draft.presets.begin() + ev.index);
                     SyncDraftIntoInspectorSnapshot(ev.binding_id, mat_inspector_snap_.inspected_short_name);
-                    mat_inspector_snap_.status_msg = EqualsIgnoreCase(config_.language, "en")
-                        ? "Deleted preset (click Save Config to update file)"
-                        : "已删除预设 (点击「保存配置」更新文件)";
+                    const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+                    const auto ext_i18n = GetExternalI18nSnapshot();
+                    mat_inspector_snap_.status_msg = TranslateUiText(
+                        lang,
+                        "已删除预设 (点击「保存配置」更新文件)",
+                        "Deleted preset (click Save Config to update file)",
+                        ext_i18n.get());
                 }
                 break;
             }
@@ -3125,20 +3257,23 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 auto& draft = GetOrLoadMeshProfileDraft(ev.binding_id, mat_inspector_snap_.inspected_short_name);
                 draft.preset_cycle_key = ev.new_key;
                 SyncDraftIntoInspectorSnapshot(ev.binding_id, mat_inspector_snap_.inspected_short_name);
+                const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+                const auto ext_i18n = GetExternalI18nSnapshot();
                 mat_inspector_snap_.status_msg =
-                    (EqualsIgnoreCase(config_.language, "en") ? "Preset cycle hotkey set to: " : "预设循环快捷键已设为: ") +
-                    (ev.new_key.IsBound() ? ev.new_key.display_name : std::string("None"));
+                    std::string(TranslateUiText(lang, "预设循环快捷键已设为: ", "Preset cycle hotkey set to: ", ext_i18n.get())) +
+                    (ev.new_key.IsBound() ? ev.new_key.display_name : std::string(TranslateUiText(lang, "无", "None", ext_i18n.get())));
                 break;
             }
             case UiPanelEvent::Kind::AddLiveSlotGroup: {
                 if (ev.binding_id.empty() || ev.slots_payload.empty()) break;
-                const bool en_msg = EqualsIgnoreCase(config_.language, "en");
+                const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+                const auto ext_i18n = GetExternalI18nSnapshot();
                 auto& draft = GetOrLoadMeshProfileDraft(ev.binding_id, mat_inspector_snap_.inspected_short_name);
                 CustomSlotGroupEntry grp;
                 grp.id = "slotgrp_" + std::to_string(draft.slot_groups.size());
                 grp.label = TrimCopy(ev.mod_id);
                 if (grp.label.empty()) {
-                    grp.label = (en_msg ? "Slot Group " : "槽位组 ") + std::to_string(draft.slot_groups.size() + 1);
+                    grp.label = "槽位组 " + std::to_string(draft.slot_groups.size() + 1);
                 }
                 grp.slots = ev.slots_payload;
                 std::sort(grp.slots.begin(), grp.slots.end());
@@ -3149,9 +3284,11 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 grp.target_opacity = static_cast<float>(std::clamp(ev.value, 0.0, 1.0));
                 draft.slot_groups.push_back(std::move(grp));
                 SyncDraftIntoInspectorSnapshot(ev.binding_id, mat_inspector_snap_.inspected_short_name);
-                mat_inspector_snap_.status_msg = en_msg
-                    ? "Added custom slot group (click Save Config to activate)"
-                    : "已添加自定义槽位组 (点击「保存配置」后立即生效)";
+                mat_inspector_snap_.status_msg = TranslateUiText(
+                    lang,
+                    "已添加自定义槽位组 (点击「保存配置」后立即生效)",
+                    "Added custom slot group (click Save Config to activate)",
+                    ext_i18n.get());
                 break;
             }
             case UiPanelEvent::Kind::UpdateLiveSlotGroupKey: {
@@ -3160,9 +3297,13 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 if (ev.index >= 0 && static_cast<size_t>(ev.index) < draft.slot_groups.size()) {
                     draft.slot_groups[static_cast<size_t>(ev.index)].hotkey = ev.new_key;
                     SyncDraftIntoInspectorSnapshot(ev.binding_id, mat_inspector_snap_.inspected_short_name);
-                    mat_inspector_snap_.status_msg = EqualsIgnoreCase(config_.language, "en")
-                        ? "Updated slot group hotkey (click Save Config to persist)"
-                        : "已更新槽位组快捷键 (点击「保存配置」持久生效)";
+                    const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+                    const auto ext_i18n = GetExternalI18nSnapshot();
+                    mat_inspector_snap_.status_msg = TranslateUiText(
+                        lang,
+                        "已更新槽位组快捷键 (点击「保存配置」持久生效)",
+                        "Updated slot group hotkey (click Save Config to persist)",
+                        ext_i18n.get());
                 }
                 break;
             }
@@ -3172,9 +3313,13 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 if (ev.index >= 0 && static_cast<size_t>(ev.index) < draft.slot_groups.size()) {
                     draft.slot_groups.erase(draft.slot_groups.begin() + ev.index);
                     SyncDraftIntoInspectorSnapshot(ev.binding_id, mat_inspector_snap_.inspected_short_name);
-                    mat_inspector_snap_.status_msg = EqualsIgnoreCase(config_.language, "en")
-                        ? "Removed slot group (click Save Config to update file)"
-                        : "已移除槽位组 (点击「保存配置」更新文件)";
+                    const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+                    const auto ext_i18n = GetExternalI18nSnapshot();
+                    mat_inspector_snap_.status_msg = TranslateUiText(
+                        lang,
+                        "已移除槽位组 (点击「保存配置」更新文件)",
+                        "Removed slot group (click Save Config to update file)",
+                        ext_i18n.get());
                 }
                 break;
             }

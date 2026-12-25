@@ -78,6 +78,53 @@ uint32_t ReadDiskProfileVersion(const std::filesystem::path& p) {
     return 1; // Exists but unversioned legacy file
 }
 
+uint32_t ReadDiskModVersion(const std::filesystem::path& p) {
+    if (!FileExistsFast(p)) return 0;
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return 0;
+    std::string line;
+    int scanned = 0;
+    while (std::getline(in, line) && scanned < 64) {
+        ++scanned;
+        if (scanned == 1 && line.size() >= 3 &&
+            static_cast<uint8_t>(line[0]) == 0xEF &&
+            static_cast<uint8_t>(line[1]) == 0xBB &&
+            static_cast<uint8_t>(line[2]) == 0xBF) {
+            line.erase(0, 3);
+        }
+        size_t pos = line.find_first_not_of(" \t\r\n");
+        if (pos == std::string::npos || line[pos] == ';' || line[pos] == '#') continue;
+        static constexpr const char* kKey = "version";
+        static constexpr size_t kKeyLen = 7;
+        if (line.size() - pos < kKeyLen) continue;
+        if (line.compare(pos, kKeyLen, kKey) != 0) continue;
+        size_t eq = line.find_first_not_of(" \t", pos + kKeyLen);
+        if (eq == std::string::npos || line[eq] != '=') continue;
+        size_t vp = line.find_first_not_of(" \t", eq + 1);
+        if (vp == std::string::npos) continue;
+        if (line[vp] == 'v' || line[vp] == 'V') ++vp;
+        uint32_t parts[3] = {0, 0, 0};
+        int part_idx = 0;
+        bool any_digit = false;
+        while (vp < line.size() && part_idx < 3) {
+            if (line[vp] >= '0' && line[vp] <= '9') {
+                any_digit = true;
+                parts[part_idx] = parts[part_idx] * 10u + static_cast<uint32_t>(line[vp] - '0');
+                ++vp;
+            } else if (line[vp] == '.') {
+                ++part_idx;
+                ++vp;
+            } else {
+                break;
+            }
+        }
+        if (any_digit) {
+            return ((parts[0] & 0xFFu) << 16) | ((parts[1] & 0xFFu) << 8) | (parts[2] & 0xFFu);
+        }
+    }
+    return 0x00010000u; // Exists but unversioned legacy file
+}
+
 uint32_t ComputeCrc32(const uint8_t* data, size_t len) {
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i) {
@@ -177,7 +224,13 @@ bool ShouldWriteEntry(
     bool& out_is_upgrade) {
     out_is_upgrade = false;
     if (policy == kPolicyFirstInitOnly) {
-        return fresh_init && !FileExistsFast(dst);
+        if (!FileExistsFast(dst)) return fresh_init;
+        const uint32_t disk_ver = ReadDiskModVersion(dst);
+        if (disk_ver < kSeedEmbeddedLogicVersion) {
+            out_is_upgrade = true;
+            return true;
+        }
+        return false;
     }
     if (policy == kPolicyUpgradeProfileVer) {
         if (!FileExistsFast(dst)) return true;

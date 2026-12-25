@@ -60,11 +60,13 @@ public:
     PanelPersistedMemory GetPanelMemorySnapshot() const;
     void NotifyPanelGeometryChanged(int pos_x, int pos_y, int width, int height);
 
-    // Thread-safe deferred reload scheduling & async debounced state.ini persistence (0 GameThread disk I/O!)
+    // Thread-safe deferred reload scheduling & async debounced state.ini / spf.ini persistence (0 GameThread disk I/O!)
     void ScheduleDeferredReload(uint32_t delay_ms);
     void SchedulePostBindVerify(uint32_t delay_ms = 150u, int shots = 2);
     void MarkStateDirty(uint32_t debounce_ms = 1000u);
     void FlushStateSaveIfDue(uint64_t now_ms, bool force_sync = false);
+    void MarkConfigDirty(uint32_t debounce_ms = 250u);
+    void FlushConfigSaveIfDue(uint64_t now_ms, bool force_sync = false);
     void WakeWorker();
     void SignalShutdown();
 
@@ -252,6 +254,8 @@ private:
     std::atomic<uint64_t> self_cfg_suppress_until_ms_{0};
     std::atomic<bool> state_dirty_{false};
     std::atomic<uint64_t> state_save_due_ms_{0};
+    std::atomic<bool> config_dirty_{false};
+    std::atomic<uint64_t> config_save_due_ms_{0};
     std::atomic<bool> initial_bind_pending_{false};
     std::atomic<bool> pending_map_transition_{false};
     std::atomic<bool> pending_cutscene_resync_{false};

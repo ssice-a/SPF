@@ -16026,6 +16026,180 @@ void TestEmbeddedSeedPackBootstrapAndUpgrade() {
               std::filesystem::is_regular_file(tmp_dir / "assets/icons/builtin/IC_Mod_Coat.dds", ec),
           "embedded_seed_heals_missing_icon_and_preserves_newer_profile");
 
+    // 5) Legacy v2.0.0 logic/SPF_Global_MaterialOverride/mod.ini upgrades in-place to embedded v2.2.0
+    {
+        std::ofstream lf(tmp_dir / "logic/SPF_Global_MaterialOverride/mod.ini", std::ios::trunc);
+        lf << "[Mod]\nformat=1\nid=SPF_Global_MaterialOverride\nname=旧版\nversion=2.0.0\ntype=logic\n";
+    }
+    EmbeddedSeedReport rep5;
+    Check(EnsureEmbeddedSeedPack(tmp_dir.string(), &rep5) && rep5.decompressed &&
+              rep5.upgraded == 1 && rep5.extracted == 0 && rep5.failed == 0,
+          "embedded_seed_auto_upgrades_legacy_builtin_logic_mod");
+    {
+        IniDocument ldoc;
+        ModProgram lprog;
+        Check(ParseIniFile((tmp_dir / "logic/SPF_Global_MaterialOverride/mod.ini").string(), ldoc) &&
+                  CompileModProgramFromIni(ldoc, (tmp_dir / "logic/SPF_Global_MaterialOverride").string(), lprog) &&
+                  lprog.display_name_i18n.Find("en") != nullptr &&
+                  lprog.display_name_i18n.Find("ja") != nullptr &&
+                  lprog.display_name_i18n.Find("ko") != nullptr &&
+                  lprog.display_name_i18n.Find("ru") != nullptr,
+              "embedded_seed_upgraded_builtin_logic_has_6_languages");
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void TestMultiLanguageI18nGlossaryAndExtensions() {
+    // 1) All 6 built-in UI language tables must have 100% matching printf format specifiers
+    std::string fmt_err;
+    Check(ValidateBuiltinUiFormatSpecifiers(&fmt_err), "i18n_builtin_ui_format_specifiers_match");
+
+    // 2) GlobalConfig multi-language & panel settings round-trip
+    const std::filesystem::path tmp_dir = "build/tests/tmp_i18n_ext_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "i18n", ec);
+    {
+        GlobalConfig cfg = GlobalConfig::Defaults();
+        cfg.language = "ja";
+        cfg.auto_translate_mod_labels = false;
+        cfg.show_entity_badges = false;
+        cfg.show_header_quick_controls = false;
+        cfg.show_footer_bar = false;
+        cfg.hotkey_conflict_policy = "world_first";
+        cfg.auto_hot_reload = false;
+        const std::string cfg_path = (tmp_dir / "spf.ini").string();
+        GlobalConfig loaded;
+        Check(SaveGlobalConfig(cfg_path, cfg) && LoadGlobalConfig(cfg_path, loaded) &&
+                  loaded.language == "ja" && !loaded.auto_translate_mod_labels &&
+                  !loaded.show_entity_badges && !loaded.show_header_quick_controls &&
+                  !loaded.show_footer_bar && loaded.hotkey_conflict_policy == "world_first" &&
+                  !loaded.auto_hot_reload,
+              "i18n_global_config_settings_roundtrip");
+
+        cfg.language = "auto";
+        Check(SaveGlobalConfig(cfg_path, cfg) && LoadGlobalConfig(cfg_path, loaded) &&
+                  loaded.language == "auto",
+              "i18n_global_config_auto_language_roundtrip");
+    }
+
+    // 3) Built-in SPF_Global_MaterialOverride ships all 6 languages
+    {
+        IniDocument doc;
+        ModProgram prog;
+        Check(ParseIniFile("examples/SPF_Global_MaterialOverride/mod.ini", doc) &&
+                  CompileModProgramFromIni(doc, "examples/SPF_Global_MaterialOverride", prog),
+              "i18n_compile_global_material_override_6lang");
+        bool all_langs_ok = prog.display_name_i18n.Find("zh-tw") && prog.display_name_i18n.Find("en") &&
+                            prog.display_name_i18n.Find("ja") && prog.display_name_i18n.Find("ko") &&
+                            prog.display_name_i18n.Find("ru");
+        for (const auto& p : prog.parameters) {
+            if (!p.is_public) continue;
+            if (!p.label_i18n.Find("en") || !p.label_i18n.Find("ja") ||
+                !p.label_i18n.Find("ko") || !p.label_i18n.Find("ru") || !p.label_i18n.Find("zh-tw")) {
+                all_langs_ok = false;
+                break;
+            }
+        }
+        for (const auto& a : prog.actions) {
+            if (!a.is_public) continue;
+            if (!a.label_i18n.Find("en") || !a.label_i18n.Find("ja") ||
+                !a.label_i18n.Find("ko") || !a.label_i18n.Find("ru") || !a.label_i18n.Find("zh-tw")) {
+                all_langs_ok = false;
+                break;
+            }
+        }
+        Check(all_langs_ok, "i18n_global_material_override_full_6lang_coverage");
+    }
+
+    // 4) Plan A: Bidirectional offline Mod glossary + composite phrases + strict confidence gate
+    {
+        bool auto_flag = false;
+        Check(TranslateRawModLabel("外套", "en", nullptr, &auto_flag) == "Coat" && auto_flag,
+              "i18n_glossary_zh_to_en_coat");
+        Check(TranslateRawModLabel("外套", "ja", nullptr, &auto_flag) == "コート" && auto_flag,
+              "i18n_glossary_zh_to_ja_coat");
+        Check(TranslateRawModLabel("外套", "ko", nullptr, &auto_flag) == "코트" && auto_flag,
+              "i18n_glossary_zh_to_ko_coat");
+        Check(TranslateRawModLabel("外套", "ru", nullptr, &auto_flag) == "Пальто" && auto_flag,
+              "i18n_glossary_zh_to_ru_coat");
+        Check(TranslateRawModLabel("Black Stockings", "zh", nullptr, &auto_flag) == "黑丝" && auto_flag,
+              "i18n_glossary_en_to_zh_stockings");
+        Check(TranslateRawModLabel("Black Stockings", "zh-tw", nullptr, &auto_flag) == "黑絲" && auto_flag,
+              "i18n_glossary_en_to_zhtw_stockings");
+        Check(TranslateRawModLabel("スカート", "zh", nullptr, &auto_flag) == "裙子" && auto_flag,
+              "i18n_glossary_ja_to_zh_skirt");
+        Check(TranslateRawModLabel("코트", "en", nullptr, &auto_flag) == "Coat" && auto_flag,
+              "i18n_glossary_ko_to_en_coat");
+        Check(TranslateRawModLabel("裙摆透明度", "en", nullptr, &auto_flag) == "Skirt Hem Opacity" && auto_flag,
+              "i18n_glossary_composite_zh_to_en");
+        Check(TranslateRawModLabel("隐藏槽位 2", "en", nullptr, &auto_flag) == "Hide Slot 2" && auto_flag,
+              "i18n_template_hide_slot_en");
+        Check(TranslateRawModLabel("隐藏槽位 2", "ja", nullptr, &auto_flag) == "スロット 2 を非表示" && auto_flag,
+              "i18n_template_hide_slot_ja");
+        Check(TranslateRawModLabel("作者预设 1 (隐藏 2, 3)", "en", nullptr, &auto_flag) == "Author Preset 1 (Hide 2, 3)" && auto_flag,
+              "i18n_template_author_preset_en");
+        Check(TranslateRawModLabel("Rosy · 槽位控制", "en", nullptr, &auto_flag) == "Rosy · Slot Controls" && auto_flag,
+              "i18n_delimited_segment_mixed_proper_name");
+        // Strict confidence gate: poetic/untranslatable names MUST stay untouched (never mangled!)
+        Check(TranslateRawModLabel("星尘咏叹调", "en", nullptr, &auto_flag) == "星尘咏叹调" && !auto_flag,
+              "i18n_confidence_gate_preserves_unmatched_zh");
+        Check(TranslateRawModLabel("Crimson Aria", "zh", nullptr, &auto_flag) == "Crimson Aria" && !auto_flag,
+              "i18n_confidence_gate_preserves_unmatched_en");
+    }
+
+    // 5) Language Extensibility: custom _SPF\i18n\ui.es.ini + glossary.user.ini + per-mod DemoExtMod.es.ini
+    {
+        {
+            std::ofstream uf(tmp_dir / "i18n/ui.es.ini");
+            uf << "[Language]\ncode=es\nname=Español\nshort=ES\nfallback=en\n\n"
+               << "[UI]\nSettings=Ajustes\nCharacters=Personajes\n";
+        }
+        {
+            std::ofstream gf(tmp_dir / "glossary.user.ini");
+            gf << "[Glossary]\nt1=zh:白银之城 | en:Silver Palace | es:Palacio de Plata\n\n"
+               << "[Override.es]\n外套=Abrigo\n";
+        }
+        {
+            std::ofstream mf(tmp_dir / "i18n/DemoExtMod.es.ini");
+            mf << "[Mod]\nname=Vestido de Rosa\n\n[ToggleGroupCoat]\nlabel=Abrigo Real\nstate.0.label=Normal\n";
+        }
+
+        ReloadExternalI18nExtensions(tmp_dir.string());
+        const auto ext = GetExternalI18nSnapshot();
+        const auto langs = ListAvailableLanguages(ext.get());
+        bool found_es = false;
+        for (const auto& l : langs) {
+            if (l.code == "es" && l.native_name == "Español" && l.short_tag == "ES" && !l.builtin) {
+                found_es = true;
+            }
+        }
+        Check(found_es, "i18n_ext_discovers_custom_ui_language_pack");
+        Check(std::string(TranslateUiText("es", "设置", "Settings", ext.get())) == "Ajustes" &&
+                  std::string(TranslateUiText("es", "快捷键", "Hotkeys", ext.get())) == "Hotkeys",
+              "i18n_ext_ui_override_and_fallback");
+        bool ext_auto = false;
+        Check(TranslateRawModLabel("白银之城", "es", ext.get(), &ext_auto) == "Palacio de Plata" && ext_auto &&
+                  TranslateRawModLabel("外套", "es", ext.get(), &ext_auto) == "Abrigo" && ext_auto,
+              "i18n_ext_user_glossary_and_override");
+
+        const char* demo_ini =
+            "[Mod]\nformat=1\nid=DemoExtMod\nname=红蔷薇礼服\ntype=mod\n"
+            "[TargetBody]\nmeshes=/Game/Hero/Rosy/SK_Rosy\n"
+            "[ToggleGroupCoat]\nid=coat\nlabel=外套\nmanaged=0\nstate.0.label=默认\nstate.1.label=隐藏\nstate.1.hide=0\n";
+        IniDocument ddoc;
+        ModProgram dprog;
+        Check(ParseIniText(demo_ini, "demo.ini", ddoc) && CompileModProgramFromIni(ddoc, "", dprog) &&
+                  ApplyExternalModTranslations(dprog, tmp_dir.string()) == 1,
+              "i18n_ext_per_mod_translation_pack_applied");
+        Check(ResolveLocalizedModText(dprog.display_name, &dprog.display_name_i18n, "es", true, ext.get()) == "Vestido de Rosa" &&
+                  ResolveLocalizedModText(dprog.toggle_groups[0].label, &dprog.toggle_groups[0].label_i18n, "es", true, ext.get()) == "Abrigo Real",
+              "i18n_ext_per_mod_override_takes_priority");
+
+        ReloadExternalI18nExtensions({});
+    }
+
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
@@ -16101,6 +16275,7 @@ int main() {
     SPF_RUN_TEST(TestAntiFadeResilientFallbacksAndPrimitiveDitherOpt);
     SPF_RUN_TEST(TestPooledHiddenActorAutoSleepAndWakeup);
     SPF_RUN_TEST(TestEmbeddedSeedPackBootstrapAndUpgrade);
+    SPF_RUN_TEST(TestMultiLanguageI18nGlossaryAndExtensions);
 #undef SPF_RUN_TEST
 
     std::printf("[SPF Core Tests] PASS=%d  FAIL=%d\n", g_pass, g_fail);

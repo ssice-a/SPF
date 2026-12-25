@@ -48,6 +48,20 @@ function Get-ProfileVersion {
     return 1
 }
 
+function Get-PackedModVersion {
+    param([string]$IniPath)
+    if (-not (Test-Path $IniPath)) { return 0 }
+    foreach ($line in (Get-Content -Path $IniPath -Encoding UTF8 -TotalCount 40 -ErrorAction SilentlyContinue)) {
+        if ($line -match '^\s*version\s*=\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?') {
+            $maj = [int]$Matches[1]
+            $min = if ($Matches[2]) { [int]$Matches[2] } else { 0 }
+            $pat = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+            return ($maj * 65536) + ($min * 256) + $pat
+        }
+    }
+    return 65536
+}
+
 $AuroraModsDir = Resolve-AuroraModsDir -ExplicitDir $AuroraModsDir
 
 # 1) Stage single-package all-in-one release deliverables from canonical production binary (bin\SPF.asi).
@@ -134,9 +148,14 @@ if (-not $hasAuroraMods) {
             $dstPackDir = Join-Path $LogicDst $lp
             New-Item -ItemType Directory -Force -Path $dstPackDir | Out-Null
             $dstIni = Join-Path $dstPackDir "mod.ini"
+            $srcLogicVer = Get-PackedModVersion -IniPath $srcIni
+            $dstLogicVer = Get-PackedModVersion -IniPath $dstIni
             if ($ForceConfig -or -not (Test-Path $dstIni)) {
                 Copy-Item $srcIni $dstIni -Force
                 Write-Host "      Installed logic INI -> $dstIni"
+            } elseif ($srcLogicVer -gt $dstLogicVer) {
+                Copy-Item $srcIni $dstIni -Force
+                Write-Host "      Auto-upgraded logic INI -> $dstIni"
             } else {
                 Write-Host "      Preserved existing logic INI -> $dstIni (pass -ForceConfig to overwrite)"
             }

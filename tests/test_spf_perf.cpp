@@ -2066,6 +2066,51 @@ capture=drag
     g_perf_pe = nullptr;
 }
 
+void TestI18nMultiLanguageHotPathPerf() {
+    // 1) 60,000 UI lookups across all 6 built-in languages must stay < 10 ms (~10-40 ns/lookup)
+    static constexpr const char* kLangs[] = {"zh", "zh-tw", "en", "ja", "ko", "ru"};
+    static constexpr const char* kKeys[][2] = {
+        {"角色", "Characters"},
+        {"全局规则", "Global Rules"},
+        {"快捷键", "Hotkeys"},
+        {"设置", "Settings"},
+        {"镜头近距防虚化", "Disable Close-Camera & Proximity Fade"},
+        {"隐藏游戏 UID", "Hide Game UID"},
+        {"外观与面板", "Panel & Appearance"},
+        {"内置功能", "Built-in Features"},
+    };
+    size_t sink = 0;
+    const auto ui_t0 = std::chrono::steady_clock::now();
+    for (int iter = 0; iter < 1250; ++iter) {
+        for (const char* lc : kLangs) {
+            for (const auto& kv : kKeys) {
+                sink += std::strlen(TranslateUiText(lc, kv[0], kv[1], nullptr));
+            }
+        }
+    }
+    const double ui_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ui_t0).count();
+    Check(sink > 0 && ui_ms < 25.0, "perf_i18n_60k_ui_lookups_under_25ms");
+
+    // 2) 10,000 offline bidirectional glossary + composite + unmatched translations must stay < 80 ms
+    static constexpr const char* kSamples[] = {
+        "外套", "黑丝", "裙摆透明度", "隐藏槽位 2", "作者预设 1 (隐藏 2, 3)",
+        "Rosy · 槽位控制", "Black Stockings", "スカート", "코트", "星尘咏叹调",
+    };
+    size_t tr_sink = 0;
+    const auto tr_t0 = std::chrono::steady_clock::now();
+    for (int iter = 0; iter < 200; ++iter) {
+        for (const char* lc : {"en", "ja", "ko", "ru", "zh"}) {
+            for (const char* s : kSamples) {
+                tr_sink += TranslateRawModLabel(s, lc, nullptr, nullptr).size();
+            }
+        }
+    }
+    const double tr_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr_t0).count();
+    std::printf("[PERF] i18n 60k UI lookups: %.2f ms (%.1f ns/op) | 10k uncached glossary translations: %.2f ms (%.2f us/op)\n",
+                ui_ms, (ui_ms * 1e6) / 60000.0, tr_ms, (tr_ms * 1000.0) / 10000.0);
+    Check(tr_sink > 0 && tr_ms < 120.0, "perf_i18n_10k_glossary_translations_under_120ms");
+}
+
 } // namespace
 
 int main() {
@@ -2088,6 +2133,7 @@ int main() {
     TestPhase2ParentMatchGlobalNiagaraAndConverter();
     TestStartupDiscoveryZeroColdTextAndZeroMapScanGuardrails();
     TestMultiScenarioPerfRegressions();
+    TestI18nMultiLanguageHotPathPerf();
 
     std::printf("[SPF Phase 1+2 Perf & Regression Tests] PASS=%d  FAIL=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

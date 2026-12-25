@@ -287,17 +287,77 @@ void SpfModHubPanel::CapturePanelMemory(PanelPersistedMemory& io_mem) const {
 
 namespace {
 
-const char* EntitySourceLabel(EntitySource src, bool english) {
+const char* EntitySourceLabel(EntitySource src, std::string_view lang_code, const ExternalI18nData* ext_i18n) {
     switch (src) {
-        case EntitySource::World: return english ? "World" : "世界";
+        case EntitySource::World: return TranslateUiText(lang_code, "世界", "World", ext_i18n);
         case EntitySource::Npc: return "NPC";
-        case EntitySource::Cutscene: return english ? "Cutscene" : "剧情";
+        case EntitySource::Cutscene: return TranslateUiText(lang_code, "剧情", "Cutscene", ext_i18n);
         case EntitySource::Ui: return "UI";
-        default: return english ? "Unknown" : "未知";
+        default: return TranslateUiText(lang_code, "未知", "Unknown", ext_i18n);
     }
 }
 
 } // namespace
+
+const std::string& SpfModHubPanel::ResolveModLabel(
+    const std::string& primary,
+    const LocalizedAlts* alts,
+    bool* out_was_auto) const {
+    if (out_was_auto) *out_was_auto = false;
+    if (primary.empty() && (!alts || alts->empty())) return primary;
+    // Fast-path 1: explicit Tier 1 alt for target language (zero allocations!)
+    if (alts) {
+        if (const std::string* exact = alts->Find(lang_code_); exact && !exact->empty()) {
+            return *exact;
+        }
+    }
+    const bool has_ext_overrides = (ext_i18n_ && !ext_i18n_->direct_overrides.empty());
+    // Fast-path 2: primary text is already written in target language and no user override exists (zero allocs!)
+    if (!has_ext_overrides && !primary.empty() && DetectTextScript(primary) == lang_code_) {
+        return primary;
+    }
+    if (!auto_translate_mod_labels_ && (!alts || alts->empty())) {
+        return primary;
+    }
+    // Compact cache key: avoid concatenating all alt strings on every frame (hash alts into 64-bit FNV-1a!)
+    std::string key;
+    if (!alts || alts->empty()) {
+        if (auto it = mod_text_cache_.find(primary); it != mod_text_cache_.end()) {
+            if (out_was_auto) *out_was_auto = it->second.was_auto;
+            return it->second.text;
+        }
+        key = primary;
+    } else {
+        uint64_t h = 14695981039346656037ull;
+        for (const auto& kv : alts->entries) {
+            for (unsigned char c : kv.first) { h ^= c; h *= 1099511628211ull; }
+            h ^= 0xFFu; h *= 1099511628211ull;
+            for (unsigned char c : kv.second) { h ^= c; h *= 1099511628211ull; }
+            h ^= 0xFEu; h *= 1099511628211ull;
+        }
+        char hbuf[20];
+        std::snprintf(hbuf, sizeof(hbuf), "\x1F%016llx", static_cast<unsigned long long>(h));
+        key.reserve(primary.size() + 17);
+        key.append(primary);
+        key.append(hbuf);
+        if (auto it = mod_text_cache_.find(key); it != mod_text_cache_.end()) {
+            if (out_was_auto) *out_was_auto = it->second.was_auto;
+            return it->second.text;
+        }
+    }
+    bool was_auto = false;
+    std::string resolved = ResolveLocalizedModText(
+        primary, alts, lang_code_, auto_translate_mod_labels_, ext_i18n_.get(), &was_auto);
+    auto [ins_it, _] = mod_text_cache_.emplace(std::move(key), CachedModText{std::move(resolved), was_auto});
+    if (out_was_auto) *out_was_auto = ins_it->second.was_auto;
+    return ins_it->second.text;
+}
+
+const std::string& SpfModHubPanel::ResolveRawModLabel(
+    const std::string& raw,
+    bool* out_was_auto) const {
+    return ResolveModLabel(raw, nullptr, out_was_auto);
+}
 
 void SpfModHubPanel::ClearOptimisticParamsForMod(const std::string& mod_id) {
     const std::string prefix = mod_id + "|";
@@ -335,11 +395,25 @@ void SpfModHubPanel::Render(
     const ThirdPartyPakScanSnapshot* third_party_paks) {
     if (!open_) {
         dragging_opacity_slider_ = false;
+        prev_dragging_opacity_slider_ = false;
+        prev_dragging_scale_slider_ = false;
         return;
     }
     dragging_opacity_slider_ = false;
     active_store_gen_ = store.Generation();
-    english_ = EqualsIgnoreCase(config.language, "en");
+    ext_i18n_ = GetExternalI18nSnapshot();
+    lang_code_ = ResolveEffectiveLanguageCode(config.language);
+    english_ = (lang_code_ != "zh" && lang_code_ != "zh-tw");
+    auto_translate_mod_labels_ = config.auto_translate_mod_labels;
+    const uint64_t ext_rev = ext_i18n_ ? ext_i18n_->revision : 0u;
+    if (cached_tr_lang_ != lang_code_ || cached_tr_auto_ != auto_translate_mod_labels_ ||
+        cached_tr_ext_rev_ != ext_rev || cached_tr_store_gen_ != active_store_gen_) {
+        mod_text_cache_.clear();
+        cached_tr_lang_ = lang_code_;
+        cached_tr_auto_ = auto_translate_mod_labels_;
+        cached_tr_ext_rev_ = ext_rev;
+        cached_tr_store_gen_ = active_store_gen_;
+    }
 
     // Reconcile optimistic slider cache: keep live dragged thumb locked to mouse while GameThread catches up!
     if (last_optimistic_gen_ != active_store_gen_) {
@@ -477,12 +551,13 @@ void SpfModHubPanel::Render(
     const float rad = palette_.window_radius * s;
     const float hdr_h = palette_.header_height * s;
     const float nav_h = 38.0f * s;
-    const float ftr_h = palette_.footer_height * s;
+    const bool show_footer = config.show_footer_bar;
+    const float ftr_h = show_footer ? (palette_.footer_height * s) : 0.0f;
     const bool show_sidebar = (nav_tab_ != SpfNavTab::HotkeysOverview && nav_tab_ != SpfNavTab::Settings);
     const float rail_w = show_sidebar ? (palette_.rail_width * s) : 0.0f;
     const float nav_y0 = wp.y + hdr_h + 1.5f * s;
     const float body_y0 = nav_y0 + nav_h + 1.0f;
-    const float body_y1 = wmax.y - ftr_h - 1.0f * s;
+    const float body_y1 = show_footer ? (wmax.y - ftr_h - 1.0f * s) : (wmax.y - 1.5f);
     const float body_h = std::max(60.0f, body_y1 - body_y0);
 
     // 1) Outer soft frosted-glass shadow + WindowShell + layered regions (Header / TopNav / Sidebar / Content / Footer)
@@ -557,18 +632,20 @@ void SpfModHubPanel::Render(
             ToCol32(palette_.content_bg));
     }
 
-    // FooterDiv + FooterBg (bottom rounded corners only)
-    const ImVec4 fdiv_col = resizing_window_ ? UeColor(1.0f, 1.0f, 1.0f, 0.52f) : palette_.divider_line;
-    bg_dl->AddRectFilled(
-        ImVec2(wp.x + 1.5f, body_y1),
-        ImVec2(wmax.x - 1.5f, body_y1 + 1.0f),
-        ToCol32(fdiv_col));
-    bg_dl->AddRectFilled(
-        ImVec2(wp.x + 1.5f, body_y1 + 1.0f),
-        ImVec2(wmax.x - 1.5f, wmax.y - 1.5f),
-        ToCol32(palette_.footer_bg),
-        rad - 1.5f,
-        ImDrawFlags_RoundCornersBottom);
+    // FooterDiv + FooterBg (bottom rounded corners only when visible)
+    if (show_footer) {
+        const ImVec4 fdiv_col = resizing_window_ ? UeColor(1.0f, 1.0f, 1.0f, 0.52f) : palette_.divider_line;
+        bg_dl->AddRectFilled(
+            ImVec2(wp.x + 1.5f, body_y1),
+            ImVec2(wmax.x - 1.5f, body_y1 + 1.0f),
+            ToCol32(fdiv_col));
+        bg_dl->AddRectFilled(
+            ImVec2(wp.x + 1.5f, body_y1 + 1.0f),
+            ImVec2(wmax.x - 1.5f, wmax.y - 1.5f),
+            ToCol32(palette_.footer_bg),
+            rad - 1.5f,
+            ImDrawFlags_RoundCornersBottom);
+    }
 
     // Ensure valid default selection for each top-level tab
     if (selected_mod_id_.empty() || !store.FindProgram(selected_mod_id_)) {
@@ -628,7 +705,7 @@ void SpfModHubPanel::Render(
                   "No global logic mods loaded. Place standalone logic/physics/material mod.ini files under _SPF\\logic\\ and press F10 to reload."));
         } else {
             EntityCountSummary empty_cnt;
-            RenderModSubHeader(*prog, *st, resources, empty_cnt, s, out_events);
+            RenderModSubHeader(*prog, *st, resources, empty_cnt, config.show_entity_badges, s, out_events);
             SectionAppearanceState app_state;
             store.EvaluateAppearance(prog->mod_id, env_ctx, app_state);
             RenderPhysicsAndControls(*prog, *st, app_state, resources, env_ctx, s, out_events);
@@ -656,7 +733,7 @@ void SpfModHubPanel::Render(
         } else {
             const auto cit = entity_counts.find(prog->mod_id);
             const EntityCountSummary counts = (cit != entity_counts.end()) ? cit->second : EntityCountSummary{};
-            RenderModSubHeader(*prog, *st, resources, counts, s, out_events);
+            RenderModSubHeader(*prog, *st, resources, counts, config.show_entity_badges, s, out_events);
 
             std::unordered_set<int> covered;
             for (const auto& g : prog->toggle_groups) covered.insert(g.param_index);
@@ -774,7 +851,7 @@ void SpfModHubPanel::Render(
                         ImGui::TextWrapped(
                             L("当前场景未检测到「%s」的在场网格。切换到该角色出场后，点击下方按钮读取实时材质槽。",
                               "No active mesh found for '%s' in the current scene. Switch to this character and click Refresh below."),
-                            prog->display_name.c_str());
+                            ResolveModLabel(prog->display_name, &prog->display_name_i18n).c_str());
                         ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
                         if (DrawGlassButton(
                                 "##RefreshModSlotsEmpty",
@@ -815,9 +892,33 @@ void SpfModHubPanel::Render(
     ImGui::EndChild();
     ImGui::PopStyleVar();
 
-    // 5) Footer Bar
-    ImGui::SetCursorScreenPos(ImVec2(wp.x + 1.5f, body_y1 + 1.0f));
-    RenderFooterBar(store, s);
+    // 5) Footer Bar (or minimal bottom-right resize handle when Footer Bar is hidden)
+    if (show_footer) {
+        ImGui::SetCursorScreenPos(ImVec2(wp.x + 1.5f, body_y1 + 1.0f));
+        RenderFooterBar(store, s);
+    } else {
+        const float grip_sz = 20.0f * s;
+        const ImVec2 gpos(wmax.x - grip_sz - 3.0f * s, wmax.y - grip_sz - 3.0f * s);
+        ImGui::SetCursorScreenPos(gpos);
+        ImGui::InvisibleButton("##CornerResizeGrip", ImVec2(grip_sz, grip_sz));
+        const bool ghov = ImGui::IsItemHovered();
+        if (ghov || resizing_window_) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE);
+            const ImVec2 gts = ImGui::CalcTextSize("//");
+            bg_dl->AddText(
+                ImVec2(gpos.x + (grip_sz - gts.x) * 0.5f, gpos.y + (grip_sz - gts.y) * 0.5f),
+                ToCol32(palette_.text_secondary), "//");
+        }
+        if (ImGui::IsItemActivated()) {
+            if (standalone_window_mode_) {
+                native_resize_requested_ = true;
+            } else {
+                resizing_window_ = true;
+                drag_start_mouse_ = ImGui::GetIO().MousePos;
+                drag_start_origin_ = win_size_;
+            }
+        }
+    }
 
     // 6) Crisp 1.5px WindowBorder drawn last on top of all regions
     bg_dl->AddRect(wp, wmax, ToCol32(palette_.window_border_outline), rad, 0, 1.5f * s);
@@ -876,70 +977,89 @@ void SpfModHubPanel::RenderHeaderBar(
     const ImVec2 hp_max(rx + hint_w, cy + 14.0f * s);
     DrawHotkeyPillAt(dl, hp_min, hp_max, hint_str, 7.0f * s, palette_);
 
-    // [- | 100% | +] ZoomGroupBorder
-    rx -= (gap + zoom_w);
-    const ImVec2 zg_min(rx, cy - zoom_h * 0.5f);
-    const ImVec2 zg_max(rx + zoom_w, cy + zoom_h * 0.5f);
-    dl->AddRectFilled(zg_min, zg_max, ToCol32(palette_.pill_dark_bg), 8.0f * s);
-    dl->AddRect(zg_min, zg_max, ToCol32(palette_.pill_outline), 8.0f * s, 0, 1.0f);
+    if (config.show_header_quick_controls) {
+        // [- | 100% | +] ZoomGroupBorder
+        rx -= (gap + zoom_w);
+        const ImVec2 zg_min(rx, cy - zoom_h * 0.5f);
+        const ImVec2 zg_max(rx + zoom_w, cy + zoom_h * 0.5f);
+        dl->AddRectFilled(zg_min, zg_max, ToCol32(palette_.pill_dark_bg), 8.0f * s);
+        dl->AddRect(zg_min, zg_max, ToCol32(palette_.pill_outline), 8.0f * s, 0, 1.0f);
 
-    float zx = zg_min.x + 3.0f * s;
-    const float zy = cy - z_btn_h * 0.5f;
-    ImGui::SetCursorScreenPos(ImVec2(zx, zy));
-    if (DrawGlassButton(
-            "##HdrZoomDown", "-", ImVec2(z_btn_w, z_btn_h), 6.0f * s,
-            IM_COL32(0, 0, 0, 0), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
-            0, ToCol32(palette_.text_primary), 0.0f)) {
-        config.ui_scale = std::max(0.75f, config.ui_scale - 0.10f);
-        theme_dirty_ = true;
-    }
-    zx += z_btn_w + 3.0f * s;
-    char pct_buf[16];
-    std::snprintf(pct_buf, sizeof(pct_buf), "%d%%", static_cast<int>(std::round(config.ui_scale * 100.0f)));
-    ImGui::SetCursorScreenPos(ImVec2(zx, zy));
-    if (DrawGlassButton(
-            "##HdrZoomReset", pct_buf, ImVec2(z_mid_w, z_btn_h), 6.0f * s,
-            IM_COL32(0, 0, 0, 0), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
-            0, ToCol32(palette_.text_primary), 0.0f)) {
-        config.ui_scale = 1.0f;
-        theme_dirty_ = true;
-    }
-    zx += z_mid_w + 3.0f * s;
-    ImGui::SetCursorScreenPos(ImVec2(zx, zy));
-    if (DrawGlassButton(
-            "##HdrZoomUp", "+", ImVec2(z_btn_w, z_btn_h), 6.0f * s,
-            IM_COL32(0, 0, 0, 0), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
-            0, ToCol32(palette_.text_primary), 0.0f)) {
-        config.ui_scale = std::min(1.50f, config.ui_scale + 0.10f);
-        theme_dirty_ = true;
-    }
+        float zx = zg_min.x + 3.0f * s;
+        const float zy = cy - z_btn_h * 0.5f;
+        ImGui::SetCursorScreenPos(ImVec2(zx, zy));
+        if (DrawGlassButton(
+                "##HdrZoomDown", "-", ImVec2(z_btn_w, z_btn_h), 6.0f * s,
+                IM_COL32(0, 0, 0, 0), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                0, ToCol32(palette_.text_primary), 0.0f)) {
+            config.ui_scale = std::max(0.75f, config.ui_scale - 0.10f);
+            theme_dirty_ = true;
+            out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+        }
+        zx += z_btn_w + 3.0f * s;
+        char pct_buf[16];
+        std::snprintf(pct_buf, sizeof(pct_buf), "%d%%", static_cast<int>(std::round(config.ui_scale * 100.0f)));
+        ImGui::SetCursorScreenPos(ImVec2(zx, zy));
+        if (DrawGlassButton(
+                "##HdrZoomReset", pct_buf, ImVec2(z_mid_w, z_btn_h), 6.0f * s,
+                IM_COL32(0, 0, 0, 0), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                0, ToCol32(palette_.text_primary), 0.0f)) {
+            config.ui_scale = 1.0f;
+            theme_dirty_ = true;
+            out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+        }
+        zx += z_mid_w + 3.0f * s;
+        ImGui::SetCursorScreenPos(ImVec2(zx, zy));
+        if (DrawGlassButton(
+                "##HdrZoomUp", "+", ImVec2(z_btn_w, z_btn_h), 6.0f * s,
+                IM_COL32(0, 0, 0, 0), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                0, ToCol32(palette_.text_primary), 0.0f)) {
+            config.ui_scale = std::min(1.50f, config.ui_scale + 0.10f);
+            theme_dirty_ = true;
+            out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+        }
 
-    // [深色 / 浅色] ThemeToggleBtn (58x34)
-    rx -= (gap + theme_w);
-    ImGui::SetCursorScreenPos(ImVec2(rx, cy - btn_h * 0.5f));
-    if (DrawGlassButton(
-            "##HdrThemeToggle", light_theme_ ? L("浅色", "Light") : L("深色", "Dark"), ImVec2(theme_w, btn_h), 7.0f * s,
-            ToCol32(palette_.pill_dark_bg), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
-            ToCol32(UeColor(1.0f, 1.0f, 1.0f, 0.18f)), ToCol32(palette_.text_primary), 1.0f)) {
-        light_theme_ = !light_theme_;
-        theme_dirty_ = true;
-        out_events.push_back({UiPanelEvent::Kind::SavePanelMemory, {}, -1, 0, 0.0, {}, {}});
-    }
+        // [深色 / 浅色] ThemeToggleBtn
+        const char* hdr_theme_lbl = light_theme_ ? L("浅色", "Light") : L("深色", "Dark");
+        const float dyn_theme_w = std::max(theme_w, ImGui::CalcTextSize(hdr_theme_lbl).x + 18.0f * s);
+        rx -= (gap + dyn_theme_w);
+        ImGui::SetCursorScreenPos(ImVec2(rx, cy - btn_h * 0.5f));
+        if (DrawGlassButton(
+                "##HdrThemeToggle", hdr_theme_lbl, ImVec2(dyn_theme_w, btn_h), 7.0f * s,
+                ToCol32(palette_.pill_dark_bg), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                ToCol32(UeColor(1.0f, 1.0f, 1.0f, 0.18f)), ToCol32(palette_.text_primary), 1.0f)) {
+            light_theme_ = !light_theme_;
+            theme_dirty_ = true;
+            out_events.push_back({UiPanelEvent::Kind::SavePanelMemory, {}, -1, 0, 0.0, {}, {}});
+        }
 
-    // [中文 / EN] Language Toggle Button (50x34)
-    const float lang_w = 50.0f * s;
-    rx -= (gap + lang_w);
-    ImGui::SetCursorScreenPos(ImVec2(rx, cy - btn_h * 0.5f));
-    if (DrawGlassButton(
-            "##HdrLangToggle", english_ ? "EN" : "中文", ImVec2(lang_w, btn_h), 7.0f * s,
-            ToCol32(palette_.pill_dark_bg), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
-            ToCol32(UeColor(1.0f, 1.0f, 1.0f, 0.18f)), ToCol32(palette_.text_primary), 1.0f)) {
-        config.language = english_ ? "zh" : "en";
-        english_ = !english_;
-        out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
-    }
-    if (ImGui::IsItemHovered()) {
-        ShowWrappedTooltip(L("切换界面语言 (中文 / English)", "Switch UI language (中文 / English)"), s);
+        // [简中 / 繁中 / EN / 日本語 / 한국어 / RU] Language Cycle Button
+        const std::string lang_tag = GetLanguageShortTag(lang_code_, ext_i18n_.get());
+        const float lang_w = std::max(50.0f * s, ImGui::CalcTextSize(lang_tag.c_str()).x + 16.0f * s);
+        rx -= (gap + lang_w);
+        ImGui::SetCursorScreenPos(ImVec2(rx, cy - btn_h * 0.5f));
+        if (DrawGlassButton(
+                "##HdrLangToggle", lang_tag.c_str(), ImVec2(lang_w, btn_h), 7.0f * s,
+                ToCol32(palette_.pill_dark_bg), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                ToCol32(UeColor(1.0f, 1.0f, 1.0f, 0.18f)), ToCol32(palette_.text_primary), 1.0f)) {
+            const auto langs = ListAvailableLanguages(ext_i18n_.get());
+            if (!langs.empty()) {
+                size_t cur_i = 0;
+                for (size_t i = 0; i < langs.size(); ++i) {
+                    if (langs[i].code == lang_code_) { cur_i = i; break; }
+                }
+                const auto& next_l = langs[(cur_i + 1) % langs.size()];
+                config.language = next_l.code;
+                lang_code_ = next_l.code;
+                english_ = (lang_code_ != "zh" && lang_code_ != "zh-tw");
+                mod_text_cache_.clear();
+                cached_tr_lang_ = lang_code_;
+                out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ShowWrappedTooltip(L("切换界面语言 (中文 / English，更多选项见设置)", "Switch UI language (中文 / English; see Settings for Auto)"), s);
+        }
     }
 
     // Left drag area: :::  MOD HUB  SPF 面板  (also shows paused badge if F11 active)
@@ -1199,16 +1319,23 @@ void SpfModHubPanel::RenderModTabButton(
     }
 
     // Centered-vertically TabLabel clipped cleanly before right edge
+    bool was_auto_title = false;
+    const std::string& disp_title = ResolveModLabel(prog.display_name, &prog.display_name_i18n, &was_auto_title);
     const float text_x = s0.x + sw + 10.0f * s;
-    const ImVec2 ts = ImGui::CalcTextSize(prog.display_name.c_str());
+    const ImVec2 ts = ImGui::CalcTextSize(disp_title.c_str());
     const ImVec2 clip_min(text_x, p0.y + 4.0f * s);
     const ImVec2 clip_max(std::max(text_x + 20.0f, right_edge), p1.y - 4.0f * s);
     dl->PushClipRect(clip_min, clip_max, true);
     dl->AddText(
         ImVec2(text_x, p0.y + (btn_h - ts.y) * 0.5f),
         ToCol32(selected ? palette_.text_primary : palette_.text_secondary),
-        prog.display_name.c_str());
+        disp_title.c_str());
     dl->PopClipRect();
+    if (hovered && was_auto_title) {
+        char tip[256];
+        std::snprintf(tip, sizeof(tip), L("原文: %s", "Original: %s"), prog.display_name.c_str());
+        ShowWrappedTooltip(tip, s);
+    }
 
     // 7px bottom spacing matching TabSpacingWrap
     ImGui::Dummy(ImVec2(0.0f, 1.0f * s));
@@ -1337,7 +1464,9 @@ void SpfModHubPanel::RenderSidebar(
         const auto cit = entity_counts.find(prog.mod_id);
         const bool in_scene = (cit != entity_counts.end() && cit->second.Total() > 0);
         if (only_live_chars_ && !in_scene) continue;
-        if (!search_q.empty() && !ContainsIgnoreCase(prog.display_name, search_q) &&
+        if (!search_q.empty() &&
+            !ContainsIgnoreCase(prog.display_name, search_q) &&
+            !ContainsIgnoreCase(ResolveModLabel(prog.display_name, &prog.display_name_i18n), search_q) &&
             !ContainsIgnoreCase(prog.mod_id, search_q)) {
             continue;
         }
@@ -1391,6 +1520,7 @@ void SpfModHubPanel::RenderModSubHeader(
     const ModRuntimeState& st,
     SpfResourceManager& resources,
     const EntityCountSummary& counts,
+    bool show_entity_badges,
     float s,
     std::vector<UiPanelEvent>& out_events) {
     const float avail_w = ImGui::GetContentRegionAvail().x;
@@ -1401,24 +1531,29 @@ void SpfModHubPanel::RenderModSubHeader(
     const ImVec4 title_col = palette_.light_mode ? ImVec4(0.10f, 0.105f, 0.14f, 1.0f) : palette_.text_primary;
     const ImVec4 meta_col = palette_.light_mode ? ImVec4(0.28f, 0.29f, 0.34f, 0.95f) : palette_.text_muted;
 
-    // Left: Mod Name + subtle badge (PDA / Sync / Entity counts)
-    const ImVec2 nts = ImGui::CalcTextSize(prog.display_name.c_str());
-    dl->AddText(ImVec2(p0.x, p0.y + (row_h - nts.y) * 0.5f), ToCol32(title_col), prog.display_name.c_str());
-    dl->AddText(ImVec2(p0.x + 0.5f, p0.y + (row_h - nts.y) * 0.5f), ToCol32(title_col), prog.display_name.c_str());
+    // Left: Mod Name + subtle badge (Entity counts when enabled / Logic version)
+    const std::string& disp_name = ResolveModLabel(prog.display_name, &prog.display_name_i18n);
+    const ImVec2 nts = ImGui::CalcTextSize(disp_name.c_str());
+    dl->AddText(ImVec2(p0.x, p0.y + (row_h - nts.y) * 0.5f), ToCol32(title_col), disp_name.c_str());
+    dl->AddText(ImVec2(p0.x + 0.5f, p0.y + (row_h - nts.y) * 0.5f), ToCol32(title_col), disp_name.c_str());
 
-    char meta[160];
+    char meta[160] = {};
     if (prog.kind == ModKind::CharacterMod) {
-        std::snprintf(meta, sizeof(meta),
-                      L("  主控×%d  NPC×%d  预览×%d", "  Player×%d  NPC×%d  UI×%d"),
-                      counts.world_count, counts.npc_count, counts.ui_count);
+        if (show_entity_badges) {
+            std::snprintf(meta, sizeof(meta),
+                          L("  主控×%d  NPC×%d  预览×%d", "  Player×%d  NPC×%d  UI×%d"),
+                          counts.world_count, counts.npc_count, counts.ui_count);
+        }
     } else {
         std::snprintf(meta, sizeof(meta),
                       L("  全局逻辑规则 · v%s", "  Global Logic Rule · v%s"), prog.version.c_str());
     }
-    const ImVec2 mts = ImGui::CalcTextSize(meta);
-    dl->AddText(
-        ImVec2(p0.x + nts.x + 6.0f * s, p0.y + (row_h - mts.y) * 0.5f),
-        ToCol32(meta_col), meta);
+    if (meta[0] != '\0') {
+        const ImVec2 mts = ImGui::CalcTextSize(meta);
+        dl->AddText(
+            ImVec2(p0.x + nts.x + 6.0f * s, p0.y + (row_h - mts.y) * 0.5f),
+            ToCol32(meta_col), meta);
+    }
 
     // Right: Optional author/Pak native UE UMG panel launcher + Reset button
     const char* rst_lbl = L("重置", "Reset");
@@ -1658,11 +1793,15 @@ void SpfModHubPanel::RenderToggleCard(
     }
 
     // Right-click menu for direct state selection or live rebinding
+    bool grp_was_auto = false;
+    const std::string& grp_lbl = ResolveModLabel(grp.label, &grp.label_i18n, &grp_was_auto);
     if (ImGui::BeginPopupContextItem("##CardCtx")) {
-        ImGui::TextDisabled("%s", grp.label.c_str());
+        ImGui::TextDisabled("%s", grp_lbl.c_str());
         ImGui::Separator();
         for (int si = 0; si < static_cast<int>(grp.states.size()); ++si) {
-            if (ImGui::MenuItem(grp.states[static_cast<size_t>(si)].label.c_str(), nullptr, si == active_state)) {
+            const auto& st_d = grp.states[static_cast<size_t>(si)];
+            const std::string& st_txt = ResolveModLabel(st_d.label, &st_d.label_i18n);
+            if (ImGui::MenuItem(st_txt.c_str(), nullptr, si == active_state)) {
                 out_events.push_back({UiPanelEvent::Kind::SetToggleGroupState, prog.mod_id, group_idx, si, 0.0, {}, {}});
             }
         }
@@ -1671,7 +1810,7 @@ void SpfModHubPanel::RenderToggleCard(
             rebind_open_ = true;
             rebind_mod_id_ = prog.mod_id;
             rebind_binding_id_ = "group:" + grp.group_id;
-            rebind_label_ = grp.label;
+            rebind_label_ = grp_lbl;
             std::snprintf(rebind_key_buf_, sizeof(rebind_key_buf_), "%s", eff_key.display_name.c_str());
             rebind_alt_ = (eff_key.modifiers & kModAlt) != 0;
             rebind_ctrl_ = (eff_key.modifiers & kModCtrl) != 0;
@@ -1721,15 +1860,18 @@ void SpfModHubPanel::RenderToggleCard(
     DrawIconAt(dl, icon, ic_pos, icon_sz, grp.icon, ToCol32(palette_.icon_tint));
 
     // 3) Centered GroupNameText (14px)
-    const ImVec2 gts = ImGui::CalcTextSize(grp.label.c_str());
+    const ImVec2 gts = ImGui::CalcTextSize(grp_lbl.c_str());
     dl->AddText(
         ImVec2(p0.x + (w - gts.x) * 0.5f, ic_pos.y + icon_sz + 10.0f * s),
-        ToCol32(palette_.text_primary), grp.label.c_str());
+        ToCol32(palette_.text_primary), grp_lbl.c_str());
 
     // 4) Centered StateBadgeBorder (rounded pill radius 6, padding 10,4)
+    const std::string fallback_def = "Default";
+    bool st_was_auto = false;
     const std::string& st_lbl = grp.states.empty()
-        ? std::string("Default")
-        : grp.states[static_cast<size_t>(active_state)].label;
+        ? fallback_def
+        : ResolveModLabel(grp.states[static_cast<size_t>(active_state)].label,
+                          &grp.states[static_cast<size_t>(active_state)].label_i18n, &st_was_auto);
     const ImVec2 sts = ImGui::CalcTextSize(st_lbl.c_str());
     const float bw = std::clamp(sts.x + 22.0f * s, 60.0f * s, w - 24.0f * s);
     const float bh = 25.0f * s;
@@ -1740,6 +1882,13 @@ void SpfModHubPanel::RenderToggleCard(
     dl->AddText(
         ImVec2(bmin.x + (bw - sts.x) * 0.5f, bmin.y + (bh - sts.y) * 0.5f),
         ToCol32(palette_.text_primary), st_lbl.c_str());
+    if (hovered && (grp_was_auto || st_was_auto)) {
+        std::string orig = grp.label;
+        if (!grp.states.empty()) orig += " · " + grp.states[static_cast<size_t>(active_state)].label;
+        char tip[256];
+        std::snprintf(tip, sizeof(tip), L("原文: %s", "Original: %s"), orig.c_str());
+        ShowWrappedTooltip(tip, s);
+    }
 
     // 5) Bottom centered AccentBarSize (54x3px, radius 1.5)
     const float bar_w = 54.0f * s;
@@ -1801,14 +1950,19 @@ void SpfModHubPanel::RenderToggleSwitch(
     }
 
     // SwitchGroupNameText
-    const ImVec2 gts = ImGui::CalcTextSize(grp.label.c_str());
-    dl->AddText(ImVec2(x, cy - gts.y * 0.5f), ToCol32(palette_.text_primary), grp.label.c_str());
+    bool grp_was_auto = false;
+    const std::string& grp_lbl = ResolveModLabel(grp.label, &grp.label_i18n, &grp_was_auto);
+    const ImVec2 gts = ImGui::CalcTextSize(grp_lbl.c_str());
+    dl->AddText(ImVec2(x, cy - gts.y * 0.5f), ToCol32(palette_.text_primary), grp_lbl.c_str());
 
     // Right side: SwitchStateBadge (radius 7, pad 14,5) + SwitchHotkeyPill
     float rx = p1.x - 14.0f * s;
+    const std::string fallback_def = "Default";
+    bool st_was_auto = false;
     const std::string& st_lbl = grp.states.empty()
-        ? std::string("Default")
-        : grp.states[static_cast<size_t>(active_state)].label;
+        ? fallback_def
+        : ResolveModLabel(grp.states[static_cast<size_t>(active_state)].label,
+                          &grp.states[static_cast<size_t>(active_state)].label_i18n, &st_was_auto);
     const ImVec2 sts = ImGui::CalcTextSize(st_lbl.c_str());
     const float bw = std::max(64.0f * s, sts.x + 28.0f * s);
     const float bh = 28.0f * s;
@@ -1817,6 +1971,13 @@ void SpfModHubPanel::RenderToggleSwitch(
     dl->AddRect(ImVec2(rx, cy - bh * 0.5f), ImVec2(rx + bw, cy + bh * 0.5f),
                 ToCol32(UeColor(1.0f, 1.0f, 1.0f, 0.16f)), 7.0f * s, 0, 1.0f);
     dl->AddText(ImVec2(rx + (bw - sts.x) * 0.5f, cy - sts.y * 0.5f), ToCol32(palette_.text_primary), st_lbl.c_str());
+    if (hovered && (grp_was_auto || st_was_auto)) {
+        std::string orig = grp.label;
+        if (!grp.states.empty()) orig += " · " + grp.states[static_cast<size_t>(active_state)].label;
+        char tip[256];
+        std::snprintf(tip, sizeof(tip), L("原文: %s", "Original: %s"), orig.c_str());
+        ShowWrappedTooltip(tip, s);
+    }
 
     if (eff_key.IsBound()) {
         const ImVec2 kts = ImGui::CalcTextSize(eff_key.display_name.c_str());
@@ -1868,8 +2029,9 @@ void SpfModHubPanel::RenderTogglePills(
         x += ic_sz + 10.0f * s;
     }
 
-    const ImVec2 gts = ImGui::CalcTextSize(grp.label.c_str());
-    dl->AddText(ImVec2(x, hdr_cy - gts.y * 0.5f), ToCol32(palette_.text_primary), grp.label.c_str());
+    const std::string& grp_lbl = ResolveModLabel(grp.label, &grp.label_i18n);
+    const ImVec2 gts = ImGui::CalcTextSize(grp_lbl.c_str());
+    dl->AddText(ImVec2(x, hdr_cy - gts.y * 0.5f), ToCol32(palette_.text_primary), grp_lbl.c_str());
 
     if (eff_key.IsBound()) {
         const ImVec2 kts = ImGui::CalcTextSize(eff_key.display_name.c_str());
@@ -1898,9 +2060,12 @@ void SpfModHubPanel::RenderTogglePills(
             ImGui::PushID(si);
             const ImVec4 active_fill = (si >= 2) ? palette_.state2_bg : palette_.pill_btn_active_bg;
             const ImVec4 active_bd = (si >= 2) ? palette_.state2_border : UeColor(1.0f, 1.0f, 1.0f, 0.36f);
+            bool pill_was_auto = false;
+            const auto& st_decl = grp.states[static_cast<size_t>(si)];
+            const std::string& pill_lbl = ResolveModLabel(st_decl.label, &st_decl.label_i18n, &pill_was_auto);
             if (DrawGlassButton(
                     "##PillBtn",
-                    grp.states[static_cast<size_t>(si)].label.c_str(),
+                    pill_lbl.c_str(),
                     ImVec2(bw, bh), 7.0f * s,
                     ToCol32(is_cur ? active_fill : palette_.pill_btn_idle_bg),
                     ToCol32(is_cur ? active_fill : palette_.pill_btn_hover_bg),
@@ -1908,6 +2073,11 @@ void SpfModHubPanel::RenderTogglePills(
                     ToCol32(is_cur ? active_bd : UeColor(1.0f, 1.0f, 1.0f, 0.16f)),
                     ToCol32(palette_.text_primary), 1.0f)) {
                 out_events.push_back({UiPanelEvent::Kind::SetToggleGroupState, prog.mod_id, group_idx, si, 0.0, {}, {}});
+            }
+            if (pill_was_auto && ImGui::IsItemHovered()) {
+                char tip[256];
+                std::snprintf(tip, sizeof(tip), L("原文: %s", "Original: %s"), st_decl.label.c_str());
+                ShowWrappedTooltip(tip, s);
             }
             ImGui::PopID();
         }
@@ -2040,10 +2210,12 @@ void SpfModHubPanel::RenderMorphSliders(
         x += ic_sz + 10.0f * s;
 
         // MorphNameText (min width 118px)
+        bool m_was_auto = false;
+        const std::string& m_lbl = ResolveModLabel(m.label, &m.label_i18n, &m_was_auto);
         const float name_w = 118.0f * s;
-        const ImVec2 nts = ImGui::CalcTextSize(m.label.c_str());
+        const ImVec2 nts = ImGui::CalcTextSize(m_lbl.c_str());
         dl->PushClipRect(ImVec2(x, p0.y + 4.0f * s), ImVec2(x + name_w, p1.y - 4.0f * s), true);
-        dl->AddText(ImVec2(x, cy - nts.y * 0.5f), ToCol32(palette_.text_primary), m.label.c_str());
+        dl->AddText(ImVec2(x, cy - nts.y * 0.5f), ToCol32(palette_.text_primary), m_lbl.c_str());
         dl->PopClipRect();
         x += name_w + 10.0f * s;
 
@@ -2075,7 +2247,8 @@ void SpfModHubPanel::RenderMorphSliders(
         if (ImGui::IsItemHovered()) {
             ImGui::BeginTooltip();
             ImGui::PushTextWrapPos(std::max(280.0f, 380.0f * s));
-            ImGui::Text("%s (%s)", m.label.c_str(), pdecl.variable.c_str());
+            ImGui::Text("%s (%s)", m_lbl.c_str(), pdecl.variable.c_str());
+            if (m_was_auto) ImGui::TextDisabled(L("原文: %s", "Original: %s"), m.label.c_str());
             ImGui::TextDisabled(L("设定值: %.3f  |  生效值: %.3f", "Configured: %.3f  |  Effective: %.3f"),
                                 st.configured[static_cast<size_t>(m.param_index)],
                                 st.effective[static_cast<size_t>(m.param_index)]);
@@ -2156,14 +2329,15 @@ void SpfModHubPanel::RenderAnimations(
         float x = p0.x + 14.0f * s;
         const bool is_playing = store.IsAnimationPlaying(prog.mod_id, ai);
 
+        const std::string& anim_lbl = ResolveModLabel(anim.label, &anim.label_i18n);
         char lbl[192];
         if (anim.HasCurveTracks()) {
             std::snprintf(lbl, sizeof(lbl), L("%s  [曲线×%zu%s · %s]", "%s  [Curves×%zu%s · %s]"),
-                          anim.label.c_str(), anim.tracks.size(),
+                          anim_lbl.c_str(), anim.tracks.size(),
                           anim.loop ? L(" · 循环", " · Loop") : "",
                           is_playing ? L("运行中", "Playing") : L("已停止", "Stopped"));
         } else {
-            std::snprintf(lbl, sizeof(lbl), "%s  [%s%s]", anim.label.c_str(), AnimModeLabel(anim.mode),
+            std::snprintf(lbl, sizeof(lbl), "%s  [%s%s]", anim_lbl.c_str(), AnimModeLabel(anim.mode),
                           anim.loop ? L(" · 循环", " · Loop") : "");
         }
         const ImVec2 lts = ImGui::CalcTextSize(lbl);
@@ -2247,7 +2421,9 @@ void SpfModHubPanel::RenderPhysicsAndControls(
             const float bh = 30.0f * s;
             for (size_t ai = 0; ai < prog.actions.size(); ++ai) {
                 if (!prog.actions[ai].is_public) continue;
-                const float bw = std::max(108.0f * s, ImGui::CalcTextSize(prog.actions[ai].label.c_str()).x + 26.0f * s);
+                bool act_was_auto = false;
+                const std::string& act_lbl = ResolveModLabel(prog.actions[ai].label, &prog.actions[ai].label_i18n, &act_was_auto);
+                const float bw = std::max(108.0f * s, ImGui::CalcTextSize(act_lbl.c_str()).x + 26.0f * s);
                 if (cur_x > 0.0f && cur_x + bw <= avail_w) {
                     ImGui::SameLine(0.0f, gap);
                 } else if (cur_x > 0.0f) {
@@ -2255,7 +2431,7 @@ void SpfModHubPanel::RenderPhysicsAndControls(
                 }
                 ImGui::PushID(7000 + static_cast<int>(ai));
                 if (DrawGlassButton(
-                        "##PubAction", prog.actions[ai].label.c_str(), ImVec2(bw, bh), 7.0f * s,
+                        "##PubAction", act_lbl.c_str(), ImVec2(bw, bh), 7.0f * s,
                         ToCol32(palette_.tab_selected_bg), ToCol32(palette_.pill_btn_active_bg),
                         ToCol32(palette_.pill_btn_active_bg), ToCol32(palette_.tab_selected_border),
                         ToCol32(palette_.text_primary))) {
@@ -2263,6 +2439,11 @@ void SpfModHubPanel::RenderPhysicsAndControls(
                     UiPanelEvent ev{UiPanelEvent::Kind::ExecuteAction, prog.mod_id, static_cast<int>(ai), 0, 0.0, {}, {}};
                     ev.sequence = NextEventSequence();
                     out_events.push_back(std::move(ev));
+                }
+                if (act_was_auto && ImGui::IsItemHovered()) {
+                    char tip[256];
+                    std::snprintf(tip, sizeof(tip), L("原文: %s", "Original: %s"), prog.actions[ai].label.c_str());
+                    ShowWrappedTooltip(tip, s);
                 }
                 ImGui::PopID();
                 cur_x += bw + gap;
@@ -2276,6 +2457,10 @@ void SpfModHubPanel::RenderPhysicsAndControls(
             }
             const auto& p = prog.parameters[pi];
             if (!p.is_public || covered.count(static_cast<int>(pi)) > 0) continue;
+
+            bool p_was_auto = false;
+            const std::string& p_lbl = ResolveModLabel(p.label, &p.label_i18n, &p_was_auto);
+            const std::string& p_desc = ResolveModLabel(p.description, &p.description_i18n);
 
             const float row_h = 48.0f * s;
             ImGui::PushID(6000 + static_cast<int>(pi));
@@ -2295,18 +2480,29 @@ void SpfModHubPanel::RenderPhysicsAndControls(
                 const float dr = 4.0f * s;
                 dl->AddCircleFilled(ImVec2(p0.x + 14.0f * s + dr, cy), dr,
                                     ToCol32(on ? palette_.scene_dot_green : palette_.state0_accent));
-                const ImVec2 lts = ImGui::CalcTextSize(p.label.c_str());
-                dl->AddText(ImVec2(p0.x + 32.0f * s, cy - lts.y * 0.5f), ToCol32(palette_.text_primary), p.label.c_str());
-
                 const char* btxt = on ? L("已启用", "Enabled") : L("已关闭", "Disabled");
                 const ImVec2 bts = ImGui::CalcTextSize(btxt);
                 const float bw = std::max(66.0f * s, bts.x + 20.0f * s);
                 const float bh = 26.0f * s;
                 const ImVec2 bp0(p1.x - 14.0f * s - bw, cy - bh * 0.5f);
+                const ImVec2 lts = ImGui::CalcTextSize(p_lbl.c_str());
+                dl->PushClipRect(ImVec2(p0.x + 32.0f * s, p0.y + 4.0f * s), ImVec2(bp0.x - 8.0f * s, p1.y - 4.0f * s), true);
+                dl->AddText(ImVec2(p0.x + 32.0f * s, cy - lts.y * 0.5f), ToCol32(palette_.text_primary), p_lbl.c_str());
+                dl->PopClipRect();
+
                 dl->AddRectFilled(bp0, ImVec2(bp0.x + bw, bp0.y + bh),
                                   ToCol32(on ? palette_.state1_badge_bg : palette_.state0_badge_bg), 6.0f * s);
                 dl->AddRect(bp0, ImVec2(bp0.x + bw, bp0.y + bh), ToCol32(palette_.pill_outline), 6.0f * s, 0, 1.0f);
                 dl->AddText(ImVec2(bp0.x + (bw - bts.x) * 0.5f, cy - bts.y * 0.5f), ToCol32(palette_.text_primary), btxt);
+
+                if (hovered && (!p_desc.empty() || p_was_auto)) {
+                    ImGui::BeginTooltip();
+                    ImGui::PushTextWrapPos(std::max(280.0f, 380.0f * s));
+                    if (!p_desc.empty()) ImGui::TextUnformatted(p_desc.c_str());
+                    if (p_was_auto) ImGui::TextDisabled(L("原文: %s", "Original: %s"), p.label.c_str());
+                    ImGui::PopTextWrapPos();
+                    ImGui::EndTooltip();
+                }
 
                 if (clicked) {
                     UiPanelEvent ev{UiPanelEvent::Kind::SetParameterValue, prog.mod_id,
@@ -2320,9 +2516,9 @@ void SpfModHubPanel::RenderPhysicsAndControls(
 
                 float x = p0.x + 14.0f * s;
                 const float name_w = 186.0f * s;
-                const ImVec2 lts = ImGui::CalcTextSize(p.label.c_str());
+                const ImVec2 lts = ImGui::CalcTextSize(p_lbl.c_str());
                 dl->PushClipRect(ImVec2(x, p0.y + 4.0f * s), ImVec2(x + name_w, p1.y - 4.0f * s), true);
-                dl->AddText(ImVec2(x, cy - lts.y * 0.5f), ToCol32(palette_.text_primary), p.label.c_str());
+                dl->AddText(ImVec2(x, cy - lts.y * 0.5f), ToCol32(palette_.text_primary), p_lbl.c_str());
                 dl->PopClipRect();
                 x += name_w + 8.0f * s;
 
@@ -2353,7 +2549,8 @@ void SpfModHubPanel::RenderPhysicsAndControls(
                 if (ImGui::IsItemHovered()) {
                     ImGui::BeginTooltip();
                     ImGui::PushTextWrapPos(std::max(280.0f, 380.0f * s));
-                    ImGui::Text("%s (%s)", p.label.c_str(), p.variable.c_str());
+                    ImGui::Text("%s (%s)", p_lbl.c_str(), p.variable.c_str());
+                    if (p_was_auto) ImGui::TextDisabled(L("原文: %s", "Original: %s"), p.label.c_str());
                     ImGui::TextDisabled(L("设定值: %.3f  |  生效值: %.3f", "Configured: %.3f  |  Effective: %.3f"),
                                         st.configured[pi], st.effective[pi]);
                     if (st.has_anim_sample[pi]) {
@@ -2361,7 +2558,7 @@ void SpfModHubPanel::RenderPhysicsAndControls(
                                            L("驱动源: 动画通道覆盖中 (拖动可接管)",
                                              "Source: Overridden by animation curve (drag to take control)"));
                     }
-                    if (!p.description.empty()) ImGui::TextUnformatted(p.description.c_str());
+                    if (!p_desc.empty()) ImGui::TextUnformatted(p_desc.c_str());
                     ImGui::PopTextWrapPos();
                     ImGui::EndTooltip();
                 }
@@ -2399,7 +2596,7 @@ void SpfModHubPanel::RenderPhysicsAndControls(
                 dl->AddRectFilled(p0, p1, ToCol32(palette_.row_card_bg), 9.0f * s);
                 dl->AddRect(p0, p1, ToCol32(palette_.row_card_border), 9.0f * s, 0, 1.0f);
                 char rbuf[128];
-                std::snprintf(rbuf, sizeof(rbuf), "%s: %.3f (%s)", p.label.c_str(), st.effective[pi],
+                std::snprintf(rbuf, sizeof(rbuf), "%s: %.3f (%s)", p_lbl.c_str(), st.effective[pi],
                               L("派生", "Derived"));
                 const ImVec2 rts = ImGui::CalcTextSize(rbuf);
                 dl->AddText(ImVec2(p0.x + 14.0f * s, cy - rts.y * 0.5f), ToCol32(palette_.text_secondary), rbuf);
@@ -2512,7 +2709,8 @@ void SpfModHubPanel::RenderPhysicsAndControls(
         const auto& at = prog.attachments[i];
         const auto it = app_state.attachment_visible.find(at.id);
         const bool vis = (it == app_state.attachment_visible.end()) ? true : it->second;
-        std::string desc = at.label + "  (" + L("挂点: ", "Bone: ") + (at.mount_bone.empty() ? "Root" : at.mount_bone) +
+        const std::string& at_lbl = ResolveModLabel(at.label, &at.label_i18n);
+        std::string desc = at_lbl + "  (" + L("挂点: ", "Bone: ") + (at.mount_bone.empty() ? "Root" : at.mount_bone) +
                            (!at.niagara_path.empty() ? " · Niagara" : "") +
                            (at.copy_pose ? " · CopyPose" : "") + ")";
         draw_status_row(5000 + static_cast<int>(i), resources.AcquireIcon(at.icon, prog.mod_dir, active_store_gen_), at.icon.c_str(),
@@ -2571,7 +2769,7 @@ void SpfModHubPanel::RenderPhysicsDiagnosticsCard(
         const std::string friendly_nm = FormatFriendlyCharacterName({}, d.short_name, game_profile, english_);
         char left[224];
         std::snprintf(left, sizeof(left), L("%s [%s]  ·  骨骼: %s", "%s [%s]  ·  Bones: %s"),
-                      friendly_nm.c_str(), EntitySourceLabel(d.source, english_),
+                      friendly_nm.c_str(), EntitySourceLabel(d.source, lang_code_, ext_i18n_.get()),
                       bones_str.empty() ? "-" : bones_str.c_str());
         char badge[64];
         if (d.unlocked_excluded_cdo) {
@@ -2739,7 +2937,7 @@ void SpfModHubPanel::RenderLiveMaterialEditorView(
         const float max_row_w = std::max(200.0f * s, avail_w - 8.0f * s);
         for (int pi = 0; pi < static_cast<int>(snap.presets.size()); ++pi) {
             const auto& pr = snap.presets[static_cast<size_t>(pi)];
-            const std::string& pl = pr.label;
+            const std::string& pl = ResolveRawModLabel(pr.label);
             const float pw = std::max(60.0f * s, ImGui::CalcTextSize(pl.c_str()).x + 14.0f * s);
             const float del_w = 18.0f * s;
             const float tot_w = pw + del_w + 4.0f * s;
@@ -3182,7 +3380,8 @@ void SpfModHubPanel::RenderLiveMaterialEditorView(
                 if (i > 0) sstr += ",";
                 sstr += std::to_string(g.slots[i]);
             }
-            ImGui::TextColored(palette_.text_secondary, L("• %s [槽 %s]", "• %s [Slots %s]"), g.label.c_str(), sstr.c_str());
+            const std::string& g_disp = ResolveRawModLabel(g.label);
+            ImGui::TextColored(palette_.text_secondary, L("• %s [槽 %s]", "• %s [Slots %s]"), g_disp.c_str(), sstr.c_str());
             ImGui::SameLine(0.0f, 8.0f * s);
             const bool rec_ex = (shortcut_capture_.Listening() &&
                                  capture_target_ == ShortcutCaptureTarget::ExistingSlotGroup &&
@@ -3248,10 +3447,12 @@ void SpfModHubPanel::RenderModHotkeysTab(
         std::string row_label = kb.section_id;
         if (kb.toggle_group_index >= 0 &&
             static_cast<size_t>(kb.toggle_group_index) < prog.toggle_groups.size()) {
-            row_label = prog.toggle_groups[static_cast<size_t>(kb.toggle_group_index)].label;
+            const auto& tg = prog.toggle_groups[static_cast<size_t>(kb.toggle_group_index)];
+            row_label = ResolveModLabel(tg.label, &tg.label_i18n);
         } else if (kb.anim_index >= 0 &&
                    static_cast<size_t>(kb.anim_index) < prog.animations.size()) {
-            row_label = prog.animations[static_cast<size_t>(kb.anim_index)].label;
+            const auto& an = prog.animations[static_cast<size_t>(kb.anim_index)];
+            row_label = ResolveModLabel(an.label, &an.label_i18n);
         } else if (kb.ui_widget_index >= 0 &&
                    static_cast<size_t>(kb.ui_widget_index) < prog.ui_widgets.size()) {
             row_label = prog.ui_widgets[static_cast<size_t>(kb.ui_widget_index)].id;
@@ -3272,7 +3473,7 @@ void SpfModHubPanel::RenderModHotkeysTab(
             rebind_open_ = true;
             rebind_mod_id_ = prog.mod_id;
             rebind_binding_id_ = kb.section_id;
-            rebind_label_ = prog.display_name + " · " + row_label;
+            rebind_label_ = ResolveModLabel(prog.display_name, &prog.display_name_i18n) + " · " + row_label;
             std::snprintf(rebind_key_buf_, sizeof(rebind_key_buf_), "%s", eff.display_name.c_str());
             rebind_alt_ = (eff.modifiers & kModAlt) != 0;
             rebind_ctrl_ = (eff.modifiers & kModCtrl) != 0;
@@ -3352,15 +3553,18 @@ void SpfModHubPanel::RenderHotkeysOverview(
             std::string row_label = kb.section_id;
             if (kb.toggle_group_index >= 0 &&
                 static_cast<size_t>(kb.toggle_group_index) < prog.toggle_groups.size()) {
-                row_label = prog.toggle_groups[static_cast<size_t>(kb.toggle_group_index)].label;
+                const auto& tg = prog.toggle_groups[static_cast<size_t>(kb.toggle_group_index)];
+                row_label = ResolveModLabel(tg.label, &tg.label_i18n);
             } else if (kb.anim_index >= 0 &&
                        static_cast<size_t>(kb.anim_index) < prog.animations.size()) {
-                row_label = prog.animations[static_cast<size_t>(kb.anim_index)].label;
+                const auto& an = prog.animations[static_cast<size_t>(kb.anim_index)];
+                row_label = ResolveModLabel(an.label, &an.label_i18n);
             } else if (kb.ui_widget_index >= 0 &&
                        static_cast<size_t>(kb.ui_widget_index) < prog.ui_widgets.size()) {
                 row_label = prog.ui_widgets[static_cast<size_t>(kb.ui_widget_index)].id;
             }
-            std::string title = prog.display_name + "  ·  " + row_label;
+            const std::string& mod_disp = ResolveModLabel(prog.display_name, &prog.display_name_i18n);
+            std::string title = mod_disp + "  ·  " + row_label;
             if (has_conflict) title += std::string(L("  [冲突: ", "  [Conflict: ")) + cit->second + "]";
             const ImVec2 tts = ImGui::CalcTextSize(title.c_str());
             dl->AddText(ImVec2(p0.x + 14.0f * s, cy - tts.y * 0.5f),
@@ -3379,7 +3583,7 @@ void SpfModHubPanel::RenderHotkeysOverview(
                 rebind_open_ = true;
                 rebind_mod_id_ = prog.mod_id;
                 rebind_binding_id_ = kb.section_id;
-                rebind_label_ = prog.display_name + "  ·  " + row_label;
+                rebind_label_ = mod_disp + "  ·  " + row_label;
                 std::snprintf(rebind_key_buf_, sizeof(rebind_key_buf_), "%s", eff.display_name.c_str());
                 rebind_alt_ = (eff.modifiers & kModAlt) != 0;
                 rebind_ctrl_ = (eff.modifiers & kModCtrl) != 0;
@@ -3414,20 +3618,17 @@ void SpfModHubPanel::RenderSettingsTab(
     std::vector<UiPanelEvent>& out_events,
     const SpfPerfSnapshot* perf_snapshot,
     const ThirdPartyPakScanSnapshot* third_party_paks) {
-    RenderSectionHeader(L("常用设置", "General Settings"), "morph", res_mut, s);
-
     const float avail_w = ImGui::GetContentRegionAvail().x;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec4 muted_col = palette_.light_mode ? UeColor(0.20f, 0.20f, 0.24f, 0.90f) : palette_.text_muted;
 
-    auto draw_setting_toggle = [&](const char* btn_id, const char* label, const char* badge_on,
-                                   const char* badge_off, bool active, const char* tooltip_txt) -> bool {
-        const float rh = 44.0f * s;
-        const ImVec2 p0 = ImGui::GetCursorScreenPos();
-        const ImVec2 p1(p0.x + avail_w, p0.y + rh);
+    auto draw_setting_toggle_box = [&](const char* btn_id, const char* label, const char* badge_on,
+                                       const char* badge_off, bool active, const char* tooltip_txt,
+                                       const ImVec2& p0, float box_w, float rh) -> bool {
+        const ImVec2 p1(p0.x + box_w, p0.y + rh);
         const float cy = p0.y + rh * 0.5f;
         ImGui::SetCursorScreenPos(p0);
-        const bool clicked = ImGui::InvisibleButton(btn_id, ImVec2(avail_w, rh));
+        const bool clicked = ImGui::InvisibleButton(btn_id, ImVec2(box_w, rh));
         const bool hov = ImGui::IsItemHovered();
         ImVec4 bg = active ? palette_.state1_bg : palette_.row_card_bg;
         if (hov) {
@@ -3440,13 +3641,16 @@ void SpfModHubPanel::RenderSettingsTab(
         const float dr = 4.0f * s;
         dl->AddCircleFilled(ImVec2(p0.x + 14.0f * s + dr, cy), dr,
                             ToCol32(active ? palette_.scene_dot_green : palette_.state0_accent));
-        const ImVec2 lts = ImGui::CalcTextSize(label);
-        dl->AddText(ImVec2(p0.x + 32.0f * s, cy - lts.y * 0.5f), ToCol32(palette_.text_primary), label);
         const char* btxt = active ? badge_on : badge_off;
         const ImVec2 bts = ImGui::CalcTextSize(btxt);
-        const float bw = std::max(70.0f * s, bts.x + 20.0f * s);
-        const float bh = 25.0f * s;
-        const ImVec2 bp0(p1.x - 14.0f * s - bw, cy - bh * 0.5f);
+        const float bw = std::max(64.0f * s, bts.x + 18.0f * s);
+        const float bh = 24.0f * s;
+        const ImVec2 bp0(p1.x - 12.0f * s - bw, cy - bh * 0.5f);
+        const ImVec2 lts = ImGui::CalcTextSize(label);
+        const float text_x = p0.x + 30.0f * s;
+        dl->PushClipRect(ImVec2(text_x, p0.y + 4.0f * s), ImVec2(std::max(text_x + 24.0f * s, bp0.x - 8.0f * s), p1.y - 4.0f * s), true);
+        dl->AddText(ImVec2(text_x, cy - lts.y * 0.5f), ToCol32(palette_.text_primary), label);
+        dl->PopClipRect();
         dl->AddRectFilled(bp0, ImVec2(bp0.x + bw, bp0.y + bh),
                           ToCol32(active ? palette_.state1_badge_bg : palette_.state0_badge_bg), 6.0f * s);
         dl->AddRect(bp0, ImVec2(bp0.x + bw, bp0.y + bh), ToCol32(palette_.pill_outline), 6.0f * s, 0, 1.0f);
@@ -3454,13 +3658,210 @@ void SpfModHubPanel::RenderSettingsTab(
         if (hov && tooltip_txt && tooltip_txt[0] != '\0') {
             ShowWrappedTooltip(tooltip_txt, s);
         }
-        ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 7.0f * s));
         return clicked;
     };
 
-    // 1) Acrylic opacity slider row (zero-style-rebuild palette alpha fast path!)
+    auto draw_setting_toggle = [&](const char* btn_id, const char* label, const char* badge_on,
+                                   const char* badge_off, bool active, const char* tooltip_txt) -> bool {
+        const float rh = 42.0f * s;
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const bool clicked = draw_setting_toggle_box(btn_id, label, badge_on, badge_off, active, tooltip_txt, p0, avail_w, rh);
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + rh + 7.0f * s));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+        return clicked;
+    };
+
+    // ========================================================================
+    // Section 1: 外观与面板 / Panel & Appearance
+    // ========================================================================
+    RenderSectionHeader(L("外观与面板", "Panel & Appearance"), "morph", res_mut, s);
+
+    // 1.1) UI Language Selector Card (Auto + 6 Built-in + Discovered External _SPF\i18n\ui.*.ini)
     {
-        const float rh = 46.0f * s;
+        const auto langs = ListAvailableLanguages(ext_i18n_.get());
+        const std::string cur_cfg_lang = NormalizeLangCode(config.language);
+        const ImVec2 card_p0 = ImGui::GetCursorScreenPos();
+        const float pad_x = 14.0f * s;
+        const float pad_y = 10.0f * s;
+        const float pill_h = 26.0f * s;
+        const float pill_gap = 6.0f * s;
+        const float inner_w = std::max(120.0f * s, avail_w - pad_x * 2.0f);
+
+        struct LangPillItem {
+            std::string code;
+            std::string label;
+            float w = 0.0f;
+            float x = 0.0f;
+            float y = 0.0f;
+        };
+        std::vector<LangPillItem> items;
+        items.reserve(langs.size() + 1);
+        const std::string auto_lbl = std::string(L("自动", "Auto")) + " (" + GetLanguageShortTag(lang_code_, ext_i18n_.get()) + ")";
+        items.push_back({"auto", auto_lbl, 0.0f, 0.0f, 0.0f});
+        for (const auto& opt : langs) {
+            items.push_back({opt.code, opt.native_name, 0.0f, 0.0f, 0.0f});
+        }
+
+        float cur_x = 0.0f;
+        float cur_y = 0.0f;
+        for (auto& it : items) {
+            it.w = std::max(58.0f * s, ImGui::CalcTextSize(it.label.c_str()).x + 18.0f * s);
+            if (cur_x > 0.0f && cur_x + it.w > inner_w) {
+                cur_x = 0.0f;
+                cur_y += pill_h + pill_gap;
+            }
+            it.x = cur_x;
+            it.y = cur_y;
+            cur_x += it.w + pill_gap;
+        }
+        const float title_h = ImGui::GetTextLineHeight();
+        const float pills_y0 = card_p0.y + pad_y + title_h + 8.0f * s;
+        const float card_h = (pills_y0 - card_p0.y) + cur_y + pill_h + pad_y;
+        const ImVec2 card_p1(card_p0.x + avail_w, card_p0.y + card_h);
+
+        dl->AddRectFilled(card_p0, card_p1, ToCol32(palette_.row_card_bg), 8.0f * s);
+        dl->AddRect(card_p0, card_p1, ToCol32(palette_.row_card_border), 8.0f * s, 0, 1.0f);
+
+        const char* lang_title = L("界面语言", "UI Language");
+        dl->AddText(ImVec2(card_p0.x + pad_x, card_p0.y + pad_y), ToCol32(palette_.text_primary), lang_title);
+        ImGui::SetCursorScreenPos(ImVec2(card_p0.x + pad_x, card_p0.y + pad_y));
+        ImGui::InvisibleButton("##SetLangTitleHover", ImVec2(std::min(220.0f * s, inner_w), title_h));
+        if (ImGui::IsItemHovered()) {
+            ShowWrappedTooltip(
+                L("自动跟随系统显示语言（内置 简中 / 繁中 / EN / 日本語 / 한국어 / Русский）。\n将外部语言文件放入 _SPF\\i18n\\ui.<lang>.ini 即可零插件自动扩展新语言。",
+                  "Follow Windows display language automatically (built-in: ZH / ZH-TW / EN / JA / KO / RU).\nCustom packs in _SPF\\i18n\\ui.<lang>.ini are detected automatically."),
+                s);
+        }
+
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            const bool active = (cur_cfg_lang == it.code);
+            ImGui::SetCursorScreenPos(ImVec2(card_p0.x + pad_x + it.x, pills_y0 + it.y));
+            ImGui::PushID(14100 + static_cast<int>(i));
+            if (DrawGlassButton(
+                    "##LangPill", it.label.c_str(), ImVec2(it.w, pill_h), 6.0f * s,
+                    ToCol32(active ? palette_.state1_bg : palette_.pill_dark_bg),
+                    ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                    ToCol32(active ? palette_.state1_border : palette_.pill_outline),
+                    ToCol32(active ? palette_.text_primary : palette_.text_secondary))) {
+                config.language = it.code;
+                lang_code_ = ResolveEffectiveLanguageCode(config.language);
+                english_ = (lang_code_ != "zh" && lang_code_ != "zh-tw");
+                mod_text_cache_.clear();
+                cached_tr_lang_ = lang_code_;
+                out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+            }
+            ImGui::PopID();
+        }
+        ImGui::SetCursorScreenPos(ImVec2(card_p0.x, card_p1.y + 7.0f * s));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+    }
+
+    // 1.2) Panel Theme 2-Pill Row (Dark Frosted / Light Frosted)
+    {
+        const float rh = 44.0f * s;
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const ImVec2 p1(p0.x + avail_w, p0.y + rh);
+        const float cy = p0.y + rh * 0.5f;
+        dl->AddRectFilled(p0, p1, ToCol32(palette_.row_card_bg), 8.0f * s);
+        dl->AddRect(p0, p1, ToCol32(palette_.row_card_border), 8.0f * s, 0, 1.0f);
+
+        const char* dark_lbl = L("深色磨砂", "Dark Frosted");
+        const char* light_lbl = L("浅色磨砂", "Light Frosted");
+        const float ph = 26.0f * s;
+        const float lw = std::max(84.0f * s, ImGui::CalcTextSize(light_lbl).x + 20.0f * s);
+        const float dw = std::max(84.0f * s, ImGui::CalcTextSize(dark_lbl).x + 20.0f * s);
+        const float lx = p1.x - 12.0f * s - lw;
+        const float dx = lx - 6.0f * s - dw;
+
+        const char* title = L("面板主题", "Panel Theme");
+        const ImVec2 tts = ImGui::CalcTextSize(title);
+        dl->PushClipRect(ImVec2(p0.x + 14.0f * s, p0.y + 4.0f * s), ImVec2(std::max(p0.x + 60.0f * s, dx - 10.0f * s), p1.y - 4.0f * s), true);
+        dl->AddText(ImVec2(p0.x + 14.0f * s, cy - tts.y * 0.5f), ToCol32(palette_.text_primary), title);
+        dl->PopClipRect();
+
+        ImGui::SetCursorScreenPos(ImVec2(dx, cy - ph * 0.5f));
+        if (DrawGlassButton(
+                "##SetThemeDark", dark_lbl, ImVec2(dw, ph), 6.0f * s,
+                ToCol32(!light_theme_ ? palette_.state1_bg : palette_.pill_dark_bg),
+                ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                ToCol32(!light_theme_ ? palette_.state1_border : palette_.pill_outline),
+                ToCol32(!light_theme_ ? palette_.text_primary : palette_.text_secondary))) {
+            if (light_theme_) {
+                light_theme_ = false;
+                theme_dirty_ = true;
+                out_events.push_back({UiPanelEvent::Kind::SavePanelMemory, {}, -1, 0, 0.0, {}, {}});
+            }
+        }
+        ImGui::SetCursorScreenPos(ImVec2(lx, cy - ph * 0.5f));
+        if (DrawGlassButton(
+                "##SetThemeLight", light_lbl, ImVec2(lw, ph), 6.0f * s,
+                ToCol32(light_theme_ ? palette_.state1_bg : palette_.pill_dark_bg),
+                ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                ToCol32(light_theme_ ? palette_.state1_border : palette_.pill_outline),
+                ToCol32(light_theme_ ? palette_.text_primary : palette_.text_secondary))) {
+            if (!light_theme_) {
+                light_theme_ = true;
+                theme_dirty_ = true;
+                out_events.push_back({UiPanelEvent::Kind::SavePanelMemory, {}, -1, 0, 0.0, {}, {}});
+            }
+        }
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 7.0f * s));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+    }
+
+    const float slider_label_w = std::clamp(avail_w * 0.27f, 168.0f * s, 236.0f * s);
+
+    // 1.3) Panel Scale Slider Row (75% - 150%, 5% step + [100%] reset)
+    {
+        const float rh = 44.0f * s;
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const ImVec2 p1(p0.x + avail_w, p0.y + rh);
+        const float cy = p0.y + rh * 0.5f;
+        dl->AddRectFilled(p0, p1, ToCol32(palette_.row_card_bg), 8.0f * s);
+        dl->AddRect(p0, p1, ToCol32(palette_.row_card_border), 8.0f * s, 0, 1.0f);
+        const char* lbl = L("面板缩放", "Panel Scale");
+        const ImVec2 lts = ImGui::CalcTextSize(lbl);
+        const float sx = p0.x + slider_label_w;
+        dl->PushClipRect(ImVec2(p0.x + 14.0f * s, p0.y + 4.0f * s), ImVec2(sx - 8.0f * s, p1.y - 4.0f * s), true);
+        dl->AddText(ImVec2(p0.x + 14.0f * s, cy - lts.y * 0.5f), ToCol32(palette_.text_primary), lbl);
+        dl->PopClipRect();
+
+        const float rst_w = 50.0f * s;
+        const float pct_w = 46.0f * s;
+        const float sw = std::max(80.0f * s, (p1.x - 14.0f * s - rst_w - 8.0f * s - pct_w - 8.0f * s) - sx);
+        ImGui::SetCursorScreenPos(ImVec2(sx, cy - 15.0f * s));
+        bool scale_active = false;
+        if (DrawModHubSlider("##SetScale", &config.ui_scale, 0.75f, 1.50f, sw, 30.0f * s, s, &scale_active, 0.05f)) {
+            theme_dirty_ = true;
+        }
+        if (prev_dragging_scale_slider_ && !scale_active) {
+            out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+        }
+        prev_dragging_scale_slider_ = scale_active;
+
+        char sbuf[16];
+        std::snprintf(sbuf, sizeof(sbuf), "%d%%", static_cast<int>(std::round(config.ui_scale * 100.0f)));
+        const ImVec2 sts = ImGui::CalcTextSize(sbuf);
+        const float pct_x = p1.x - 14.0f * s - rst_w - 8.0f * s - sts.x;
+        dl->AddText(ImVec2(pct_x, cy - sts.y * 0.5f), ToCol32(palette_.text_secondary), sbuf);
+
+        ImGui::SetCursorScreenPos(ImVec2(p1.x - 14.0f * s - rst_w, cy - 12.0f * s));
+        if (DrawGlassButton(
+                "##SetScaleReset", "100%", ImVec2(rst_w, 24.0f * s), 6.0f * s,
+                ToCol32(palette_.pill_dark_bg), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                ToCol32(palette_.pill_outline), ToCol32(palette_.text_secondary))) {
+            config.ui_scale = 1.0f;
+            theme_dirty_ = true;
+            out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+        }
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 7.0f * s));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+    }
+
+    // 1.4) Acrylic Opacity Slider Row (zero-style-rebuild palette alpha fast path!)
+    {
+        const float rh = 44.0f * s;
         const ImVec2 p0 = ImGui::GetCursorScreenPos();
         const ImVec2 p1(p0.x + avail_w, p0.y + rh);
         const float cy = p0.y + rh * 0.5f;
@@ -3468,19 +3869,107 @@ void SpfModHubPanel::RenderSettingsTab(
         dl->AddRect(p0, p1, ToCol32(palette_.row_card_border), 8.0f * s, 0, 1.0f);
         const char* lbl = L("面板磨砂透明度", "Panel Acrylic Opacity");
         const ImVec2 lts = ImGui::CalcTextSize(lbl);
+        const float sx = p0.x + slider_label_w;
+        dl->PushClipRect(ImVec2(p0.x + 14.0f * s, p0.y + 4.0f * s), ImVec2(sx - 8.0f * s, p1.y - 4.0f * s), true);
         dl->AddText(ImVec2(p0.x + 14.0f * s, cy - lts.y * 0.5f), ToCol32(palette_.text_primary), lbl);
-        const float sx = p0.x + 172.0f * s;
-        const float sw = std::max(100.0f * s, avail_w - 240.0f * s);
+        dl->PopClipRect();
+        const float sw = std::max(100.0f * s, (p1.x - 14.0f * s - 52.0f * s) - sx);
         ImGui::SetCursorScreenPos(ImVec2(sx, cy - 15.0f * s));
         bool opacity_active = false;
         DrawModHubSlider("##SetOpacity", &config.background_opacity, 0.35f, 1.0f, sw, 30.0f * s, s, &opacity_active);
         dragging_opacity_slider_ = opacity_active;
+        if (prev_dragging_opacity_slider_ && !opacity_active) {
+            out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+        }
+        prev_dragging_opacity_slider_ = opacity_active;
         char obuf[16];
         std::snprintf(obuf, sizeof(obuf), "%d%%", static_cast<int>(std::round(config.background_opacity * 100.0f)));
         const ImVec2 ots = ImGui::CalcTextSize(obuf);
         dl->AddText(ImVec2(p1.x - 14.0f * s - ots.x, cy - ots.y * 0.5f), ToCol32(palette_.text_secondary), obuf);
         ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 7.0f * s));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
     }
+
+    // 1.5) Offline Single-Language Mod Auto-Translation Toggle (Plan A)
+    if (draw_setting_toggle(
+            "##ToggleAutoTrMod",
+            L("自动翻译单语 Mod 标签", "Auto-Translate Single-Language Mod Labels"),
+            L("已启用", "Enabled"), L("仅原文", "Original Only"),
+            config.auto_translate_mod_labels,
+            L("离线双向词库，零联网自动互译常见服装、部件、形态键与状态标签（未完整匹配的专有名词保留原文）。\n可在 _SPF\\glossary.user.ini 追加自定义词条，或在 _SPF\\i18n\\<mod_id>.<lang>.ini 放置单 Mod 翻译文件。",
+              "Offline bidirectional glossary translates common outfit/part/morph/state names across all 6 languages with zero network traffic.\nUnrecognized proper names stay untouched. Extend terms in _SPF\\glossary.user.ini or add per-mod packs in _SPF\\i18n\\<mod_id>.<lang>.ini."))) {
+        config.auto_translate_mod_labels = !config.auto_translate_mod_labels;
+        auto_translate_mod_labels_ = config.auto_translate_mod_labels;
+        mod_text_cache_.clear();
+        out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+    }
+
+    // 1.6) Basic Panel Content Toggles (2x2 compact grid when wide, auto-stacked when narrow)
+    {
+        struct PanelElementToggle {
+            const char* id;
+            const char* label;
+            const char* badge_on;
+            const char* badge_off;
+            bool value;
+            const char* tip;
+            int action_id;
+        };
+        const PanelElementToggle elems[4] = {
+            {"##ToggleEntBadges", L("在场实体角标", "Entity Count Badges"), L("显示", "Shown"), L("隐藏", "Hidden"),
+             config.show_entity_badges,
+             L("在角色 Mod 标题旁显示当前在场的主控 / NPC / 预览实例数量。",
+               "Show live Player / NPC / UI preview counts next to the selected character mod name."), 0},
+            {"##ToggleHdrQuick", L("顶栏快捷按钮", "Header Quick Controls"), L("显示", "Shown"), L("隐藏", "Hidden"),
+             config.show_header_quick_controls,
+             L("在顶栏显示语言、主题与缩放快捷按钮；关闭后顶栏更简洁，相关选项仍可在设置中调整。",
+               "Show language, theme, and zoom quick buttons in the top header bar (hide for a cleaner minimal title bar)."), 1},
+            {"##ToggleFooterBar", L("底部提示栏", "Footer Hint Bar"), L("显示", "Shown"), L("隐藏", "Hidden"),
+             config.show_footer_bar,
+             L("显示底部状态与拖动/缩放提示栏；隐藏后内容区更大，仍可拖动右下角调整窗口大小。",
+               "Show the bottom status & drag/resize hint bar (you can still resize from the bottom-right corner when hidden)."), 2},
+            {"##ToggleOnlyLive", L("角色栏仅显示在场", "Active Characters Only"), L("已启用", "Enabled"), L("已关闭", "Disabled"),
+             only_live_chars_,
+             L("角色 Mod 侧栏默认只显示当前场景中已出场的角色（与侧栏「仅在场」按钮同步）。",
+               "Filter the Character Mods sidebar to show only characters currently present in the scene."), 3},
+        };
+        const bool two_col = (avail_w >= 540.0f * s);
+        const float col_gap = 8.0f * s;
+        const float cell_w = two_col ? (avail_w - col_gap) * 0.5f : avail_w;
+        const float cell_h = 40.0f * s;
+        const ImVec2 base_p = ImGui::GetCursorScreenPos();
+        for (int i = 0; i < 4; ++i) {
+            const int row = two_col ? (i / 2) : i;
+            const int col = two_col ? (i % 2) : 0;
+            const ImVec2 pos(base_p.x + static_cast<float>(col) * (cell_w + col_gap),
+                             base_p.y + static_cast<float>(row) * (cell_h + 7.0f * s));
+            if (draw_setting_toggle_box(elems[i].id, elems[i].label, elems[i].badge_on, elems[i].badge_off,
+                                        elems[i].value, elems[i].tip, pos, cell_w, cell_h)) {
+                if (elems[i].action_id == 0) {
+                    config.show_entity_badges = !config.show_entity_badges;
+                    out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+                } else if (elems[i].action_id == 1) {
+                    config.show_header_quick_controls = !config.show_header_quick_controls;
+                    out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+                } else if (elems[i].action_id == 2) {
+                    config.show_footer_bar = !config.show_footer_bar;
+                    out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+                } else {
+                    only_live_chars_ = !only_live_chars_;
+                    out_events.push_back({UiPanelEvent::Kind::SavePanelMemory, {}, -1, 0, 0.0, {}, {}});
+                }
+            }
+        }
+        const int rows = two_col ? 2 : 4;
+        ImGui::SetCursorScreenPos(ImVec2(base_p.x, base_p.y + static_cast<float>(rows) * (cell_h + 7.0f * s)));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+    }
+
+    // ========================================================================
+    // Section 2: 内置功能 / Built-in Features
+    // ========================================================================
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+    RenderSectionHeader(L("内置功能", "Built-in Features"), "fx", res_mut, s);
 
     if (draw_setting_toggle(
             "##ToggleCamAntiFade",
@@ -3505,6 +3994,17 @@ void SpfModHubPanel::RenderSettingsTab(
     }
 
     if (draw_setting_toggle(
+            "##ToggleSyncUiPreview",
+            L("编队与菜单预览同步换装", "Sync Outfits in Team & Menu Previews"),
+            L("已同步", "Synced"), L("仅场景", "World Only"),
+            config.sync_ui_preview_with_world,
+            L("开启后，在角色菜单、编队与预览界面中也会同步显示当前的服装开关与材质状态。",
+              "When enabled, character menus, party screens, and 3D UI previews mirror your active outfit & material states."))) {
+        config.sync_ui_preview_with_world = !config.sync_ui_preview_with_world;
+        out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+    }
+
+    if (draw_setting_toggle(
             "##ToggleGlobalMatScope",
             L("全局材质规则对原版角色生效", "Apply Global Material Rules to Vanilla Characters"),
             L("全部角色", "All Chars"), L("仅Mod角色", "Mods Only"),
@@ -3515,15 +4015,98 @@ void SpfModHubPanel::RenderSettingsTab(
         out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
     }
 
+    // ========================================================================
+    // Section 3: 快捷键与热重载 / Hotkeys & Hot-Reload
+    // ========================================================================
+    ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+    RenderSectionHeader(L("快捷键与热重载", "Hotkeys & Hot-Reload"), "accessory", res_mut, s);
+
+    // 3.1) Multi-Character Hotkey Policy 2-Pill Row
+    {
+        const float rh = 44.0f * s;
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const ImVec2 p1(p0.x + avail_w, p0.y + rh);
+        const float cy = p0.y + rh * 0.5f;
+        dl->AddRectFilled(p0, p1, ToCol32(palette_.row_card_bg), 8.0f * s);
+        dl->AddRect(p0, p1, ToCol32(palette_.row_card_border), 8.0f * s, 0, 1.0f);
+
+        const bool world_first = EqualsIgnoreCase(config.hotkey_conflict_policy, "world_first");
+        const char* all_lbl = L("全部在场", "All Active");
+        const char* wf_lbl = L("仅主控优先", "Player First");
+        const float ph = 26.0f * s;
+        const float wfw = std::max(84.0f * s, ImGui::CalcTextSize(wf_lbl).x + 20.0f * s);
+        const float allw = std::max(84.0f * s, ImGui::CalcTextSize(all_lbl).x + 20.0f * s);
+        const float wfx = p1.x - 12.0f * s - wfw;
+        const float allx = wfx - 6.0f * s - allw;
+
+        const char* title = L("多角色同场按键策略", "Multi-Character Hotkey Policy");
+        const ImVec2 tts = ImGui::CalcTextSize(title);
+        dl->PushClipRect(ImVec2(p0.x + 14.0f * s, p0.y + 4.0f * s), ImVec2(std::max(p0.x + 60.0f * s, allx - 10.0f * s), p1.y - 4.0f * s), true);
+        dl->AddText(ImVec2(p0.x + 14.0f * s, cy - tts.y * 0.5f), ToCol32(palette_.text_primary), title);
+        dl->PopClipRect();
+
+        ImGui::SetCursorScreenPos(ImVec2(p0.x + 14.0f * s, p0.y + 4.0f * s));
+        ImGui::InvisibleButton("##SetHkPolicyTip", ImVec2(std::max(40.0f * s, allx - p0.x - 24.0f * s), rh - 8.0f * s));
+        if (ImGui::IsItemHovered()) {
+            ShowWrappedTooltip(
+                L("当画面中同时存在多个共用同一快捷键的角色时：\n• 全部在场：屏幕内全部匹配角色同时响应。\n• 仅主控优先：仅优先触发当前主控角色。",
+                  "Controls what happens when multiple on-screen characters share the same hotkey:\n• All Active: triggers every active matching mod.\n• Player First: prioritizes the currently controlled player character in World."),
+                s);
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(allx, cy - ph * 0.5f));
+        if (DrawGlassButton(
+                "##SetHkAllActive", all_lbl, ImVec2(allw, ph), 6.0f * s,
+                ToCol32(!world_first ? palette_.state1_bg : palette_.pill_dark_bg),
+                ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                ToCol32(!world_first ? palette_.state1_border : palette_.pill_outline),
+                ToCol32(!world_first ? palette_.text_primary : palette_.text_secondary))) {
+            if (world_first) {
+                config.hotkey_conflict_policy = "all_active";
+                out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+            }
+        }
+        ImGui::SetCursorScreenPos(ImVec2(wfx, cy - ph * 0.5f));
+        if (DrawGlassButton(
+                "##SetHkWorldFirst", wf_lbl, ImVec2(wfw, ph), 6.0f * s,
+                ToCol32(world_first ? palette_.state1_bg : palette_.pill_dark_bg),
+                ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                ToCol32(world_first ? palette_.state1_border : palette_.pill_outline),
+                ToCol32(world_first ? palette_.text_primary : palette_.text_secondary))) {
+            if (!world_first) {
+                config.hotkey_conflict_policy = "world_first";
+                out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+            }
+        }
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 7.0f * s));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+    }
+
+    // 3.2) Auto Hot-Reload Toggle Row
     if (draw_setting_toggle(
-            "##ToggleSyncUiPreview",
-            L("编队与菜单预览同步换装", "Sync Outfits in Team & Menu Previews"),
-            L("已同步", "Synced"), L("仅场景", "World Only"),
-            config.sync_ui_preview_with_world,
-            L("开启后，在角色菜单、编队与预览界面中也会同步显示当前的服装开关与材质状态。",
-              "When enabled, character menus, party screens, and 3D UI previews mirror your active outfit & material states."))) {
-        config.sync_ui_preview_with_world = !config.sync_ui_preview_with_world;
+            "##ToggleAutoHotReload",
+            L("文件改动自动热重载", "Auto Hot-Reload on File Change"),
+            L("已启用", "Enabled"), L("仅手动 F10", "Manual (F10)"),
+            config.auto_hot_reload,
+            L("自动监听 AuroraMods、_SPF\\logic 与 spf.ini 的文件变更，300ms 防抖后自动热重载；关闭后仅按 F10 手动重载。",
+              "Automatically watches AuroraMods, _SPF\\logic, and spf.ini for edits and hot-reloads after a 300ms debounce."))) {
+        config.auto_hot_reload = !config.auto_hot_reload;
         out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+    }
+
+    // 3.3) Compact Global Keys Hint + Save Settings Button
+    {
+        char hk_buf[224];
+        std::snprintf(
+            hk_buf, sizeof(hk_buf),
+            L("全局键: 面板 %s  ·  重载 %s  ·  暂停 %s  ·  强制窗口 %s",
+              "Global Keys: Panel %s  ·  Reload %s  ·  Pause %s  ·  Force ASI %s"),
+            config.toggle_panel_key.IsBound() ? config.toggle_panel_key.display_name.c_str() : "Ins",
+            config.reload_controls_key.IsBound() ? config.reload_controls_key.display_name.c_str() : "F10",
+            config.toggle_global_pause_key.IsBound() ? config.toggle_global_pause_key.display_name.c_str() : "F11",
+            config.force_asi_panel_key.IsBound() ? config.force_asi_panel_key.display_name.c_str() : "Ctrl+Ins");
+        ImGui::TextColored(muted_col, "%s", hk_buf);
+        ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
     }
 
     const char* save_cfg_lbl = L("保存当前设置 (spf.ini)", "Save Settings (spf.ini)");
@@ -3536,107 +4119,129 @@ void SpfModHubPanel::RenderSettingsTab(
         out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
     }
 
-    // 2) One-Click Third-Party Pak Import (zero idle scan; scans only on button click!)
-    ImGui::Dummy(ImVec2(0.0f, 12.0f * s));
-    RenderSectionHeader(L("第三方 Pak 导入", "Third-Party Pak Import"), "clothes", res_mut, s);
-    ImGui::TextColored(muted_col, "%s",
-                       L("为无 mod.ini 的第三方角色 Pak 一键生成清单，导入后即可在「角色 → 材质槽」配置显隐、透明度与快捷键。",
-                         "Generate a manifest for third-party character Paks without mod.ini, then configure visibility, opacity & hotkeys under Characters -> Materials."));
-    ImGui::Dummy(ImVec2(0.0f, 5.0f * s));
+    // ========================================================================
+    // Section 4: 扩展工具与诊断 / Tools & Diagnostics
+    // ========================================================================
+    ImGui::Dummy(ImVec2(0.0f, 10.0f * s));
+    RenderSectionHeader(L("扩展工具与诊断", "Tools & Diagnostics"), "clothes", res_mut, s);
 
-    const char* scan_lbl = L("扫描第三方 Pak", "Scan Third-Party Paks");
-    const float scan_w = std::max(128.0f * s, ImGui::CalcTextSize(scan_lbl).x + 22.0f * s);
+    if (third_party_paks && third_party_paks->scanned &&
+        (!third_party_paks->paks.empty() || !third_party_paks->status_msg.empty())) {
+        show_third_party_import_ = true;
+    }
+
+    const char* pak_drawer_lbl = show_third_party_import_
+        ? L("▾ 收起第三方 Pak 导入", "▾ Hide Third-Party Pak Import")
+        : L("▸ 第三方 Pak 导入（为无 mod.ini 的角色 Pak 一键生成清单）",
+            "▸ Third-Party Pak Import (Generate mod.ini for Pak-only Mods)");
     if (DrawGlassButton(
-            "##ScanThirdPartyPaks", scan_lbl, ImVec2(scan_w, 28.0f * s), 7.0f * s,
-            ToCol32(palette_.state1_bg), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
-            ToCol32(palette_.state1_border), ToCol32(palette_.text_primary))) {
-        out_events.push_back({UiPanelEvent::Kind::ScanThirdPartyPaks, {}, -1, 0, 0.0, {}, {}});
-    }
-    if (third_party_paks && !third_party_paks->status_msg.empty()) {
-        ImGui::SameLine(0.0f, 10.0f * s);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(palette_.text_secondary, "%s", third_party_paks->status_msg.c_str());
+            "##TogglePakImport", pak_drawer_lbl, ImVec2(avail_w, 26.0f * s), 6.0f * s,
+            ToCol32(palette_.pill_dark_bg), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+            ToCol32(palette_.row_card_border), ToCol32(palette_.text_secondary))) {
+        show_third_party_import_ = !show_third_party_import_;
     }
 
-    if (third_party_paks && !third_party_paks->paks.empty()) {
+    if (show_third_party_import_) {
         ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
-        for (size_t pi = 0; pi < third_party_paks->paks.size(); ++pi) {
-            const auto& pak = third_party_paks->paks[pi];
-            const std::string target_key = !pak.mod_dir.empty() ? pak.mod_dir : pak.utoc_path;
-            bool& unlock_ppabp = import_unlock_ppabp_[target_key];
+        ImGui::TextColored(muted_col, "%s",
+                           L("为无 mod.ini 的第三方角色 Pak 一键生成清单，导入后即可在「角色 → 材质槽」配置显隐、透明度与快捷键。",
+                             "Generate a manifest for third-party character Paks without mod.ini, then configure visibility, opacity & hotkeys under Characters -> Materials."));
+        ImGui::Dummy(ImVec2(0.0f, 5.0f * s));
 
-            const float rh = 44.0f * s;
-            ImGui::PushID(13500 + static_cast<int>(pi));
-            const ImVec2 p0 = ImGui::GetCursorScreenPos();
-            const ImVec2 p1(p0.x + avail_w, p0.y + rh);
-            const float cy = p0.y + rh * 0.5f;
-            const bool has_conflict = !pak.conflict_mods.empty();
+        const char* scan_lbl = L("扫描第三方 Pak", "Scan Third-Party Paks");
+        const float scan_w = std::max(128.0f * s, ImGui::CalcTextSize(scan_lbl).x + 22.0f * s);
+        if (DrawGlassButton(
+                "##ScanThirdPartyPaks", scan_lbl, ImVec2(scan_w, 28.0f * s), 7.0f * s,
+                ToCol32(palette_.state1_bg), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                ToCol32(palette_.state1_border), ToCol32(palette_.text_primary))) {
+            out_events.push_back({UiPanelEvent::Kind::ScanThirdPartyPaks, {}, -1, 0, 0.0, {}, {}});
+        }
+        if (third_party_paks && !third_party_paks->status_msg.empty()) {
+            ImGui::SameLine(0.0f, 10.0f * s);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(palette_.text_secondary, "%s", third_party_paks->status_msg.c_str());
+        }
 
-            dl->AddRectFilled(p0, p1, ToCol32(palette_.row_card_bg), 8.0f * s);
-            dl->AddRect(p0, p1,
-                        ToCol32(has_conflict ? palette_.warn_amber : palette_.row_card_border),
-                        8.0f * s, 0, has_conflict ? 1.2f : 1.0f);
+        if (third_party_paks && !third_party_paks->paks.empty()) {
+            ImGui::Dummy(ImVec2(0.0f, 6.0f * s));
+            for (size_t pi = 0; pi < third_party_paks->paks.size(); ++pi) {
+                const auto& pak = third_party_paks->paks[pi];
+                const std::string target_key = !pak.mod_dir.empty() ? pak.mod_dir : pak.utoc_path;
+                bool& unlock_ppabp = import_unlock_ppabp_[target_key];
 
-            const char* imp_lbl = L("导入", "Import");
-            const float imp_w = std::max(56.0f * s, ImGui::CalcTextSize(imp_lbl).x + 16.0f * s);
-            const float bh = 25.0f * s;
-            float rx = p1.x - 10.0f * s - imp_w;
-            ImGui::SetCursorScreenPos(ImVec2(rx, cy - bh * 0.5f));
-            if (DrawGlassButton(
-                    "##ImpPakBtn", imp_lbl, ImVec2(imp_w, bh), 6.0f * s,
-                    ToCol32(palette_.tab_selected_bg), ToCol32(palette_.pill_btn_active_bg),
-                    ToCol32(palette_.pill_btn_active_bg), ToCol32(palette_.tab_selected_border),
-                    ToCol32(palette_.text_primary))) {
-                UiPanelEvent ev;
-                ev.kind = UiPanelEvent::Kind::ImportThirdPartyPak;
-                ev.binding_id = target_key;
-                ev.sub_index = (pak.abp_count > 0 && unlock_ppabp) ? 1 : 0;
-                out_events.push_back(std::move(ev));
-            }
+                const float rh = 44.0f * s;
+                ImGui::PushID(13500 + static_cast<int>(pi));
+                const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                const ImVec2 p1(p0.x + avail_w, p0.y + rh);
+                const float cy = p0.y + rh * 0.5f;
+                const bool has_conflict = !pak.conflict_mods.empty();
 
-            if (pak.abp_count > 0) {
-                const char* plbl = unlock_ppabp ? L("解锁物理*", "Unlock Phys*") : L("解锁物理", "Unlock Phys");
-                const float pw = std::max(72.0f * s, ImGui::CalcTextSize(plbl).x + 14.0f * s);
-                rx -= (6.0f * s + pw);
+                dl->AddRectFilled(p0, p1, ToCol32(palette_.row_card_bg), 8.0f * s);
+                dl->AddRect(p0, p1,
+                            ToCol32(has_conflict ? palette_.warn_amber : palette_.row_card_border),
+                            8.0f * s, 0, has_conflict ? 1.2f : 1.0f);
+
+                const char* imp_lbl = L("导入", "Import");
+                const float imp_w = std::max(56.0f * s, ImGui::CalcTextSize(imp_lbl).x + 16.0f * s);
+                const float bh = 25.0f * s;
+                float rx = p1.x - 10.0f * s - imp_w;
                 ImGui::SetCursorScreenPos(ImVec2(rx, cy - bh * 0.5f));
                 if (DrawGlassButton(
-                        "##ImpUnlockPhys", plbl, ImVec2(pw, bh), 6.0f * s,
-                        ToCol32(unlock_ppabp ? palette_.state1_bg : palette_.pill_dark_bg),
-                        ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
-                        ToCol32(unlock_ppabp ? palette_.state1_border : palette_.pill_outline),
-                        ToCol32(unlock_ppabp ? palette_.text_primary : palette_.text_secondary))) {
-                    unlock_ppabp = !unlock_ppabp;
+                        "##ImpPakBtn", imp_lbl, ImVec2(imp_w, bh), 6.0f * s,
+                        ToCol32(palette_.tab_selected_bg), ToCol32(palette_.pill_btn_active_bg),
+                        ToCol32(palette_.pill_btn_active_bg), ToCol32(palette_.tab_selected_border),
+                        ToCol32(palette_.text_primary))) {
+                    UiPanelEvent ev;
+                    ev.kind = UiPanelEvent::Kind::ImportThirdPartyPak;
+                    ev.binding_id = target_key;
+                    ev.sub_index = (pak.abp_count > 0 && unlock_ppabp) ? 1 : 0;
+                    out_events.push_back(std::move(ev));
                 }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::BeginTooltip();
-                    ImGui::PushTextWrapPos(std::max(280.0f, 380.0f * s));
-                    ImGui::Text(
-                        L("检测到后处理动画蓝图 (%s)。勾选后将在导入时生成 [PhysicsLayer0]，使该物理在剧情与编队界面同样生效。",
-                          "Detected PostProcess AnimBP (%s). Enable to emit [PhysicsLayer0] so physics also runs in cutscenes & party menus."),
-                        pak.physics_abp_hint.empty() ? "ABP" : pak.physics_abp_hint.c_str());
-                    ImGui::PopTextWrapPos();
-                    ImGui::EndTooltip();
+
+                if (pak.abp_count > 0) {
+                    const char* plbl = unlock_ppabp ? L("解锁物理*", "Unlock Phys*") : L("解锁物理", "Unlock Phys");
+                    const float pw = std::max(72.0f * s, ImGui::CalcTextSize(plbl).x + 14.0f * s);
+                    rx -= (6.0f * s + pw);
+                    ImGui::SetCursorScreenPos(ImVec2(rx, cy - bh * 0.5f));
+                    if (DrawGlassButton(
+                            "##ImpUnlockPhys", plbl, ImVec2(pw, bh), 6.0f * s,
+                            ToCol32(unlock_ppabp ? palette_.state1_bg : palette_.pill_dark_bg),
+                            ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
+                            ToCol32(unlock_ppabp ? palette_.state1_border : palette_.pill_outline),
+                            ToCol32(unlock_ppabp ? palette_.text_primary : palette_.text_secondary))) {
+                        unlock_ppabp = !unlock_ppabp;
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::BeginTooltip();
+                        ImGui::PushTextWrapPos(std::max(280.0f, 380.0f * s));
+                        ImGui::Text(
+                            L("检测到后处理动画蓝图 (%s)。勾选后将在导入时生成 [PhysicsLayer0]，使该物理在剧情与编队界面同样生效。",
+                              "Detected PostProcess AnimBP (%s). Enable to emit [PhysicsLayer0] so physics also runs in cutscenes & party menus."),
+                            pak.physics_abp_hint.empty() ? "ABP" : pak.physics_abp_hint.c_str());
+                        ImGui::PopTextWrapPos();
+                        ImGui::EndTooltip();
+                    }
                 }
+
+                std::string info_line = pak.folder_name + L("  ·  网格×", "  ·  Meshes×") + std::to_string(pak.mesh_count);
+                if (pak.abp_count > 0) info_line += std::string(L(" · 物理×", " · Physics×")) + std::to_string(pak.abp_count);
+                if (has_conflict) info_line += std::string(L("  [共用网格: ", "  [Shared Mesh: ")) + pak.conflict_mods + "]";
+                const ImVec2 its = ImGui::CalcTextSize(info_line.c_str());
+                dl->PushClipRect(ImVec2(p0.x + 12.0f * s, p0.y + 4.0f * s), ImVec2(rx - 8.0f * s, p1.y - 4.0f * s), true);
+                dl->AddText(ImVec2(p0.x + 12.0f * s, cy - its.y * 0.5f),
+                            ToCol32(has_conflict ? palette_.warn_amber : palette_.text_primary),
+                            info_line.c_str());
+                dl->PopClipRect();
+
+                ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 6.0f * s));
+                ImGui::Dummy(ImVec2(0.0f, 0.0f));
+                ImGui::PopID();
             }
-
-            std::string info_line = pak.folder_name + L("  ·  网格×", "  ·  Meshes×") + std::to_string(pak.mesh_count);
-            if (pak.abp_count > 0) info_line += std::string(L(" · 物理×", " · Physics×")) + std::to_string(pak.abp_count);
-            if (has_conflict) info_line += std::string(L("  [共用网格: ", "  [Shared Mesh: ")) + pak.conflict_mods + "]";
-            const ImVec2 its = ImGui::CalcTextSize(info_line.c_str());
-            dl->PushClipRect(ImVec2(p0.x + 12.0f * s, p0.y + 4.0f * s), ImVec2(rx - 8.0f * s, p1.y - 4.0f * s), true);
-            dl->AddText(ImVec2(p0.x + 12.0f * s, cy - its.y * 0.5f),
-                        ToCol32(has_conflict ? palette_.warn_amber : palette_.text_primary),
-                        info_line.c_str());
-            dl->PopClipRect();
-
-            ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 6.0f * s));
-            ImGui::Dummy(ImVec2(0.0f, 0.0f));
-            ImGui::PopID();
         }
     }
 
-    // 3) Important alerts stay visible; developer telemetry & diagnostics fold cleanly by default
-    ImGui::Dummy(ImVec2(0.0f, 10.0f * s));
+    // Important alerts stay visible; developer telemetry & diagnostics fold cleanly by default
+    ImGui::Dummy(ImVec2(0.0f, 8.0f * s));
     if (perf_snapshot && (perf_snapshot->morph_compat_tripped || perf_snapshot->physics_bridge_tripped)) {
         ImGui::TextColored(
             palette_.warn_amber,
@@ -3733,6 +4338,7 @@ void SpfModHubPanel::RenderSettingsTab(
             dl->AddText(ImVec2(cp0.x + 14.0f * s, cp0.y + 72.0f * s), ToCol32(muted_col), line4);
             dl->AddText(ImVec2(cp0.x + 14.0f * s, cp0.y + 93.0f * s), ToCol32(muted_col), line5);
             ImGui::SetCursorScreenPos(ImVec2(cp0.x, cp1.y + 8.0f * s));
+            ImGui::Dummy(ImVec2(0.0f, 0.0f));
         }
 
         ImGui::TextColored(muted_col,

@@ -291,9 +291,14 @@ int main() {
                     UiPanelEvent save_ev;
                     save_ev.kind = UiPanelEvent::Kind::SaveGlobalConfig;
                     ov_host2.EnqueueUiPanelEvent(save_ev);
+                    const auto gt_save_t0 = std::chrono::steady_clock::now();
                     ov_host2.OnGameThreadTick(tick_env);
-                    Check(ov_host2.Store().Generation() == gen_before_save && !ov_host2.NeedsHighFreqTick(),
-                          "ui_save_global_config_does_not_force_immediate_reload_or_hf_tick");
+                    const double gt_save_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - gt_save_t0).count();
+                    Check(ov_host2.Store().Generation() == gen_before_save && !ov_host2.NeedsHighFreqTick() &&
+                              gt_save_ms < 2.0,
+                          "ui_save_global_config_is_async_zero_gt_disk_io_and_zero_hf_tick");
+                    ov_host2.FlushConfigSaveIfDue(0, true);
                 }
 
                 // Regression: Rapid slider drag events coalesce to the final value and advance acked sequence,

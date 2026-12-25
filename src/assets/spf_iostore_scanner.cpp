@@ -1021,12 +1021,15 @@ std::string GenerateSpfModIniFromArchive(
             out += "; Adjust managed= / state.N.hide= slot indices after inspecting slots in the SPF Material tab.\n";
             out += "[ToggleGroupMain]\n";
             out += "label=服装状态切换\n";
+            out += "label.en=Outfit Toggle\n";
             out += "icon=clothes\n";
             out += "key=" + primary_key + "\n";
             out += "default=0\n";
             out += "managed=0\n";
             out += "state.0.label=默认显示\n";
+            out += "state.0.label.en=Default\n";
             out += "state.1.label=隐藏槽位 0\n";
+            out += "state.1.label.en=Hide Slot 0\n";
             out += "state.1.hide=0\n\n";
         }
     }
@@ -1038,7 +1041,8 @@ std::string GenerateSpfModIniFromArchive(
         out += "default=1\n";
         out += "public=true\n";
         out += "persist=true\n";
-        out += "label=启用粒子特效 (Niagara)\n\n";
+        out += "label=启用粒子特效 (Niagara)\n";
+        out += "label.en=Enable Niagara VFX\n\n";
 
         for (size_t i = 0; i < info.niagara_asset_paths.size() && i < 8; ++i) {
             const std::string& np = info.niagara_asset_paths[i];

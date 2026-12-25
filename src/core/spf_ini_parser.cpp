@@ -1,5 +1,6 @@
 #include "core/spf_config.h"
 #include "core/spf_core_internal.h"
+#include "core/spf_i18n.h"
 #include "core/spf_ini_parser.h"
 #include "core/spf_types.h"
 
@@ -406,6 +407,11 @@ bool ParseIniFile(const std::string& file_path, IniDocument& out_doc) {
 // 4. Global Config (spf.ini)
 // ============================================================================
 
+bool ResolveIsEnglishLanguage(std::string_view lang_cfg) {
+    const std::string resolved = ResolveEffectiveLanguageCode(lang_cfg);
+    return resolved != "zh" && resolved != "zh-tw";
+}
+
 GlobalConfig GlobalConfig::Defaults() {
     GlobalConfig c;
     c.toggle_panel_key = ParseKeyBinding("Insert");
@@ -441,9 +447,9 @@ bool LoadGlobalConfig(const std::string& ini_path, GlobalConfig& out_cfg, std::s
     }
     if (const auto* s = doc.FindSection("UI")) {
         out_cfg.theme = s->GetString("theme", out_cfg.theme);
-        const std::string lang = ToLowerAscii(TrimCopy(s->GetString("language", out_cfg.language)));
-        if (lang == "en" || lang == "english") out_cfg.language = "en";
-        else if (lang == "zh" || lang == "cn" || lang == "chinese") out_cfg.language = "zh";
+        const std::string lang = NormalizeLangCode(s->GetString("language", out_cfg.language));
+        if (!lang.empty()) out_cfg.language = lang;
+        out_cfg.auto_translate_mod_labels = s->GetBool("auto_translate_mod_labels", out_cfg.auto_translate_mod_labels);
         const std::string fe = ToLowerAscii(TrimCopy(s->GetString("ui_frontend", out_cfg.ui_frontend)));
         if (fe == "asi" || fe == "umg_shell" || fe == "auto") out_cfg.ui_frontend = fe;
         out_cfg.active_shell = s->GetString("active_shell", out_cfg.active_shell);
@@ -453,6 +459,8 @@ bool LoadGlobalConfig(const std::string& ini_path, GlobalConfig& out_cfg, std::s
         out_cfg.font_size = static_cast<float>(std::clamp(s->GetDouble("font_size", out_cfg.font_size), 10.0, 32.0));
         out_cfg.sync_ui_preview_with_world = s->GetBool("sync_ui_preview_with_world", out_cfg.sync_ui_preview_with_world);
         out_cfg.show_entity_badges = s->GetBool("show_entity_badges", out_cfg.show_entity_badges);
+        out_cfg.show_header_quick_controls = s->GetBool("show_header_quick_controls", out_cfg.show_header_quick_controls);
+        out_cfg.show_footer_bar = s->GetBool("show_footer_bar", out_cfg.show_footer_bar);
     }
     if (const auto* s = doc.FindSection("Runtime")) {
         out_cfg.material_mods_only = s->GetBool("material_mods_only", out_cfg.material_mods_only);
@@ -485,7 +493,8 @@ bool SaveGlobalConfig(const std::string& ini_path, const GlobalConfig& cfg, std:
     ofs << "log_file=" << cfg.log_file << "\n\n";
     ofs << "[UI]\n";
     ofs << "theme=" << cfg.theme << "\n";
-    ofs << "language=" << (EqualsIgnoreCase(cfg.language, "en") ? "en" : "zh") << "\n";
+    ofs << "language=" << NormalizeLangCode(cfg.language) << "\n";
+    ofs << "auto_translate_mod_labels=" << (cfg.auto_translate_mod_labels ? "true" : "false") << "\n";
     ofs << "ui_frontend=" << cfg.ui_frontend << "\n";
     ofs << "active_shell=" << cfg.active_shell << "\n";
     ofs << "ui_scale=" << cfg.ui_scale << "\n";
@@ -493,7 +502,9 @@ bool SaveGlobalConfig(const std::string& ini_path, const GlobalConfig& cfg, std:
     ofs << "font_path=" << cfg.font_path << "\n";
     ofs << "font_size=" << cfg.font_size << "\n";
     ofs << "sync_ui_preview_with_world=" << (cfg.sync_ui_preview_with_world ? "true" : "false") << "\n";
-    ofs << "show_entity_badges=" << (cfg.show_entity_badges ? "true" : "false") << "\n\n";
+    ofs << "show_entity_badges=" << (cfg.show_entity_badges ? "true" : "false") << "\n";
+    ofs << "show_header_quick_controls=" << (cfg.show_header_quick_controls ? "true" : "false") << "\n";
+    ofs << "show_footer_bar=" << (cfg.show_footer_bar ? "true" : "false") << "\n\n";
     ofs << "[Runtime]\n";
     ofs << "material_mods_only=" << (cfg.material_mods_only ? "true" : "false") << "\n";
     ofs << "auto_hot_reload=" << (cfg.auto_hot_reload ? "true" : "false") << "\n";
@@ -850,6 +861,22 @@ std::string SerializeCustomMeshProfileIni(
     const std::string slug = MakeSafeProfileSlug(short_nm);
     const std::string mod_id = !draft.mod_id.empty() ? draft.mod_id : ("SPF_Profile_" + slug);
     const std::string disp_name = !draft.display_name.empty() ? draft.display_name : (short_nm + " · 自定义槽位");
+    std::string disp_name_en = draft.display_name_en;
+    if (disp_name_en.empty()) {
+        if (draft.display_name.empty()) {
+            disp_name_en = short_nm + " · Custom Slots";
+        } else {
+            static constexpr std::string_view kZhSlotCtrl = " · 槽位控制";
+            static constexpr std::string_view kZhCustomSlot = " · 自定义槽位";
+            if (disp_name.size() > kZhSlotCtrl.size() &&
+                disp_name.compare(disp_name.size() - kZhSlotCtrl.size(), kZhSlotCtrl.size(), kZhSlotCtrl) == 0) {
+                disp_name_en = disp_name.substr(0, disp_name.size() - kZhSlotCtrl.size()) + " · Slot Controls";
+            } else if (disp_name.size() > kZhCustomSlot.size() &&
+                       disp_name.compare(disp_name.size() - kZhCustomSlot.size(), kZhCustomSlot.size(), kZhCustomSlot) == 0) {
+                disp_name_en = disp_name.substr(0, disp_name.size() - kZhCustomSlot.size()) + " · Custom Slots";
+            }
+        }
+    }
 
     // Track which slots are owned by dynamic ToggleGroups so static baseline sections never clash with them.
     std::unordered_map<int, bool> grp_managed_vis;
@@ -898,8 +925,11 @@ std::string SerializeCustomMeshProfileIni(
         << "[Mod]\n"
         << "format=1\n"
         << "id=" << mod_id << "\n"
-        << "name=" << disp_name << "\n"
-        << "author=" << author << "\n"
+        << "name=" << disp_name << "\n";
+    if (!disp_name_en.empty() && disp_name_en != disp_name) {
+        oss << "name.en=" << disp_name_en << "\n";
+    }
+    oss << "author=" << author << "\n"
         << "version=1.0.0\n"
         << "type=mod\n"
         << "icon=clothes\n\n"
@@ -997,15 +1027,40 @@ std::string SerializeCustomMeshProfileIni(
         oss << "\n[ToggleGroupPresets]\n"
             << "id=presets\n"
             << "label=外观预设\n"
+            << "label.en=Appearance Presets\n"
             << "icon=clothes\n"
             << "key=" << (draft.preset_cycle_key.IsBound() ? draft.preset_cycle_key.display_name : "None") << "\n"
             << "default=0\n";
         if (!preset_managed.empty()) {
             oss << "managed=" << JoinIntSlots(preset_managed) << "\n";
         }
+        auto derive_preset_en_label = [](const std::string& raw, size_t idx) -> std::string {
+            if (raw.empty()) return "Preset " + std::to_string(idx);
+            if (raw == "全部显示") return "Show All";
+            static constexpr std::string_view kZhPreset = "预设 ";
+            if (raw.rfind(kZhPreset.data(), 0) == 0) {
+                return "Preset " + raw.substr(kZhPreset.size());
+            }
+            static constexpr std::string_view kZhAuthor = "作者预设 ";
+            if (raw.rfind(kZhAuthor.data(), 0) == 0) {
+                std::string tail = raw.substr(kZhAuthor.size());
+                static constexpr std::string_view kZhHide = "(隐藏 ";
+                const size_t hp = tail.find(kZhHide);
+                if (hp != std::string::npos) {
+                    tail.replace(hp, kZhHide.size(), "(Hide ");
+                }
+                return "Author Preset " + tail;
+            }
+            return {};
+        };
         for (size_t si = 0; si < emit_presets.size(); ++si) {
             const auto& pr = emit_presets[si];
-            oss << "state." << si << ".label=" << (pr.label.empty() ? ("预设 " + std::to_string(si)) : pr.label) << "\n";
+            const std::string lbl = pr.label.empty() ? ("预设 " + std::to_string(si)) : pr.label;
+            oss << "state." << si << ".label=" << lbl << "\n";
+            const std::string lbl_en = derive_preset_en_label(pr.label, si);
+            if (!lbl_en.empty() && lbl_en != lbl) {
+                oss << "state." << si << ".label.en=" << lbl_en << "\n";
+            }
             if (!pr.hidden_slots.empty()) {
                 std::vector<int> hs = pr.hidden_slots;
                 std::sort(hs.begin(), hs.end());
@@ -1035,21 +1090,37 @@ std::string SerializeCustomMeshProfileIni(
 
         const std::string gid = !g.id.empty() ? MakeSafeProfileSlug(g.id) : ("slotgrp_" + std::to_string(gi));
         const std::string glbl = !g.label.empty() ? g.label : ("槽位组 " + std::to_string(gi + 1));
+        std::string glbl_en;
+        if (g.label.empty()) {
+            glbl_en = "Slot Group " + std::to_string(gi + 1);
+        } else {
+            static constexpr std::string_view kZhGrp = "槽位组 ";
+            if (g.label.rfind(kZhGrp.data(), 0) == 0) {
+                glbl_en = "Slot Group " + g.label.substr(kZhGrp.size());
+            }
+        }
         oss << "\n[ToggleGroupSlotGrp" << gi << "]\n"
             << "id=" << gid << "\n"
-            << "label=" << glbl << "\n"
-            << "icon=clothes\n"
+            << "label=" << glbl << "\n";
+        if (!glbl_en.empty() && glbl_en != glbl) {
+            oss << "label.en=" << glbl_en << "\n";
+        }
+        oss << "icon=clothes\n"
             << "key=" << (g.hotkey.IsBound() ? g.hotkey.display_name : "None") << "\n"
             << "default=0\n";
         if (!g.toggle_opacity) {
             oss << "managed=" << JoinIntSlots(sorted_s) << "\n"
                 << "state.0.label=显示\n"
+                << "state.0.label.en=Show\n"
                 << "state.1.label=隐藏\n"
+                << "state.1.label.en=Hide\n"
                 << "state.1.hide=" << JoinIntSlots(sorted_s) << "\n";
         } else {
             const int pct = static_cast<int>(std::round(std::clamp(g.target_opacity, 0.0f, 1.0f) * 100.0f));
             oss << "state.0.label=不透明\n"
+                << "state.0.label.en=Opaque\n"
                 << "state.1.label=透明 " << pct << "%\n"
+                << "state.1.label.en=Opacity " << pct << "%\n"
                 << "state.1.opacity=";
             for (size_t si = 0; si < sorted_s.size(); ++si) {
                 if (si > 0) oss << ", ";
@@ -1092,6 +1163,7 @@ bool LoadCustomMeshProfileFromIni(const std::string& ini_path, CustomMeshProfile
     if (const auto* s = doc.FindSection("Mod")) {
         out_draft.mod_id = TrimCopy(s->GetString("id"));
         out_draft.display_name = TrimCopy(s->GetString("name"));
+        out_draft.display_name_en = TrimCopy(s->GetString("name.en"));
         out_draft.author = TrimCopy(s->GetString("author"));
     }
     if (const auto* s = doc.FindSection("TargetMain")) {

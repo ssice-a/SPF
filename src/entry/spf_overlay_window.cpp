@@ -355,11 +355,14 @@ struct OverlayWindowImpl {
         if (!pref.empty()) cands.push_back(pref);
         cands.push_back("C:\\Windows\\Fonts\\msyh.ttc");
         cands.push_back("C:\\Windows\\Fonts\\msyh.ttf");
+        cands.push_back("C:\\Windows\\Fonts\\msjh.ttc");
+        cands.push_back("C:\\Windows\\Fonts\\YuGothM.ttc");
         cands.push_back("C:\\Windows\\Fonts\\simhei.ttf");
         cands.push_back("C:\\Windows\\Fonts\\segoeui.ttf");
 
         ImGuiIO& io = ImGui::GetIO();
         std::error_code ec;
+        std::string loaded_primary;
         for (const auto& p : cands) {
             if (!std::filesystem::is_regular_file(p, ec) || ec) continue;
             ImFontConfig cfg;
@@ -368,7 +371,37 @@ struct OverlayWindowImpl {
             cfg.PixelSnapH = true;
             if (ImFont* f = io.Fonts->AddFontFromFileTTF(p.c_str(), px, &cfg)) {
                 io.FontDefault = f;
-                return;
+                loaded_primary = p;
+                break;
+            }
+        }
+        if (io.FontDefault) {
+            // Merge Korean Hangul (malgun.ttf) and CJK fallbacks when needed.
+            // ImGui 1.93 rasterizes glyphs lazily on demand, so unused scripts cost zero VRAM.
+            const std::string low_pri = ToLowerAscii(loaded_primary);
+            const bool primary_covers_zh_ja_ru =
+                (low_pri.find("msyh") != std::string::npos) ||
+                (low_pri.find("msjh") != std::string::npos);
+            const std::vector<std::string> fallbacks = {
+                "C:\\Windows\\Fonts\\malgun.ttf",
+                "C:\\Windows\\Fonts\\YuGothM.ttc",
+                "C:\\Windows\\Fonts\\msyh.ttc",
+                "C:\\Windows\\Fonts\\msjh.ttc",
+                "C:\\Windows\\Fonts\\segoeui.ttf",
+            };
+            for (const auto& fb : fallbacks) {
+                if (EqualsIgnoreCase(fb, loaded_primary)) continue;
+                if (!std::filesystem::is_regular_file(fb, ec) || ec) continue;
+                if (primary_covers_zh_ja_ru && ToLowerAscii(fb).find("malgun") == std::string::npos) {
+                    continue;
+                }
+                ImFontConfig mcfg;
+                mcfg.MergeMode = true;
+                mcfg.OversampleH = 2;
+                mcfg.OversampleV = 1;
+                mcfg.PixelSnapH = true;
+                io.Fonts->AddFontFromFileTTF(fb.c_str(), px, &mcfg);
+                if (primary_covers_zh_ja_ru) break;
             }
         }
     }

@@ -19,7 +19,7 @@ if not exist "build\obj" mkdir "build\obj"
 if not exist "build\symbols" mkdir "build\symbols"
 if not exist "build\tests" mkdir "build\tests"
 
-set "SPF_CORE_OBJS=build\obj\spf_ini_parser.obj build\obj\spf_expr_vm.obj build\obj\spf_program_compiler.obj build\obj\spf_state_store.obj"
+set "SPF_CORE_OBJS=build\obj\spf_ini_parser.obj build\obj\spf_i18n.obj build\obj\spf_expr_vm.obj build\obj\spf_program_compiler.obj build\obj\spf_state_store.obj"
 set "SPF_UE_BRIDGE_OBJS=build\obj\spf_ue54_reflection.obj build\obj\spf_ue54_material_bridge.obj build\obj\spf_ue54_physics_bridge.obj build\obj\spf_ue54_live_bridge.obj"
 set "SPF_UE_HOOK_OBJS=build\obj\spf_ue54_discovery.obj build\obj\spf_ue54_hooks.obj build\obj\spf_x64_detour.obj"
 
@@ -36,6 +36,7 @@ cl /nologo /MP /FS /utf-8 /c /O2 /Oi /Gy /Gw /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /Fo"build\obj\\" ^
   /Fd"build\obj\spf_compile.pdb" ^
   src\core\spf_ini_parser.cpp ^
+  src\core\spf_i18n.cpp ^
   src\core\spf_expr_vm.cpp ^
   src\core\spf_program_compiler.cpp ^
   src\core\spf_state_store.cpp ^

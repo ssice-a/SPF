@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/spf_expression.h"
+#include "core/spf_i18n.h"
 #include "core/spf_ini_parser.h"
 #include "core/spf_types.h"
 
@@ -34,7 +35,9 @@ struct ParameterDecl {
     bool is_derived = false;
     CompiledExpression derived_expr;
     std::string label;
+    LocalizedAlts label_i18n;
     std::string description;
+    LocalizedAlts description_i18n;
     std::string icon; // builtin key, relative PNG path, or /Game/... UE texture path
 };
 
@@ -117,6 +120,7 @@ struct ToggleBoolLinkItem {
 
 struct ToggleStateDecl {
     std::string label;
+    LocalizedAlts label_i18n;
     std::vector<int> hide_sections;
     std::vector<MaterialAssetOverrideItem> mat_assets;
     std::vector<TextureOverrideItem> mat_textures;
@@ -132,6 +136,7 @@ struct ToggleGroupDecl {
     std::string section_id;
     std::string group_id;
     std::string label;
+    LocalizedAlts label_i18n;
     std::string icon; // builtin icon key, relative PNG, or UE /Game/... texture path
     ToggleUiStyle ui_style = ToggleUiStyle::Auto;
     KeyBindingSpec hotkey;
@@ -153,6 +158,7 @@ struct MorphBindingDecl {
     std::string section_id;
     std::string channel;
     std::string label;
+    LocalizedAlts label_i18n;
     std::string icon;
     int param_index = -1;
     CompiledExpression value_expr; // If direct binding expression
@@ -303,6 +309,7 @@ struct AttachmentDecl {
     std::string section_id;
     std::string id;
     std::string label;
+    LocalizedAlts label_i18n;
     std::string icon;
     RuleScope scope = RuleScope::Mod;
     std::vector<std::string> mesh_match_patterns; // Optional mesh.match=*Hero*, *Rosy* for scope=global attachments
@@ -363,6 +370,7 @@ struct AnimationDecl {
     std::string section_id;
     std::string id; // Section name minus "Animation" prefix
     std::string label;
+    LocalizedAlts label_i18n;
     std::string ue_asset_path; // 100% UE native UAnimSequence / UAnimMontage (/Game/...)
     std::string slot_name = "DefaultSlot"; // UE AnimGraph slot name for PlaySlotAnimationAsDynamicMontage
     AnimPlayMode mode = AnimPlayMode::Full;
@@ -480,6 +488,7 @@ struct ActionDecl {
     std::string section_id;
     std::string id; // Section name minus "Action" prefix (or full section_id)
     std::string label;
+    LocalizedAlts label_i18n;
     bool is_public = false;
     std::vector<std::string> local_names;
     std::vector<CompiledExpression> exprs;
@@ -571,6 +580,7 @@ struct UiNodeDecl {
     std::string parent_id;
     int order = 0;
     std::string label;
+    LocalizedAlts label_i18n;
     std::string icon;
     int param_index = -1;
     int action_index = -1;
@@ -589,6 +599,7 @@ struct ModProgram {
     int format_version = 1;
     std::string mod_id;
     std::string display_name;
+    LocalizedAlts display_name_i18n;
     std::string author;
     std::string version;
     std::string sync_channel;

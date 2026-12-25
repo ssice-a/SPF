@@ -88,7 +88,8 @@ struct GlobalConfig {
     std::string log_file = "SPF\\spf.log";
 
     std::string theme = "modhub_acrylic";
-    std::string language = "zh";            // "zh" (Chinese) | "en" (English)
+    std::string language = "auto";          // "auto" (OS UI language) | "zh" | "zh-tw" | "en" | "ja" | "ko" | "ru" | custom i18n code
+    bool auto_translate_mod_labels = true;  // Offline bidirectional glossary auto-translation for single-language mod.ini labels
     std::string ui_frontend = "asi";        // "asi" (default safe layered panel) | "umg_shell" | "auto"
     std::string active_shell;               // Optional preferred UMG shell mod_id
     float ui_scale = 1.0f;
@@ -97,6 +98,8 @@ struct GlobalConfig {
     float font_size = 16.0f;
     bool sync_ui_preview_with_world = true;
     bool show_entity_badges = true;
+    bool show_header_quick_controls = true;
+    bool show_footer_bar = true;
 
     std::string hotkey_conflict_policy = "all_active"; // "all_active" (default: all on-screen mods) | "world_first"
     bool material_mods_only = true;
@@ -110,6 +113,10 @@ struct GlobalConfig {
 
     static GlobalConfig Defaults();
 };
+
+// Resolves effective UI language: "en" -> true, "zh" -> false, "auto"/empty -> Windows UI language
+// (Chinese for LANG_CHINESE, English for all other locales).
+bool ResolveIsEnglishLanguage(std::string_view lang_cfg);
 
 // Structured editable draft for a character mesh's custom slot visibility, opacity, presets & hotkey groups.
 // Serializes cleanly to standard SPF mod.ini v1 (_SPF\custom\<slug>\mod.ini) and round-trips back losslessly.
@@ -152,6 +159,7 @@ struct CustomPhysicsLayerSpec {
 struct CustomMeshProfileDraft {
     std::string mod_id;
     std::string display_name;
+    std::string display_name_en;
     std::string author;
     std::string asset_path;
     std::string short_name;

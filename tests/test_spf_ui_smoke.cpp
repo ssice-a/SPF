@@ -179,7 +179,7 @@ int main() {
     };
 
     int total_frames = 0;
-    for (const char* lang : {"zh", "en"}) {
+    for (const char* lang : {"zh", "zh-tw", "en", "ja", "ko", "ru"}) {
         cfg.language = lang;
         for (SpfNavTab tab : tabs) {
             panel.SetActiveNavTab(tab);
@@ -193,6 +193,23 @@ int main() {
             }
         }
     }
+    // Verify minimal panel chrome toggles (no header quick controls, no footer bar, no entity badges) render cleanly
+    cfg.language = "en";
+    cfg.show_header_quick_controls = false;
+    cfg.show_footer_bar = false;
+    cfg.show_entity_badges = false;
+    for (SpfNavTab tab : {SpfNavTab::CharacterMods, SpfNavTab::Settings}) {
+        panel.SetActiveNavTab(tab);
+        ImGui_ImplNull_NewFrame();
+        ImGui::NewFrame();
+        std::vector<UiPanelEvent> evs;
+        panel.Render(store, resources, router, cfg, counts, env, evs, nullptr, &phys_diags, &mat_snap, &game_profile, &tp_snap);
+        ImGui::Render();
+        ++total_frames;
+    }
+    cfg.show_header_quick_controls = true;
+    cfg.show_footer_bar = true;
+    cfg.show_entity_badges = true;
     cfg.language = "zh";
 
     // Slider & optimistic-state regression suite (ParamType::Float, ParamType::Int, Material Opacity snap, Settings Opacity)
@@ -360,8 +377,8 @@ label=Step Int
         ImGuiWindow* set_win = find_content_win();
         bool hit_opacity = false;
         if (set_win) {
-            const float ox = set_win->Pos.x + set_win->Size.x * 0.45f;
-            for (float py = set_win->Pos.y + 36.0f; py < set_win->Pos.y + 130.0f; py += 6.0f) {
+            const float ox = set_win->Pos.x + set_win->Size.x * 0.50f;
+            for (float py = set_win->Pos.y + 80.0f; py < set_win->Pos.y + 420.0f; py += 6.0f) {
                 const float before_op = cfg.background_opacity;
                 io.AddMousePosEvent(ox, py);
                 io.AddMouseButtonEvent(0, true);

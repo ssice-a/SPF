@@ -574,6 +574,20 @@ bool IsKnownSectionName(std::string_view name) {
            StartsWithIgnoreCase(name, "UI");
 }
 
+void CollectLocalizedAlts(const IniSection& sec, std::string_view base_key, LocalizedAlts& out_alts) {
+    const std::string pref = ToLowerAscii(base_key) + ".";
+    for (const auto& e : sec.entries) {
+        if (e.key.size() <= pref.size()) continue;
+        if (!StartsWithIgnoreCase(e.key, pref)) continue;
+        const std::string_view suffix = std::string_view(e.key).substr(pref.size());
+        if (suffix.find('.') != std::string_view::npos) continue;
+        const std::string val = e.multiline.empty() ? e.value : JoinMultiline(e, '\n');
+        if (!val.empty()) {
+            out_alts.Set(suffix, val);
+        }
+    }
+}
+
 } // namespace
 
 bool CompileModProgramFromIni(
@@ -606,6 +620,7 @@ bool CompileModProgramFromIni(
         return false;
     }
     out_program.display_name = mod_sec->GetString("name", out_program.mod_id);
+    CollectLocalizedAlts(*mod_sec, "name", out_program.display_name_i18n);
     out_program.author = mod_sec->GetString("author");
     out_program.version = mod_sec->GetString("version", "1.0.0");
     out_program.sync_channel = ToLowerAscii(mod_sec->GetString("sync"));
@@ -735,7 +750,9 @@ bool CompileModProgramFromIni(
                            : ReloadPolicy::Preserve;
             p.is_derived = (sec.FindFirst("value") != nullptr);
             p.label = sec.GetString("label", p.variable);
+            CollectLocalizedAlts(sec, "label", p.label_i18n);
             p.description = sec.GetString("description");
+            CollectLocalizedAlts(sec, "description", p.description_i18n);
             p.icon = sec.GetString("icon", "morph");
             RegisterParameter(out_program, std::move(p), sec.line);
         }
@@ -751,6 +768,7 @@ bool CompileModProgramFromIni(
             g.section_id = sec.name;
             g.group_id = sec.GetString("id", SlugifyVarName(StripPrefixIgnoreCase(sec.name, "ToggleGroup")));
             g.label = sec.GetString("label", g.group_id);
+            CollectLocalizedAlts(sec, "label", g.label_i18n);
             g.icon = sec.GetString("icon", "clothes");
             g.ui_style = ParseToggleUiStyle(sec.GetString("ui.style", "auto"));
             g.hotkey = ParseKeyBinding(sec.GetString("key", "None"), sec.GetString("modifier", "None"));
@@ -780,6 +798,7 @@ bool CompileModProgramFromIni(
                 auto& st = g.states[static_cast<size_t>(si)];
                 const std::string pref = "state." + std::to_string(si) + ".";
                 st.label = sec.GetString(pref + "label", "State " + std::to_string(si));
+                CollectLocalizedAlts(sec, pref + "label", st.label_i18n);
                 for (const auto& tok : SplitTrimmed(sec.GetString(pref + "hide"), ',')) {
                     int idx = -1;
                     if (TryParseInt(tok, idx) && idx >= 0) st.hide_sections.push_back(idx);
@@ -889,6 +908,7 @@ bool CompileModProgramFromIni(
                 p.is_public = true;
                 p.persist = true;
                 p.label = g.label;
+                p.label_i18n = g.label_i18n;
                 p.icon = g.icon;
                 pidx = static_cast<int>(out_program.parameters.size());
                 if (!RegisterParameter(out_program, std::move(p), sec.line)) continue;
@@ -922,6 +942,7 @@ bool CompileModProgramFromIni(
             m.section_id = sec.name;
             m.channel = sec.GetString("channel", StripPrefixIgnoreCase(sec.name, "Morph"));
             m.label = sec.GetString("label", m.channel);
+            CollectLocalizedAlts(sec, "label", m.label_i18n);
             m.icon = sec.GetString("icon", "morph");
             const bool has_direct_value = (sec.FindFirst("value") != nullptr);
             if (!has_direct_value || sec.FindFirst("variable") != nullptr) {
@@ -943,6 +964,7 @@ bool CompileModProgramFromIni(
                     p.is_public = true;
                     p.persist = true;
                     p.label = m.label;
+                    p.label_i18n = m.label_i18n;
                     p.icon = m.icon;
                     p.ui_type = UiWidgetType::Slider;
                     pidx = static_cast<int>(out_program.parameters.size());
@@ -1014,6 +1036,7 @@ bool CompileModProgramFromIni(
                 p.is_public = sec.GetBool("public", false);
                 p.persist = false;
                 p.label = sec.GetString("label", var_name);
+                CollectLocalizedAlts(sec, "label", p.label_i18n);
                 p.icon = sec.GetString("icon", "morph");
                 pidx = static_cast<int>(out_program.parameters.size());
                 if (!RegisterParameter(out_program, std::move(p), sec.line)) continue;
@@ -1059,6 +1082,7 @@ bool CompileModProgramFromIni(
             a.section_id = sec.name;
             a.id = StripPrefixIgnoreCase(sec.name, "Animation");
             a.label = sec.GetString("label", a.id);
+            CollectLocalizedAlts(sec, "label", a.label_i18n);
             a.ue_asset_path = NormalizeUePath(sec.GetString("asset"));
             if (const auto* fe = sec.FindFirst("file"); fe && !TrimCopy(fe->value).empty()) {
                 out_program.diagnostics.push_back({
@@ -1174,6 +1198,7 @@ bool CompileModProgramFromIni(
             act.section_id = sec.name;
             act.id = StripPrefixIgnoreCase(sec.name, "Action");
             act.label = sec.GetString("label", act.id);
+            CollectLocalizedAlts(sec, "label", act.label_i18n);
             act.is_public = sec.GetBool("public", false);
             const int idx = static_cast<int>(out_program.actions.size());
             out_program.action_to_index[ToLowerAscii(act.id)] = idx;
@@ -1587,6 +1612,7 @@ bool CompileModProgramFromIni(
             at.section_id = sec.name;
             at.id = StripPrefixIgnoreCase(sec.name, "Attach");
             at.label = sec.GetString("label", at.id);
+            CollectLocalizedAlts(sec, "label", at.label_i18n);
             at.icon = sec.GetString("icon", "accessory");
             const std::string default_scope = (out_program.kind == ModKind::LogicMod) ? "global" : "mod";
             at.scope = EqualsIgnoreCase(sec.GetString("scope", default_scope), "global")
@@ -2299,6 +2325,7 @@ bool CompileModProgramFromIni(
             u.parent_id = sec.GetString("parent");
             u.order = sec.GetInt("order", 0);
             u.label = sec.GetString("label");
+            CollectLocalizedAlts(sec, "label", u.label_i18n);
             u.icon = sec.GetString("icon");
             const std::string t = ToLowerAscii(sec.GetString("type", "auto"));
             if (t == "group") u.type = UiWidgetType::Group;

@@ -2,6 +2,7 @@
 
 #include "assets/spf_resource_manager.h"
 #include "core/spf_config.h"
+#include "core/spf_i18n.h"
 #include "core/spf_input_router.h"
 #include "core/spf_state_store.h"
 #include "ue/spf_ue_types.h"
@@ -9,6 +10,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -258,6 +260,7 @@ public:
     }
     bool IsDraggingOpacitySlider() const { return dragging_opacity_slider_; }
     bool IsEnglish() const { return english_; }
+    const std::string& EffectiveLanguageCode() const { return lang_code_; }
 
     // Render one ImGui frame; pushes user interactions into out_events.
     void Render(
@@ -349,6 +352,7 @@ private:
         const ModRuntimeState& st,
         SpfResourceManager& resources,
         const EntityCountSummary& counts,
+        bool show_entity_badges,
         float s,
         std::vector<UiPanelEvent>& out_events);
 
@@ -449,7 +453,16 @@ private:
     void ClearOptimisticParamsForMod(const std::string& mod_id);
     void ClearSlotDynamicCaches(int slot_index);
 
-    const char* L(const char* zh, const char* en) const { return english_ ? en : zh; }
+    const char* L(const char* zh, const char* en) const {
+        return TranslateUiText(lang_code_, zh, en, ext_i18n_.get());
+    }
+    const std::string& ResolveModLabel(
+        const std::string& primary,
+        const LocalizedAlts* alts,
+        bool* out_was_auto = nullptr) const;
+    const std::string& ResolveRawModLabel(
+        const std::string& raw,
+        bool* out_was_auto = nullptr) const;
 
     static void DrawIconAt(
         ImDrawList* dl,
@@ -470,6 +483,18 @@ private:
     uint64_t active_store_gen_ = 0;
     bool light_theme_ = false;
     bool english_ = false;
+    std::string lang_code_ = "zh";
+    bool auto_translate_mod_labels_ = true;
+    std::shared_ptr<const ExternalI18nData> ext_i18n_;
+    std::string cached_tr_lang_;
+    bool cached_tr_auto_ = true;
+    uint64_t cached_tr_ext_rev_ = 0;
+    uint64_t cached_tr_store_gen_ = 0;
+    struct CachedModText {
+        std::string text;
+        bool was_auto = false;
+    };
+    mutable std::unordered_map<std::string, CachedModText> mod_text_cache_;
     bool theme_dirty_ = true;
     float last_applied_scale_ = 1.0f;
     float last_applied_opacity_ = 0.88f;
@@ -484,6 +509,8 @@ private:
     uint64_t acked_event_seq_ = 0;
     bool use_event_ack_ = false;
     bool dragging_opacity_slider_ = false;
+    bool prev_dragging_opacity_slider_ = false;
+    bool prev_dragging_scale_slider_ = false;
     uint64_t last_optimistic_gen_ = 0;
     std::unordered_map<std::string, OptimisticSliderValue> optimistic_params_;
     std::unordered_map<uint64_t, OptimisticSliderValue> optimistic_slot_opacities_;
@@ -530,6 +557,7 @@ private:
     char preset_label_buf_[64] = {};
     bool only_live_chars_ = false;
     bool show_rules_details_ = false;
+    bool show_third_party_import_ = false;
     bool show_perf_diagnostics_ = false;
     std::unordered_map<std::string, bool> import_unlock_ppabp_;
     char mod_search_buf_[128] = {};
