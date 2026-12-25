@@ -55,15 +55,19 @@ bool InspectIoStoreUtocArchive(
     const std::string& folder_name_utf8,
     DiscoveredPakArchiveInfo& out_info);
 
+// Returns true if a single folder name matches Aurora's disabled naming convention
+// (prefixed with DISABLED_ or suffixed with .disabled, case-insensitive).
+bool IsAuroraFolderNameDisabled(std::string_view folder_name);
+
 // Returns true if Aurora Loader has disabled this mod folder (e.g. folder prefixed with DISABLED_ / ending
-// in .disabled, OR folder contains *.pak.disabled / *.utoc.disabled with zero active *.pak files).
+// in .disabled, OR folder / nested subfolders contain *.pak.disabled / *.utoc.disabled with zero active *.pak files).
 // Pure logic-only folders with only mod.ini (no .pak and no .disabled archives) return false (enabled).
 bool IsAuroraModFolderDisabled(const std::string& dir_utf8);
 
 // Returns true if an AnimBlueprint asset path belongs to a legacy ModHub toggle bridge (NOT a physics PPABP).
 bool IsModHubBridgeAbpPath(std::string_view path);
 
-// Scan every subdirectory of mods_dir that contains .utoc archives and NO mod.ini yet.
+// Recursively scan mods_dir subdirectories (skipping _*/.*/disabled subtrees) for folders containing .utoc archives and NO mod.ini yet.
 std::vector<DiscoveredPakArchiveInfo> ScanAuroraModsPurePaks(const std::string& mods_dir_utf8);
 
 } // namespace spf

@@ -451,6 +451,82 @@ int main() {
                 std::filesystem::remove_all(host_root, ec);
             }
         }
+
+        // 4) Recursive Nested Mod Folder Discovery + Disabled Ancestor/Archive Pruning Test
+        {
+            const auto tmp_nest = std::filesystem::temp_directory_path() / "spf_recursive_mod_scan_test";
+            std::filesystem::remove_all(tmp_nest, ec);
+            const auto mods_dir = tmp_nest / "AuroraMods";
+            const auto spf_dir = tmp_nest / "SPF";
+            std::filesystem::create_directories(spf_dir, ec);
+            {
+                GlobalConfig cfg = GlobalConfig::Defaults();
+                cfg.mods_dir = mods_dir.u8string();
+                cfg.auto_hot_reload = false;
+                SaveGlobalConfig((spf_dir / "spf.ini").u8string(), cfg);
+            }
+
+            auto write_mod = [&](const std::filesystem::path& dir, const char* id, const char* mesh) {
+                std::filesystem::create_directories(dir, ec);
+                std::ofstream f(dir / "mod.ini");
+                f << "[Mod]\nformat=1\nid=" << id << "\nname=" << id << "\ntype=mod\ncontrols=ini\n"
+                  << "[TargetBody]\nmeshes=" << mesh << "\n";
+            };
+            auto touch_file = [&](const std::filesystem::path& p) {
+                std::filesystem::create_directories(p.parent_path(), ec);
+                std::ofstream f(p, std::ios::binary);
+                f << "x";
+            };
+
+            // Active mods at depth 1, depth 2 (double-zipped), depth 3 (triple-nested), and multi-mod pack
+            write_mod(mods_dir / "ModL1", "ModL1", "/Game/Char/SK_L1");
+            write_mod(mods_dir / "ModL2" / "ModL2", "ModL2", "/Game/Char/SK_L2");
+            write_mod(mods_dir / "Category" / "Rosy" / "ModL3", "ModL3", "/Game/Char/SK_L3");
+            write_mod(mods_dir / "Pack" / "SubA", "PackSubA", "/Game/Char/SK_SubA");
+            write_mod(mods_dir / "Pack" / "SubB", "PackSubB", "/Game/Char/SK_SubB");
+
+            // Disabled / internal folders that MUST be skipped at any nesting depth
+            write_mod(mods_dir / "DISABLED_Outer" / "InnerMod", "ShouldSkipDisabledPrefix", "/Game/Char/SK_Skip1");
+            write_mod(mods_dir / "Outer.disabled" / "InnerMod", "ShouldSkipDisabledSuffix", "/Game/Char/SK_Skip2");
+            write_mod(mods_dir / "DisabledArchiveWrap" / "InnerMod", "ShouldSkipDisabledArchive", "/Game/Char/SK_Skip3");
+            touch_file(mods_dir / "DisabledArchiveWrap" / "InnerMod" / "SubPaks" / "Skin_P.pak.disabled");
+            write_mod(mods_dir / "_backup" / "OldMod", "ShouldSkipUnderscoreRoot", "/Game/Char/SK_Skip4");
+            write_mod(mods_dir / "ModL1" / "_old", "ShouldSkipUnderscoreNested", "/Game/Char/SK_Skip5");
+            write_mod(mods_dir / ".hidden" / "DotMod", "ShouldSkipDotNested", "/Game/Char/SK_Skip6");
+
+            // Verify IsAuroraModFolderDisabled handles nested disabled archives vs active archives
+            Check(IsAuroraModFolderDisabled((mods_dir / "DisabledArchiveWrap" / "InnerMod").u8string()),
+                  "recursive_disabled_archive_detected_in_subfolder");
+            touch_file(mods_dir / "ModL2" / "ModL2" / "SubPaks" / "Active_P.pak");
+            touch_file(mods_dir / "ModL2" / "ModL2" / "SubPaks" / "Old_P.pak.disabled");
+            Check(!IsAuroraModFolderDisabled((mods_dir / "ModL2" / "ModL2").u8string()),
+                  "recursive_active_archive_overrides_disabled_sibling");
+
+            auto nest_host = std::make_unique<SpfRuntimeHost>();
+            Check(nest_host->Initialize(tmp_nest.u8string()), "recursive_host_init");
+            Check(nest_host->Store().FindProgram("ModL1") != nullptr, "recursive_found_depth1_mod");
+            Check(nest_host->Store().FindProgram("ModL2") != nullptr, "recursive_found_depth2_double_packed_mod");
+            Check(nest_host->Store().FindProgram("ModL3") != nullptr, "recursive_found_depth3_nested_mod");
+            Check(nest_host->Store().FindProgram("PackSubA") != nullptr &&
+                      nest_host->Store().FindProgram("PackSubB") != nullptr,
+                  "recursive_found_multi_mod_pack_children");
+            Check(nest_host->Store().FindProgram("ShouldSkipDisabledPrefix") == nullptr &&
+                      nest_host->Store().FindProgram("ShouldSkipDisabledSuffix") == nullptr &&
+                      nest_host->Store().FindProgram("ShouldSkipDisabledArchive") == nullptr &&
+                      nest_host->Store().FindProgram("ShouldSkipUnderscoreRoot") == nullptr &&
+                      nest_host->Store().FindProgram("ShouldSkipUnderscoreNested") == nullptr &&
+                      nest_host->Store().FindProgram("ShouldSkipDotNested") == nullptr,
+                  "recursive_skips_all_disabled_and_internal_nested_folders");
+
+            // Verify mod_dir preserves exact nested folder so relative icons/ paths resolve accurately
+            const auto* p_l2 = nest_host->Store().FindProgram("ModL2");
+            Check(p_l2 != nullptr && p_l2->mod_dir.find("ModL2") != std::string::npos &&
+                      std::filesystem::path(p_l2->source_path).parent_path() == std::filesystem::path(p_l2->mod_dir),
+                  "recursive_nested_mod_dir_matches_mod_ini_parent");
+
+            nest_host->Shutdown();
+            std::filesystem::remove_all(tmp_nest, ec);
+        }
     }
 
     if (hwnd) DestroyWindow(hwnd);

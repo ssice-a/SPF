@@ -621,41 +621,213 @@ bool InspectIoStoreUtocArchive(
            !out_info.niagara_asset_paths.empty() || !out_info.abp_asset_paths.empty();
 }
 
-bool IsAuroraModFolderDisabled(const std::string& dir_utf8) {
-    std::filesystem::path dir;
-    if (!Utf8ToPathSafe(dir_utf8, dir)) return false;
-    const std::string bname = ToLowerAscii(dir.filename().u8string());
-    if (bname.rfind("disabled_", 0) == 0 ||
-        (bname.size() >= 9 && bname.compare(bname.size() - 9, 9, ".disabled") == 0)) {
-        return true;
-    }
+bool IsAuroraFolderNameDisabled(std::string_view folder_name) {
+    if (folder_name.empty()) return false;
+    const std::string bname = ToLowerAscii(folder_name);
+    return bname.rfind("disabled_", 0) == 0 ||
+           (bname.size() >= 9 && bname.compare(bname.size() - 9, 9, ".disabled") == 0);
+}
+
+namespace {
+
+bool ShouldPruneRecursiveModSubdir(std::string_view dir_name) {
+    if (dir_name.empty()) return true;
+    if (dir_name[0] == '_' || dir_name[0] == '.') return true;
+    return IsAuroraFolderNameDisabled(dir_name);
+}
+
+void AccumulateArchiveActivityRecursive(
+    const std::filesystem::path& dir,
+    int depth,
+    int& active_archives,
+    int& disabled_archives) {
+    constexpr int kMaxArchiveScanDepth = 6;
+    if (depth > kMaxArchiveScanDepth) return;
     std::error_code it_ec;
-    int active_archives = 0;
-    int disabled_archives = 0;
     std::unordered_set<std::string> disabled_pak_stems;
     std::vector<std::string> active_utoc_stems;
+    std::vector<std::filesystem::path> child_dirs;
+
     for (const auto& f : std::filesystem::directory_iterator(dir, it_ec)) {
         if (it_ec) break;
+        std::error_code sym_ec;
+        if (f.is_symlink(sym_ec) && !sym_ec) continue;
         std::error_code reg_ec;
-        if (!f.is_regular_file(reg_ec) || reg_ec) continue;
-        const std::string fname = ToLowerAscii(f.path().filename().u8string());
-        if (fname.size() > 4 && fname.compare(fname.size() - 4, 4, ".pak") == 0) {
-            ++active_archives;
-        } else if (fname.size() > 5 && fname.compare(fname.size() - 5, 5, ".utoc") == 0) {
-            active_utoc_stems.push_back(fname.substr(0, fname.size() - 5));
-        } else if (fname.size() > 13 && fname.compare(fname.size() - 13, 13, ".pak.disabled") == 0) {
-            disabled_pak_stems.insert(fname.substr(0, fname.size() - 13));
-            ++disabled_archives;
-        } else if (fname.size() > 14 && fname.compare(fname.size() - 14, 14, ".utoc.disabled") == 0) {
-            ++disabled_archives;
+        if (f.is_regular_file(reg_ec) && !reg_ec) {
+            const std::string fname = ToLowerAscii(f.path().filename().u8string());
+            if (fname.size() > 4 && fname.compare(fname.size() - 4, 4, ".pak") == 0) {
+                ++active_archives;
+            } else if (fname.size() > 5 && fname.compare(fname.size() - 5, 5, ".utoc") == 0) {
+                active_utoc_stems.push_back(fname.substr(0, fname.size() - 5));
+            } else if (fname.size() > 13 && fname.compare(fname.size() - 13, 13, ".pak.disabled") == 0) {
+                disabled_pak_stems.insert(fname.substr(0, fname.size() - 13));
+                ++disabled_archives;
+            } else if (fname.size() > 14 && fname.compare(fname.size() - 14, 14, ".utoc.disabled") == 0) {
+                ++disabled_archives;
+            }
+            continue;
+        }
+        std::error_code dir_ec;
+        if (depth < kMaxArchiveScanDepth && f.is_directory(dir_ec) && !dir_ec) {
+            const std::string dname = f.path().filename().u8string();
+            if (!dname.empty() && dname[0] != '_' && dname[0] != '.') {
+                child_dirs.push_back(f.path());
+            }
         }
     }
+
     // Count a .utoc as active only if Aurora did NOT disable its companion .pak (<stem>.pak.disabled).
     for (const auto& stem : active_utoc_stems) {
         if (disabled_pak_stems.count(stem) == 0) {
             ++active_archives;
         }
     }
+
+    for (const auto& sub : child_dirs) {
+        const std::string sname = sub.filename().u8string();
+        if (IsAuroraFolderNameDisabled(sname)) {
+            // Disabled child archive subfolder counts as disabled without granting active archives.
+            int sub_active = 0;
+            int sub_disabled = 0;
+            AccumulateArchiveActivityRecursive(sub, depth + 1, sub_active, sub_disabled);
+            disabled_archives += sub_active + sub_disabled;
+        } else {
+            AccumulateArchiveActivityRecursive(sub, depth + 1, active_archives, disabled_archives);
+        }
+    }
+}
+
+bool MergeUtocIntoInfo(
+    const std::filesystem::path& utoc_path,
+    const std::string& mod_dir,
+    const std::string& folder_name,
+    DiscoveredPakArchiveInfo& merged) {
+    DiscoveredPakArchiveInfo part;
+    if (!InspectIoStoreUtocArchive(utoc_path.u8string(), mod_dir, folder_name, part)) return false;
+    if (merged.utoc_path.empty()) merged.utoc_path = part.utoc_path;
+    for (const auto& s : part.skeletal_mesh_paths) AppendUniqueStr(merged.skeletal_mesh_paths, s);
+    for (const auto& s : part.static_mesh_paths) AppendUniqueStr(merged.static_mesh_paths, s);
+    for (const auto& s : part.wbp_class_paths) AppendUniqueStr(merged.wbp_class_paths, s);
+    for (const auto& s : part.abp_asset_paths) AppendUniqueStr(merged.abp_asset_paths, s);
+    for (const auto& s : part.material_asset_paths) AppendUniqueStr(merged.material_asset_paths, s);
+    for (const auto& s : part.texture_asset_paths) AppendUniqueStr(merged.texture_asset_paths, s);
+    for (const auto& s : part.niagara_asset_paths) AppendUniqueStr(merged.niagara_asset_paths, s);
+    for (const auto& s : part.anim_asset_paths) AppendUniqueStr(merged.anim_asset_paths, s);
+    for (const auto& s : part.detected_mechanisms) AppendUniqueStr(merged.detected_mechanisms, s);
+    for (const auto& s : part.detected_key_hints) AppendUniqueStr(merged.detected_key_hints, s);
+    return true;
+}
+
+void ScanPurePakFolderRecursive(
+    const std::filesystem::path& dir,
+    int depth,
+    std::vector<DiscoveredPakArchiveInfo>& out) {
+    constexpr int kMaxScanDepth = 8;
+    if (depth > kMaxScanDepth) return;
+
+    const std::string dir_utf8 = dir.u8string();
+    const std::string dname = dir.filename().u8string();
+    if (ShouldPruneRecursiveModSubdir(dname)) return;
+    if (IsAuroraModFolderDisabled(dir_utf8)) return;
+
+    // Skip this directory's own .utoc files if it already has a mod.ini, while still recursing
+    // into non-disabled child folders so nested multi-mod packs or wrapped folders are discovered.
+    std::error_code ini_ec;
+    const bool has_mod_ini = std::filesystem::is_regular_file(dir / L"mod.ini", ini_ec) && !ini_ec;
+
+    DiscoveredPakArchiveInfo merged;
+    merged.mod_dir = dir_utf8;
+    merged.folder_name = dname;
+    bool any_hit = false;
+
+    std::vector<std::filesystem::path> child_dirs;
+    std::error_code fit_ec;
+    for (const auto& f : std::filesystem::directory_iterator(dir, fit_ec)) {
+        if (fit_ec) break;
+        std::error_code sym_ec;
+        if (f.is_symlink(sym_ec) && !sym_ec) continue;
+        std::error_code reg_ec;
+        if (!has_mod_ini && f.is_regular_file(reg_ec) && !reg_ec) {
+            if (!EqualsIgnoreCase(f.path().extension().u8string(), ".utoc")) continue;
+            // Skip .utoc if Aurora disabled its companion .pak (<stem>.pak.disabled)
+            std::filesystem::path pak_active = f.path();
+            pak_active.replace_extension(L".pak");
+            std::filesystem::path pak_disabled = f.path();
+            pak_disabled.replace_extension(L".pak.disabled");
+            std::error_code p_ec1, p_ec2;
+            if (std::filesystem::is_regular_file(pak_disabled, p_ec1) && !p_ec1 &&
+                (!std::filesystem::is_regular_file(pak_active, p_ec2) || p_ec2)) {
+                continue;
+            }
+            if (MergeUtocIntoInfo(f.path(), merged.mod_dir, dname, merged)) {
+                any_hit = true;
+            }
+            continue;
+        }
+        std::error_code dir_ec;
+        if (depth < kMaxScanDepth && f.is_directory(dir_ec) && !dir_ec) {
+            const std::string sub_name = f.path().filename().u8string();
+            if (!ShouldPruneRecursiveModSubdir(sub_name)) {
+                child_dirs.push_back(f.path());
+            }
+        }
+    }
+
+    if (any_hit) {
+        out.push_back(std::move(merged));
+    }
+
+    std::sort(child_dirs.begin(), child_dirs.end(), [](const auto& a, const auto& b) {
+        return ToLowerAscii(a.filename().u8string()) < ToLowerAscii(b.filename().u8string());
+    });
+    for (const auto& sub : child_dirs) {
+        ScanPurePakFolderRecursive(sub, depth + 1, out);
+    }
+}
+
+void CollectUtocsRecursive(
+    const std::filesystem::path& dir,
+    int depth,
+    const std::string& root_dir_utf8,
+    const std::string& folder_name,
+    DiscoveredPakArchiveInfo& out_info,
+    bool& any_hit) {
+    constexpr int kMaxInspectDepth = 6;
+    if (depth > kMaxInspectDepth) return;
+    std::error_code it_ec;
+    for (const auto& f : std::filesystem::directory_iterator(dir, it_ec)) {
+        if (it_ec) break;
+        std::error_code sym_ec;
+        if (f.is_symlink(sym_ec) && !sym_ec) continue;
+        std::error_code reg_ec;
+        if (f.is_regular_file(reg_ec) && !reg_ec) {
+            if (!EqualsIgnoreCase(f.path().extension().u8string(), ".utoc")) continue;
+            if (MergeUtocIntoInfo(f.path(), root_dir_utf8, folder_name, out_info)) {
+                any_hit = true;
+            }
+            continue;
+        }
+        std::error_code dir_ec;
+        if (depth < kMaxInspectDepth && f.is_directory(dir_ec) && !dir_ec) {
+            const std::string sub_name = f.path().filename().u8string();
+            if (!ShouldPruneRecursiveModSubdir(sub_name)) {
+                CollectUtocsRecursive(f.path(), depth + 1, root_dir_utf8, folder_name, out_info, any_hit);
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool IsAuroraModFolderDisabled(const std::string& dir_utf8) {
+    std::filesystem::path dir;
+    if (!Utf8ToPathSafe(dir_utf8, dir)) return false;
+    if (IsAuroraFolderNameDisabled(dir.filename().u8string())) {
+        return true;
+    }
+    int active_archives = 0;
+    int disabled_archives = 0;
+    AccumulateArchiveActivityRecursive(dir, 0, active_archives, disabled_archives);
     return disabled_archives > 0 && active_archives == 0;
 }
 
@@ -666,9 +838,12 @@ std::vector<DiscoveredPakArchiveInfo> ScanAuroraModsPurePaks(const std::string& 
     std::error_code root_ec;
     if (!std::filesystem::is_directory(root, root_ec) || root_ec) return out;
 
+    std::vector<std::filesystem::path> top_dirs;
     std::error_code it_ec;
     for (const auto& entry : std::filesystem::directory_iterator(root, it_ec)) {
         if (it_ec) break;
+        std::error_code sym_ec;
+        if (entry.is_symlink(sym_ec) && !sym_ec) continue;
         std::error_code d_ec;
         if (entry.is_regular_file(d_ec) && !d_ec) {
             // Also support loose third-party .utoc/.ucas archives dropped directly in AuroraMods root!
@@ -693,45 +868,15 @@ std::vector<DiscoveredPakArchiveInfo> ScanAuroraModsPurePaks(const std::string& 
         }
         if (!entry.is_directory(d_ec) || d_ec) continue;
         const std::string dname = entry.path().filename().u8string();
-        if (dname.empty() || dname[0] == '_') continue;
-        if (IsAuroraModFolderDisabled(entry.path().u8string())) continue;
+        if (ShouldPruneRecursiveModSubdir(dname)) continue;
+        top_dirs.push_back(entry.path());
+    }
 
-        // Skip folders that already have a mod.ini!
-        std::error_code ini_ec;
-        if (std::filesystem::is_regular_file(entry.path() / L"mod.ini", ini_ec) && !ini_ec) continue;
-
-        // Merge all .utoc archives within this mod folder into one unified folder discovery record.
-        DiscoveredPakArchiveInfo merged;
-        merged.mod_dir = entry.path().u8string();
-        merged.folder_name = dname;
-        bool any_hit = false;
-
-        std::error_code fit_ec;
-        for (const auto& f : std::filesystem::directory_iterator(entry.path(), fit_ec)) {
-            if (fit_ec) break;
-            std::error_code reg_ec;
-            if (!f.is_regular_file(reg_ec) || reg_ec) continue;
-            if (!EqualsIgnoreCase(f.path().extension().u8string(), ".utoc")) continue;
-
-            DiscoveredPakArchiveInfo part;
-            if (!InspectIoStoreUtocArchive(f.path().u8string(), merged.mod_dir, dname, part)) continue;
-            any_hit = true;
-            if (merged.utoc_path.empty()) merged.utoc_path = part.utoc_path;
-            for (const auto& s : part.skeletal_mesh_paths) AppendUniqueStr(merged.skeletal_mesh_paths, s);
-            for (const auto& s : part.static_mesh_paths) AppendUniqueStr(merged.static_mesh_paths, s);
-            for (const auto& s : part.wbp_class_paths) AppendUniqueStr(merged.wbp_class_paths, s);
-            for (const auto& s : part.abp_asset_paths) AppendUniqueStr(merged.abp_asset_paths, s);
-            for (const auto& s : part.material_asset_paths) AppendUniqueStr(merged.material_asset_paths, s);
-            for (const auto& s : part.texture_asset_paths) AppendUniqueStr(merged.texture_asset_paths, s);
-            for (const auto& s : part.niagara_asset_paths) AppendUniqueStr(merged.niagara_asset_paths, s);
-            for (const auto& s : part.anim_asset_paths) AppendUniqueStr(merged.anim_asset_paths, s);
-            for (const auto& s : part.detected_mechanisms) AppendUniqueStr(merged.detected_mechanisms, s);
-            for (const auto& s : part.detected_key_hints) AppendUniqueStr(merged.detected_key_hints, s);
-        }
-
-        if (any_hit) {
-            out.push_back(std::move(merged));
-        }
+    std::sort(top_dirs.begin(), top_dirs.end(), [](const auto& a, const auto& b) {
+        return ToLowerAscii(a.filename().u8string()) < ToLowerAscii(b.filename().u8string());
+    });
+    for (const auto& td : top_dirs) {
+        ScanPurePakFolderRecursive(td, 1, out);
     }
     return out;
 }
@@ -754,27 +899,7 @@ bool InspectModDirectoryOrUtoc(
     if (out_info.folder_name.empty()) out_info.folder_name = "ConvertedMod";
 
     bool any_hit = false;
-    std::error_code it_ec;
-    for (const auto& f : std::filesystem::directory_iterator(p, it_ec)) {
-        if (it_ec) break;
-        std::error_code reg_ec;
-        if (!f.is_regular_file(reg_ec) || reg_ec) continue;
-        if (!EqualsIgnoreCase(f.path().extension().u8string(), ".utoc")) continue;
-        DiscoveredPakArchiveInfo part;
-        if (!InspectIoStoreUtocArchive(f.path().u8string(), path_utf8, out_info.folder_name, part)) continue;
-        any_hit = true;
-        if (out_info.utoc_path.empty()) out_info.utoc_path = part.utoc_path;
-        for (const auto& s : part.skeletal_mesh_paths) AppendUniqueStr(out_info.skeletal_mesh_paths, s);
-        for (const auto& s : part.static_mesh_paths) AppendUniqueStr(out_info.static_mesh_paths, s);
-        for (const auto& s : part.wbp_class_paths) AppendUniqueStr(out_info.wbp_class_paths, s);
-        for (const auto& s : part.abp_asset_paths) AppendUniqueStr(out_info.abp_asset_paths, s);
-        for (const auto& s : part.material_asset_paths) AppendUniqueStr(out_info.material_asset_paths, s);
-        for (const auto& s : part.texture_asset_paths) AppendUniqueStr(out_info.texture_asset_paths, s);
-        for (const auto& s : part.niagara_asset_paths) AppendUniqueStr(out_info.niagara_asset_paths, s);
-        for (const auto& s : part.anim_asset_paths) AppendUniqueStr(out_info.anim_asset_paths, s);
-        for (const auto& s : part.detected_mechanisms) AppendUniqueStr(out_info.detected_mechanisms, s);
-        for (const auto& s : part.detected_key_hints) AppendUniqueStr(out_info.detected_key_hints, s);
-    }
+    CollectUtocsRecursive(p, 0, path_utf8, out_info.folder_name, out_info, any_hit);
     return any_hit;
 }
 

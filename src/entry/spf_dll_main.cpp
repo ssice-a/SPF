@@ -667,31 +667,68 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
         std::error_code root_ec;
         if (!std::filesystem::is_directory(root, root_ec) || root_ec) return;
 
-        // Deterministic filesystem scan: collect & sort case-insensitively before compiling!
-        std::vector<std::pair<std::string, std::filesystem::path>> dirs;
-        std::error_code it_ec;
-        for (const auto& entry : std::filesystem::directory_iterator(root, it_ec)) {
-            if (it_ec) break;
-            std::error_code e_ec;
-            if (!entry.is_directory(e_ec) || e_ec) continue;
-            const std::string dir_name = WideToUtf8(entry.path().filename().wstring());
-            if (dir_name.empty() || dir_name[0] == '_') continue; // Skip internal _SPF / _backup folders
-            dirs.emplace_back(ToLowerAscii(dir_name), entry.path());
-        }
-        std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) {
-            return a.first < b.first;
+        // Bounded recursive discovery (up to 8 levels deep) so double/triple-wrapped mod archives
+        // (e.g. AuroraMods/ModA/ModA/mod.ini or AuroraMods/Hero/Pack/ModA/mod.ini) always load cleanly.
+        // Strictly prunes symlinks, `_`-prefixed internal folders (_SPF / _backup), `.`-prefixed folders,
+        // and any DISABLED_* / *.disabled ancestor folder!
+        constexpr int kMaxModScanDepth = 8;
+        struct FoundModDir {
+            std::string sort_key;
+            std::filesystem::path dir_path;
+            bool is_root = false;
+        };
+        std::vector<FoundModDir> found_dirs;
+
+        auto collect_recursive = [&](auto&& self, const std::filesystem::path& cur, int depth, const std::string& rel_prefix) -> void {
+            std::error_code f_ec;
+            if (std::filesystem::is_regular_file(cur / L"mod.ini", f_ec) && !f_ec) {
+                found_dirs.push_back({ToLowerAscii(rel_prefix), cur, depth == 0});
+            }
+            if (depth >= kMaxModScanDepth) return;
+
+            std::vector<std::pair<std::string, std::filesystem::path>> children;
+            std::error_code it_ec;
+            for (const auto& entry : std::filesystem::directory_iterator(cur, it_ec)) {
+                if (it_ec) break;
+                std::error_code sym_ec;
+                if (entry.is_symlink(sym_ec) && !sym_ec) continue;
+                std::error_code e_ec;
+                if (!entry.is_directory(e_ec) || e_ec) continue;
+                const std::string child_name = WideToUtf8(entry.path().filename().wstring());
+                if (child_name.empty() || child_name[0] == '_' || child_name[0] == '.') continue;
+                if (IsAuroraFolderNameDisabled(child_name)) {
+                    SpfLogger::Instance().Log(
+                        LogLevel::Info, "MOD", "Skipping Aurora-disabled mod folder subtree: %s",
+                        (rel_prefix.empty() ? child_name : (rel_prefix + "/" + child_name)).c_str());
+                    continue;
+                }
+                children.emplace_back(ToLowerAscii(child_name), entry.path());
+            }
+            std::sort(children.begin(), children.end(), [](const auto& a, const auto& b) {
+                return a.first < b.first;
+            });
+            for (const auto& [_, child_path] : children) {
+                const std::string cname = WideToUtf8(child_path.filename().wstring());
+                const std::string next_rel = rel_prefix.empty() ? cname : (rel_prefix + "/" + cname);
+                self(self, child_path, depth + 1, next_rel);
+            }
+        };
+        collect_recursive(collect_recursive, root, 0, "");
+
+        std::sort(found_dirs.begin(), found_dirs.end(), [](const FoundModDir& a, const FoundModDir& b) {
+            return a.sort_key < b.sort_key;
         });
 
-        for (const auto& [_, entry_path] : dirs) {
+        for (const auto& item : found_dirs) {
+            const std::filesystem::path& entry_path = item.dir_path;
             const std::string dir_name = WideToUtf8(entry_path.filename().wstring());
             const std::string dir_str = WideToUtf8(entry_path.wstring());
             const std::string low_dir = ToLowerAscii(dir_str);
             const auto ini_p = entry_path / L"mod.ini";
-            std::error_code f_ec;
-            if (!std::filesystem::is_regular_file(ini_p, f_ec) || f_ec) continue;
-            if (IsAuroraModFolderDisabled(dir_str)) {
+            if (!item.is_root && IsAuroraModFolderDisabled(dir_str)) {
                 SpfLogger::Instance().Log(
-                    LogLevel::Info, "MOD", "Skipping Aurora-disabled mod folder: %s", dir_name.c_str());
+                    LogLevel::Info, "MOD", "Skipping Aurora-disabled mod folder: %s",
+                    item.sort_key.empty() ? dir_name.c_str() : item.sort_key.c_str());
                 continue;
             }
             IniDocument doc;
@@ -1108,8 +1145,21 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
                 if (rel == "spf.ini" || rel == "game_profile.ini" ||
                     (!user_prof_rel_lower.empty() && rel == user_prof_rel_lower)) return true;
             } else {
-                // Strictly ignore _SPF\ and any internal _* directory (spf.log / state.ini / .tmp)!
-                if (!rel.empty() && rel[0] != '_') {
+                // Strictly ignore _SPF\ and any path containing an internal _* or .* directory segment
+                // (spf.log / state.ini / .tmp / _backup), while catching nested mod folder changes at any depth!
+                auto has_hidden_segment = [](std::string_view p) -> bool {
+                    size_t pos = 0;
+                    while (pos < p.size()) {
+                        const size_t sep = p.find_first_of("\\/", pos);
+                        const std::string_view seg =
+                            (sep == std::string_view::npos) ? p.substr(pos) : p.substr(pos, sep - pos);
+                        if (!seg.empty() && (seg[0] == '_' || seg[0] == '.')) return true;
+                        if (sep == std::string_view::npos) break;
+                        pos = sep + 1u;
+                    }
+                    return false;
+                };
+                if (!rel.empty() && !has_hidden_segment(rel)) {
                     const size_t slash = rel.find_last_of("\\/");
                     const std::string_view fname =
                         (slash == std::string::npos) ? std::string_view(rel) : std::string_view(rel).substr(slash + 1u);
@@ -1117,9 +1167,8 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
                         (fname.size() > 4 && fname.substr(fname.size() - 4) == ".pak") ||
                         (fname.size() > 5 && fname.substr(fname.size() - 5) == ".utoc") ||
                         (fname.size() > 9 && fname.substr(fname.size() - 9) == ".disabled") ||
-                        (slash == std::string::npos &&
-                         (fni->Action == FILE_ACTION_ADDED || fni->Action == FILE_ACTION_REMOVED ||
-                          fni->Action == FILE_ACTION_RENAMED_OLD_NAME || fni->Action == FILE_ACTION_RENAMED_NEW_NAME))) {
+                        fni->Action == FILE_ACTION_ADDED || fni->Action == FILE_ACTION_REMOVED ||
+                        fni->Action == FILE_ACTION_RENAMED_OLD_NAME || fni->Action == FILE_ACTION_RENAMED_NEW_NAME) {
                         return true;
                     }
                 }
