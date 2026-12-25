@@ -532,6 +532,69 @@ int main() {
             nest_host->Shutdown();
             std::filesystem::remove_all(tmp_nest, ec);
         }
+
+        // 5) Round 2 Regression: SaveLiveMaterialPresetIni (no UAF across ReloadAllMods) + unique slotgrp_N IDs
+        {
+            const auto tmp_mat = std::filesystem::temp_directory_path() / "spf_r2_mat_save_test";
+            std::filesystem::remove_all(tmp_mat, ec);
+            const auto spf_dir = tmp_mat / "SPF";
+            std::filesystem::create_directories(spf_dir, ec);
+            {
+                GlobalConfig cfg = GlobalConfig::Defaults();
+                cfg.mods_dir = (tmp_mat / "Mods").u8string();
+                cfg.auto_hot_reload = false;
+                SaveGlobalConfig((spf_dir / "spf.ini").u8string(), cfg);
+            }
+            auto mat_host = std::make_unique<SpfRuntimeHost>();
+            Check(mat_host->Initialize(tmp_mat.u8string()), "r2_mat_host_init");
+
+            ExprEvalContext env;
+            const std::string asset_path = "/Game/Hero/TestHero/SK_TestHero_Body";
+            const std::string short_name = "SK_TestHero_Body";
+
+            // Add 2 slot groups, remove the first, then add a 3rd -> must produce unique ID (no collision!)
+            UiPanelEvent add1;
+            add1.kind = UiPanelEvent::Kind::AddLiveSlotGroup;
+            add1.binding_id = asset_path;
+            add1.mod_id = "Coat";
+            add1.slots_payload = {1};
+            mat_host->EnqueueUiPanelEvent(add1);
+
+            UiPanelEvent add2 = add1;
+            add2.mod_id = "Skirt";
+            add2.slots_payload = {2};
+            mat_host->EnqueueUiPanelEvent(add2);
+            mat_host->OnGameThreadTick(env);
+
+            UiPanelEvent rm1;
+            rm1.kind = UiPanelEvent::Kind::DeleteLiveSlotGroup;
+            rm1.binding_id = asset_path;
+            rm1.mod_id = short_name;
+            rm1.index = 0;
+            mat_host->EnqueueUiPanelEvent(rm1);
+
+            UiPanelEvent add3 = add1;
+            add3.mod_id = "Ribbon";
+            add3.slots_payload = {3};
+            mat_host->EnqueueUiPanelEvent(add3);
+
+            UiPanelEvent save_ev;
+            save_ev.kind = UiPanelEvent::Kind::SaveLiveMaterialPresetIni;
+            save_ev.binding_id = asset_path;
+            save_ev.mod_id = short_name;
+            mat_host->EnqueueUiPanelEvent(save_ev);
+            mat_host->OnGameThreadTick(env);
+
+            const auto matches = mat_host->Store().MatchMesh(asset_path, short_name);
+            bool unique_group_ids_ok = false;
+            if (!matches.empty() && matches.front()->toggle_groups.size() == 2u) {
+                unique_group_ids_ok = (matches.front()->toggle_groups[0].group_id != matches.front()->toggle_groups[1].group_id);
+            }
+            Check(unique_group_ids_ok, "r2_live_slot_group_save_no_uaf_and_unique_ids");
+
+            mat_host->Shutdown();
+            std::filesystem::remove_all(tmp_mat, ec);
+        }
     }
 
     if (hwnd) DestroyWindow(hwnd);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "assets/spf_iostore_scanner.h"
 #include "assets/spf_resource_manager.h"
 #include "core/spf_config.h"
 #include "core/spf_input_router.h"
@@ -84,7 +85,19 @@ public:
     void SetPanelOpenFromUi(bool open);
 
     uint64_t UiRevision() const { return ui_revision_.load(std::memory_order_acquire); }
+    uint64_t PublishedPanelRevision() const { return published_panel_rev_atomic_.load(std::memory_order_acquire); }
     void BumpUiRevision() { ui_revision_.fetch_add(1, std::memory_order_acq_rel); }
+    void GetFastGlobalKeysSnapshot(
+        KeyBindingSpec& out_toggle,
+        KeyBindingSpec& out_force_asi,
+        KeyBindingSpec& out_reload,
+        KeyBindingSpec& out_pause) const {
+        std::lock_guard<std::mutex> ev_lk(event_mutex_);
+        out_toggle = fast_global_keys_.toggle_panel_key;
+        out_force_asi = fast_global_keys_.force_asi_panel_key;
+        out_reload = fast_global_keys_.reload_controls_key;
+        out_pause = fast_global_keys_.toggle_global_pause_key;
+    }
     bool NeedsHighFreqTick() const { return high_freq_tick_.load(std::memory_order_acquire); }
     uint32_t HighFreqIntervalMs() const { return high_freq_interval_ms_.load(std::memory_order_acquire); }
     bool NeedsFallbackDiscovery() const {
@@ -173,6 +186,9 @@ private:
     void RefreshRuntimeWakeAndPointerStateLocked();
     bool SaveGlobalConfigAndSuppressWatchLocked();
     void PublishPanelSnapshotLocked(bool refresh_physics = true);
+    void PublishMaterialsSnapshotOnlyLocked();
+    void ApplyDiscoveredThirdPartyPaksLocked(const std::vector<DiscoveredPakArchiveInfo>& discovered);
+    void FlushPendingAsyncIoTasksOnWorker();
     uint64_t binding_revision_ = 0;
     bool publish_on_bind_ = false;
     bool pending_deferred_bridge_activation_ = false;
@@ -252,6 +268,10 @@ private:
     std::atomic<bool> post_bind_verify_ready_{false};
     std::atomic<bool> uid_post_bind_bypass_throttle_{false};
     std::atomic<uint64_t> self_cfg_suppress_until_ms_{0};
+    std::atomic<uint64_t> self_mod_write_suppress_until_ms_{0};
+    std::atomic<bool> worker_loop_active_{false};
+    std::atomic<bool> bg_pak_scan_requested_{false};
+    std::atomic<bool> bg_pak_scan_ready_{false};
     std::atomic<bool> state_dirty_{false};
     std::atomic<uint64_t> state_save_due_ms_{0};
     std::atomic<bool> config_dirty_{false};
@@ -295,7 +315,7 @@ private:
     };
 
     mutable std::recursive_mutex runtime_mutex_;   // Lock order 1: serializes store_/ue_runtime_ across GameThread & Worker
-    std::mutex event_mutex_;                       // Lock order 2 (leaf): WndProc key/UI event queue & fast hotkey table
+    mutable std::mutex event_mutex_;               // Lock order 2 (leaf): WndProc key/UI event queue & fast hotkey table
     FastGlobalKeyTable fast_global_keys_{};
     std::array<bool, 256> queued_key_down_{};
     std::vector<QueuedRawKeyEvent> pending_raw_keys_;
@@ -332,15 +352,27 @@ private:
     std::shared_ptr<const LiveMaterialInspectorSnapshot> cached_materials_snap_;
     std::shared_ptr<const ThirdPartyPakScanSnapshot> cached_third_party_snap_;
     std::shared_ptr<const PanelSnapshot> published_panel_snapshot_;
+    std::shared_ptr<const LiveMaterialInspectorSnapshot> published_materials_override_;
+    uint64_t published_materials_override_rev_ = 0;
+    uint64_t published_materials_override_ack_ = 0;
     uint64_t published_panel_revision_ = 0;
+    std::atomic<uint64_t> published_panel_rev_atomic_{0};
     uint64_t acked_ui_event_seq_ = 0;
     uint64_t last_anim_ui_refresh_ms_ = 0;
     UiFocusSnapshot ui_focus_snapshot_{};
     PanelSnapshot ui_thread_scratch_snapshot_;
+    bool ui_pending_opacity_commit_ = false;
+    float ui_pending_opacity_value_ = 0.88f;
+    std::string pending_import_status_msg_;
     std::unordered_map<std::string, CustomMeshProfileDraft> live_mesh_drafts_; // low asset_path -> editable draft
     std::unordered_map<std::string, std::string> dir_to_mod_id_;               // low mod_dir -> last valid mod_id (dir-keyed rollback!)
     std::mutex staged_reload_mu_;
     std::unique_ptr<StagedReloadBatch> staged_reload_;
+    std::mutex bg_io_mu_;
+    std::string pending_diag_dump_path_;
+    std::string pending_diag_dump_text_;
+    std::string bg_pak_scan_mods_dir_;
+    std::vector<DiscoveredPakArchiveInfo> staged_pak_scan_results_;
     mutable std::mutex self_cfg_stamp_mu_;
     std::pair<uint64_t, int64_t> self_cfg_stamp_{0, 0};
     uint64_t last_antifade_reassert_ms_ = 0;

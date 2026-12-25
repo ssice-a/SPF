@@ -205,7 +205,8 @@ void __fastcall SpfUe54ClassVTableHooker::HookedOnRegister(void* uobj) {
             break;
         }
     }
-    if (self->detaching_.load(std::memory_order_acquire) || !self->IsOnGameThreadFast()) {
+    if (self->detaching_.load(std::memory_order_acquire) || !self->IsOnGameThreadFast() ||
+        (self->bridge_ && self->bridge_->HasInternalPeDepth())) {
         if (orig) orig(uobj);
         return;
     }
@@ -225,7 +226,8 @@ void __fastcall SpfUe54ClassVTableHooker::HookedOnRegister(void* uobj) {
     }
     if (orig) orig(uobj);
 
-    if (g_lifecycle_hook_depth > 0 || !self->bridge_ || !self->ctx_ || self->detaching_.load(std::memory_order_acquire)) return;
+    if (g_lifecycle_hook_depth > 0 || !self->bridge_ || !self->ctx_ ||
+        self->bridge_->HasInternalPeDepth() || self->detaching_.load(std::memory_order_acquire)) return;
     try {
         const auto& prof = self->bridge_->Reflection().Profile();
         if (prof.skinned_mesh_asset == 0) return;
@@ -274,6 +276,7 @@ void __fastcall SpfUe54ClassVTableHooker::HookedOnUnregister(void* uobj) {
     }
 
     if (g_lifecycle_hook_depth == 0 && self->bridge_ && self->ctx_ &&
+        !self->bridge_->HasInternalPeDepth() &&
         !self->detaching_.load(std::memory_order_acquire) && self->IsOnGameThreadFast()) {
         try {
             // Lock-free ~3ns fast-skip for 99.9% of unregistering non-tracked city meshes BEFORE runtime_mutex!
@@ -317,7 +320,8 @@ void __fastcall SpfUe54ClassVTableHooker::HookedSetSkinnedAssetAndUpdate(void* u
             break;
         }
     }
-    if (self->detaching_.load(std::memory_order_acquire) || !self->IsOnGameThreadFast()) {
+    if (self->detaching_.load(std::memory_order_acquire) || !self->IsOnGameThreadFast() ||
+        (self->bridge_ && self->bridge_->HasInternalPeDepth())) {
         if (orig) orig(uobj, new_mesh, b_reinit_pose);
         return;
     }
@@ -332,7 +336,8 @@ void __fastcall SpfUe54ClassVTableHooker::HookedSetSkinnedAssetAndUpdate(void* u
     }
     if (orig) orig(uobj, new_mesh, b_reinit_pose);
 
-    if (g_lifecycle_hook_depth > 0 || !self->bridge_ || !self->ctx_ || self->detaching_.load(std::memory_order_acquire)) return;
+    if (g_lifecycle_hook_depth > 0 || !self->bridge_ || !self->ctx_ ||
+        self->bridge_->HasInternalPeDepth() || self->detaching_.load(std::memory_order_acquire)) return;
     try {
         if (!self->logged_first_set_skinned_.exchange(true, std::memory_order_relaxed)) {
             SpfLogger::Instance().Log(
@@ -386,7 +391,8 @@ void __fastcall SpfUe54ClassVTableHooker::HookedSetSkeletalMesh(void* uobj, void
             break;
         }
     }
-    if (self->detaching_.load(std::memory_order_acquire) || !self->IsOnGameThreadFast()) {
+    if (self->detaching_.load(std::memory_order_acquire) || !self->IsOnGameThreadFast() ||
+        (self->bridge_ && self->bridge_->HasInternalPeDepth())) {
         if (orig) orig(uobj, new_mesh, b_reinit_pose);
         return;
     }
@@ -402,7 +408,8 @@ void __fastcall SpfUe54ClassVTableHooker::HookedSetSkeletalMesh(void* uobj, void
 
     // If UE's SetSkeletalMesh already forwarded to SetSkinnedAssetAndUpdate (hooked above), skip the duplicate bind!
     if (g_lifecycle_bind_seq != seq_before) return;
-    if (g_lifecycle_hook_depth > 0 || !self->bridge_ || !self->ctx_ || self->detaching_.load(std::memory_order_acquire)) return;
+    if (g_lifecycle_hook_depth > 0 || !self->bridge_ || !self->ctx_ ||
+        self->bridge_->HasInternalPeDepth() || self->detaching_.load(std::memory_order_acquire)) return;
     try {
         if (!self->logged_first_set_skeletal_.exchange(true, std::memory_order_relaxed)) {
             SpfLogger::Instance().Log(
@@ -469,11 +476,15 @@ void SpfUe54ClassVTableHooker::HandleLifecycleMeshBind(void* obj, bool force_rea
         bridge_->EvictComponentCaches(ch);
     }
     if (force_reapply) {
-        // Debounce back-to-back SetSkeletalMesh + OnRegister within <50ms for the exact same component & asset.
+        // Debounce duplicate OnRegister within <50ms for the exact same component & asset ONLY if this
+        // component has ALREADY completed an OnRegister() before (so SetSkeletalMesh -> first OnRegister
+        // on a newly spawned/unregistered component is never dropped, while OnRegister -> SetSkinnedAsset
+        // -> redundant OnRegister(<50ms) still debounces!).
         constexpr uint64_t kDuplicateBindDebounceMs = 50u;
         if (auto it = tracked_comps_.find(ch); it != tracked_comps_.end()) {
             const bool just_bound_same =
                 allow_recent_debounce &&
+                it->second.has_registered &&
                 cur_asset != nullptr &&
                 it->second.last_skinned_asset == cur_asset &&
                 refl.ResolveWeak(it->second.comp_weak) == obj &&
@@ -494,6 +505,9 @@ void SpfUe54ClassVTableHooker::HandleLifecycleMeshBind(void* obj, bool force_rea
     void* after_tracked_asset = nullptr;
     if (auto it1 = tracked_comps_.find(ch); it1 != tracked_comps_.end()) {
         after_tracked_asset = it1->second.last_skinned_asset;
+        if (allow_recent_debounce) {
+            it1->second.has_registered = true;
+        }
     }
     // IMPORTANT: Check ONLY whether THIS component changed (NEVER global HasPendingPhysicsRetry()!),
     // otherwise unrelated props/weapons/VFX firing OnRegister would re-arm the 50ms timer infinitely!
@@ -562,6 +576,8 @@ bool SpfUe54ClassVTableHooker::HookObjectVTable(
     SpfUe54LiveBridge* bridge,
     LiveBridgeContext* ctx,
     bool is_mesh_fallback) {
+    std::lock_guard<std::mutex> plk(patch_mu_);
+    if (detaching_.load(std::memory_order_acquire)) return false;
     if (!uobj || !bridge || !ctx) return false;
     const auto& prof = bridge->Reflection().Profile();
     if (!IsReadable(uobj, prof.uobj_vtable + sizeof(void*))) return false;
@@ -652,6 +668,8 @@ bool SpfUe54ClassVTableHooker::HookLifecycleVTable(
     const Ue54DiscoveredCdos& cdos,
     SpfUe54LiveBridge* bridge,
     LiveBridgeContext* ctx) {
+    std::lock_guard<std::mutex> plk(patch_mu_);
+    if (detaching_.load(std::memory_order_acquire)) return false;
     if (!uobj || !bridge || !ctx) return false;
     if (cdos.vtable_on_register == UINT32_MAX &&
         cdos.vtable_on_unregister == UINT32_MAX &&
@@ -857,7 +875,7 @@ void SpfUe54ClassVTableHooker::DispatchHookedUFunctionExec(
                 // Only prune tracked_comps_ on PC/map change (ABA-safe weak handle comparison!).
                 if (context && self->bridge_->Reflection().ResolveWeak(self->last_ctx_pruned_pc_weak_) != context) {
                     self->last_ctx_pruned_pc_weak_ = self->bridge_->Reflection().MakeWeak(context);
-                    self->PruneDeadTrackedComponents(*self->bridge_, self->ctx_->ue_runtime);
+                    self->PruneDeadTrackedComponents(*self->bridge_, self->ctx_->ue_runtime, true);
                 }
                 // context IS the live APlayerController* firing ClientRestart/AcknowledgePossession/ClientSetViewTarget:
                 // feed it directly so QueryLiveGameContext resolves in O(1) (~10ns) with ZERO 488k GUObjectArray scan!
@@ -920,7 +938,7 @@ void SpfUe54ClassVTableHooker::DispatchHookedUFunctionExec(
     } else if (slot.kind == UFuncHookKind::MeshMatObserve) {
         if (!self->bridge_ || !self->ctx_ ||
             (!self->bridge_->HasSavedSlotMaterialForCompFast(context) &&
-             !(self->bridge_->HasAnyMorphCompatCompFast() && self->bridge_->IsTrackedComponentFast(context)))) {
+             !self->bridge_->HasMorphCompatForCompFast(context))) {
             if (slot.orig_func) slot.orig_func(context, stack, result);
             self->ufunc_fast_skips_.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -984,8 +1002,14 @@ void SpfUe54ClassVTableHooker::DispatchHookedUFunctionExec(
     }
 
     // Path B: Blueprint VM EX_FinalFunction / EX_VirtualFunction call (Code != nullptr — bypasses ProcessEvent!)
-    if (!self->bridge_ || !self->ctx_ || !self->HasScriptStepHook() || g_ufunc_exec_depth > 0) {
+    if (!self->bridge_ || !self->ctx_ || !self->HasScriptStepHook()) {
         if (slot.orig_func && !is_bfl_api) slot.orig_func(context, stack, result);
+        return;
+    }
+
+    const bool reentrant_call = (g_ufunc_exec_depth > 0);
+    if (reentrant_call && !is_bfl_api) {
+        if (slot.orig_func) slot.orig_func(context, stack, result);
         return;
     }
 
@@ -1014,7 +1038,7 @@ void SpfUe54ClassVTableHooker::DispatchHookedUFunctionExec(
         }
         spf_us += prep_timer.StopAndGetUs();
     }
-    if (!params_ptr || buf_size > 256u) {
+    if (!params_ptr || buf_size > 4096u) {
         if (slot.orig_func && !is_bfl_api) slot.orig_func(context, stack, result);
         return;
     }
@@ -1024,7 +1048,16 @@ void SpfUe54ClassVTableHooker::DispatchHookedUFunctionExec(
     {
         ScopedTlsDepth uf_guard(g_ufunc_exec_depth);
 
-        alignas(16) uint8_t params_buf[256]{};
+        alignas(16) uint8_t stack_buf[256]{};
+        std::vector<uint8_t> heap_buf;
+        uint8_t* params_buf = stack_buf;
+        size_t params_buf_cap = sizeof(stack_buf);
+        if (buf_size > sizeof(stack_buf)) {
+            heap_buf.assign(buf_size, 0u);
+            params_buf = heap_buf.data();
+            params_buf_cap = heap_buf.size();
+        }
+
         void* stack_obj = ReadField<void*>(stack, 0x18); // FFrame::Object
         for (const auto& p : params) {
             if (p.is_return_param) continue;
@@ -1037,41 +1070,61 @@ void SpfUe54ClassVTableHooker::DispatchHookedUFunctionExec(
                 self->CallStepFrame(stack, stack_obj, params_buf + p.offset);
             }
         }
-        // P_FINISH: consume EX_EndFunctionParms opcode byte
+        // P_FINISH: ALWAYS consume EX_EndFunctionParms opcode byte (critical for Blueprint VM integrity!)
         auto** code_slot = reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(stack) + 0x20);
         if (*code_slot) ++(*code_slot);
 
-        bool short_circuit = false;
-        {
-            ScopedHookNsTimer pre_timer(self->total_hook_ns_, &self->ufunc_exec_max_us_);
-            try {
-                short_circuit = self->bridge_->OnPreProcessEvent(context, slot.ufunc, params_buf, *self->ctx_);
-            } catch (const std::exception& e) {
-                LogHookExceptionThrottled("DispatchHookedUFunctionExec::PathB::Pre", e.what());
-                short_circuit = false;
-            } catch (...) {
-                LogHookExceptionThrottled("DispatchHookedUFunctionExec::PathB::Pre", nullptr);
-                short_circuit = false;
+        // Ensure any heap-allocated FString::Data stepped by FFrame::Step is released cleanly on exit.
+        const auto free_stepped_fstrings = [&]() {
+            auto fmem_realloc = self->bridge_->Reflection().Symbols().fmemory_realloc;
+            if (!fmem_realloc) return;
+            for (const auto& p : params) {
+                if (p.is_return_param) continue;
+                if (p.kind == ReflectedParamKind::String && p.offset + 16u <= params_buf_cap) {
+                    void* sdata = nullptr;
+                    std::memcpy(&sdata, params_buf + p.offset, sizeof(sdata));
+                    if (sdata) {
+                        fmem_realloc(sdata, 0, 0);
+                        std::memset(params_buf + p.offset, 0, 16u);
+                    }
+                }
             }
-            spf_us += pre_timer.StopAndGetUs();
-        }
-        if (!short_circuit && !is_bfl_api) {
-            // Keep UE engine execution OUTSIDE SPF hook timer!
-            self->bridge_->InvokeOriginalProcessEventDirect(context, slot.ufunc, params_buf);
-            ScopedHookNsTimer post_timer(self->total_hook_ns_, &self->ufunc_exec_max_us_);
-            try {
-                self->bridge_->OnPostProcessEvent(context, slot.ufunc, params_buf, *self->ctx_);
-            } catch (const std::exception& e) {
-                LogHookExceptionThrottled("DispatchHookedUFunctionExec::PathB::Post", e.what());
-            } catch (...) {
-                LogHookExceptionThrottled("DispatchHookedUFunctionExec::PathB::Post", nullptr);
+        };
+
+        if (!reentrant_call) {
+            bool short_circuit = false;
+            {
+                ScopedHookNsTimer pre_timer(self->total_hook_ns_, &self->ufunc_exec_max_us_);
+                try {
+                    short_circuit = self->bridge_->OnPreProcessEvent(context, slot.ufunc, params_buf, *self->ctx_);
+                } catch (const std::exception& e) {
+                    LogHookExceptionThrottled("DispatchHookedUFunctionExec::PathB::Pre", e.what());
+                    short_circuit = false;
+                } catch (...) {
+                    LogHookExceptionThrottled("DispatchHookedUFunctionExec::PathB::Pre", nullptr);
+                    short_circuit = false;
+                }
+                spf_us += pre_timer.StopAndGetUs();
             }
-            spf_us += post_timer.StopAndGetUs();
+            if (!short_circuit && !is_bfl_api) {
+                // Keep UE engine execution OUTSIDE SPF hook timer!
+                self->bridge_->InvokeOriginalProcessEventDirect(context, slot.ufunc, params_buf);
+                ScopedHookNsTimer post_timer(self->total_hook_ns_, &self->ufunc_exec_max_us_);
+                try {
+                    self->bridge_->OnPostProcessEvent(context, slot.ufunc, params_buf, *self->ctx_);
+                } catch (const std::exception& e) {
+                    LogHookExceptionThrottled("DispatchHookedUFunctionExec::PathB::Post", e.what());
+                } catch (...) {
+                    LogHookExceptionThrottled("DispatchHookedUFunctionExec::PathB::Post", nullptr);
+                }
+                spf_us += post_timer.StopAndGetUs();
+            }
+            if (result && ret_param && ret_param->element_size > 0 &&
+                ret_param->offset + static_cast<uint32_t>(ret_param->element_size) <= params_buf_cap) {
+                std::memcpy(result, params_buf + ret_param->offset, static_cast<size_t>(ret_param->element_size));
+            }
         }
-        if (result && ret_param && ret_param->element_size > 0 &&
-            ret_param->offset + static_cast<uint32_t>(ret_param->element_size) <= sizeof(params_buf)) {
-            std::memcpy(result, params_buf + ret_param->offset, static_cast<size_t>(ret_param->element_size));
-        }
+        free_stepped_fstrings();
     }
     if (spf_us >= 2000u) {
         const uint64_t cur_ms = GetTickCount64();
@@ -1087,6 +1140,8 @@ void SpfUe54ClassVTableHooker::DispatchHookedUFunctionExec(
 }
 
 bool SpfUe54ClassVTableHooker::HookUFunctionExec(void* ufunc, bool force_native_flag, UFuncHookKind kind) {
+    std::lock_guard<std::mutex> plk(patch_mu_);
+    if (detaching_.load(std::memory_order_acquire)) return false;
     if (!ufunc || !bridge_) return false;
     const auto& prof = bridge_->Reflection().Profile();
     if (!IsReadable(ufunc, prof.ufunc_native_ptr + sizeof(void*))) return false;
@@ -1414,12 +1469,13 @@ uintptr_t __fastcall SpfUe54ClassVTableHooker::DetourShowMaterialSection(
     bool overridden = false;
     try {
         // Lock-free ~1.5-18ns fast-skip for 99.9% of unmanaged combat/UI/NPC/enemy/prop ShowMaterialSection calls!
-        // Never acquires runtime_mutex, cache_mu_, or observes third-party/vanilla meshes!
+        // Even in Mode-2 (global material/physics rules active), FilterGameShowMaterialSection ONLY guards per-mod
+        // section targets, so non-mod NPCs skip lock-free via ShouldFastSkipNonModSectionAssetLockFree!
         if (!self->IsTrackedComponentFast(comp) && !self->bridge_->IsTrackedComponentFast(comp)) {
             const auto& prof = self->bridge_->Reflection().Profile();
             if (prof.skinned_mesh_asset != 0 && self->IsFastHotPtr(comp, prof.skinned_mesh_asset + sizeof(void*))) {
                 void* cur_asset = ReadField<void*>(comp, prof.skinned_mesh_asset);
-                if (!cur_asset || self->ShouldFastSkipAssetLockFree(cur_asset)) {
+                if (!cur_asset || self->ShouldFastSkipNonModSectionAssetLockFree(cur_asset)) {
                     self->show_section_fast_skips_.fetch_add(1, std::memory_order_relaxed);
                     return orig_fn(comp, raw_material_id, raw_section_index, raw_b_show, raw_lod_index);
                 }
@@ -1650,8 +1706,15 @@ bool SpfUe54ClassVTableHooker::TryLateCalibrateNativeShowHooks(
                                     : 0ULL),
                             resolved.diag.c_str());
                     } else {
-                        native_show_section_detour_.Uninstall();
-                        orig_native_show_section_.store(nullptr, std::memory_order_release);
+                        native_show_section_detour_.UnpatchTarget();
+                        for (int w = 0; w < 50 && in_flight_hooks_.load(std::memory_order_acquire) > 0; ++w) Sleep(1);
+                        if (in_flight_hooks_.load(std::memory_order_acquire) == 0) {
+                            orig_native_show_section_.store(nullptr, std::memory_order_release);
+                            Sleep(2);
+                            native_show_section_detour_.ReleaseTrampoline();
+                        } else {
+                            native_show_section_detour_.DetachAndLeak();
+                        }
                         native_show_section_failed_ = true;
                         SpfLogger::Instance().Log(
                             LogLevel::Warn, "UE54",
@@ -1728,8 +1791,15 @@ bool SpfUe54ClassVTableHooker::TryLateCalibrateNativeShowHooks(
                                     : 0ULL),
                             resolved.diag.c_str());
                     } else {
-                        native_show_all_detour_.Uninstall();
-                        orig_native_show_all_.store(nullptr, std::memory_order_release);
+                        native_show_all_detour_.UnpatchTarget();
+                        for (int w = 0; w < 50 && in_flight_hooks_.load(std::memory_order_acquire) > 0; ++w) Sleep(1);
+                        if (in_flight_hooks_.load(std::memory_order_acquire) == 0) {
+                            orig_native_show_all_.store(nullptr, std::memory_order_release);
+                            Sleep(2);
+                            native_show_all_detour_.ReleaseTrampoline();
+                        } else {
+                            native_show_all_detour_.DetachAndLeak();
+                        }
                         native_show_all_failed_ = true;
                         SpfLogger::Instance().Log(
                             LogLevel::Warn, "UE54",
@@ -1743,7 +1813,18 @@ bool SpfUe54ClassVTableHooker::TryLateCalibrateNativeShowHooks(
                         "Failed to install native C++ ShowAllMaterialSections detour at 0x%llX: %s",
                         static_cast<unsigned long long>(resolved.callee_addr), err.c_str());
                 }
+            } else {
+                native_show_all_failed_ = true;
+                SpfLogger::Instance().Log(
+                    LogLevel::Warn, "UE54",
+                    "Could not resolve native C++ callee from execShowAllMaterialSections (%s bytes=[%s])",
+                    resolved.diag.c_str(),
+                    FormatHexBytes(static_cast<const uint8_t*>(raw_exec), 48).c_str());
             }
+        } else if (!ufn || !raw_exec) {
+            // Only mark permanently failed when the UFunction itself does not exist; if raw_exec is merely
+            // on an un-decrypted page (!DefaultIsReadable), retry cleanly on the next tick!
+            native_show_all_failed_ = true;
         }
     }
 
@@ -1755,7 +1836,10 @@ bool SpfUe54ClassVTableHooker::TryLateCalibrateDeferredHooks(
     SpfUe54LiveBridge& bridge,
     LiveBridgeContext* ctx) {
     if (!ctx) return false;
-    if (HasFullLifecycleHooks() && HasScriptStepHook()) return false;
+    const bool need_set_skinned = (active_cdos_.vtable_set_skinned_asset_and_update == UINT32_MAX);
+    const bool need_set_skeletal = (active_cdos_.vtable_set_skeletal_mesh == UINT32_MAX &&
+                                    active_cdos_.vtable_set_skinned_asset_and_update != UINT32_MAX);
+    if (!need_set_skinned && !need_set_skeletal && HasFullLifecycleHooks() && HasScriptStepHook()) return false;
 
     const uint64_t now_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1770,7 +1854,7 @@ bool SpfUe54ClassVTableHooker::TryLateCalibrateDeferredHooks(
     const auto& prof = refl.Profile();
     bool upgraded = false;
 
-    if (active_cdos_.vtable_set_skinned_asset_and_update == UINT32_MAX &&
+    if ((need_set_skinned || need_set_skeletal) &&
         active_cdos_.skinned_mesh_cdo && active_cdos_.skeletal_mesh_cdo) {
         void** vt_skinned = ReadField<void**>(active_cdos_.skinned_mesh_cdo, prof.uobj_vtable);
         void** vt_skeletal = ReadField<void**>(active_cdos_.skeletal_mesh_cdo, prof.uobj_vtable);
@@ -1789,16 +1873,28 @@ bool SpfUe54ClassVTableHooker::TryLateCalibrateDeferredHooks(
                 return f1 && f2 && f1 != f2 && DefaultIsReadable(f1, 4) && DefaultIsReadable(f2, 4) &&
                        !is_empty_ret(f1) && !is_empty_ret(f2);
             };
-            uint32_t s_idx = DecodeVCallSlotFromUFunc(
-                refl, active_cdos_.skinned_mesh_cdo, "SetSkinnedAssetAndUpdate", 60u, 520u, valid_slot, default_read);
+            uint32_t s_idx = active_cdos_.vtable_set_skinned_asset_and_update;
             if (s_idx == UINT32_MAX) {
                 s_idx = DecodeVCallSlotFromUFunc(
-                    refl, active_cdos_.skeletal_mesh_cdo, "SetSkinnedAssetAndUpdate", 60u, 520u, valid_slot, default_read);
+                    refl, active_cdos_.skinned_mesh_cdo, "SetSkinnedAssetAndUpdate", 60u, 520u, valid_slot, default_read);
+                if (s_idx == UINT32_MAX) {
+                    s_idx = DecodeVCallSlotFromUFunc(
+                        refl, active_cdos_.skeletal_mesh_cdo, "SetSkinnedAssetAndUpdate", 60u, 520u, valid_slot, default_read);
+                }
             }
-            if (s_idx != UINT32_MAX) {
-                active_cdos_.vtable_set_skinned_asset_and_update = s_idx;
-                uint32_t sk_idx = (s_idx > 60u && valid_slot(s_idx - 1u)) ? (s_idx - 1u) : UINT32_MAX;
-                active_cdos_.vtable_set_skeletal_mesh = sk_idx;
+            const bool newly_found_skinned = (need_set_skinned && s_idx != UINT32_MAX);
+            uint32_t sk_idx = active_cdos_.vtable_set_skeletal_mesh;
+            if (s_idx != UINT32_MAX && sk_idx == UINT32_MAX) {
+                sk_idx = DecodeSetSkeletalMeshSlot(
+                    refl, active_cdos_.skeletal_mesh_cdo, vt_skinned, vt_skeletal, s_idx, valid_slot, default_read);
+                if (sk_idx == s_idx) sk_idx = UINT32_MAX;
+            }
+            const bool newly_found_skeletal = (active_cdos_.vtable_set_skeletal_mesh == UINT32_MAX && sk_idx != UINT32_MAX);
+            if (newly_found_skinned || newly_found_skeletal) {
+                std::lock_guard<std::mutex> plk(patch_mu_);
+                if (detaching_.load(std::memory_order_acquire)) return false;
+                if (newly_found_skinned) active_cdos_.vtable_set_skinned_asset_and_update = s_idx;
+                if (newly_found_skeletal) active_cdos_.vtable_set_skeletal_mesh = sk_idx;
 
                 const size_t n = lifecycle_hooked_count_.load(std::memory_order_acquire);
                 size_t patched_skinned = 0;
@@ -1933,68 +2029,73 @@ bool SpfUe54ClassVTableHooker::EnsureBflSpfApiHooked(SpfUe54LiveBridge& bridge) 
 }
 
 void SpfUe54ClassVTableHooker::UninstallAll() {
-    // 1) Signal detaching & unpatch ALL live entrypoints FIRST while trampolines & slot tables stay valid!
+    // 1) Signal detaching & unpatch ALL live entrypoints under patch_mu_ FIRST while trampolines stay valid!
     //    Caller MUST NOT hold runtime_mutex_ here so in-flight GameThread hooks finish cleanly without AB-BA stall.
-    detaching_.store(true, std::memory_order_release);
-    has_full_lifecycle_hooks_.store(false, std::memory_order_release);
-    native_show_section_verified_.store(false, std::memory_order_release);
-    native_show_all_verified_.store(false, std::memory_order_release);
-    native_show_section_detour_.UnpatchTarget();
-    native_show_all_detour_.UnpatchTarget();
-    native_show_section_failed_ = false;
-    native_show_all_failed_ = false;
-    if (bridge_) {
-        bridge_->SetDirectNativeShowSectionFn(nullptr);
-        bridge_->SetNativeShowDetoursActive(false, false);
-    }
-    discovered_exec_helpers_.clear();
+    size_t un = 0;
+    size_t ln = 0;
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> plk(patch_mu_);
+        detaching_.store(true, std::memory_order_release);
+        has_full_lifecycle_hooks_.store(false, std::memory_order_release);
+        native_show_section_verified_.store(false, std::memory_order_release);
+        native_show_all_verified_.store(false, std::memory_order_release);
+        native_show_section_detour_.UnpatchTarget();
+        native_show_all_detour_.UnpatchTarget();
+        native_show_section_failed_ = false;
+        native_show_all_failed_ = false;
+        if (bridge_) {
+            bridge_->SetDirectNativeShowSectionFn(nullptr);
+            bridge_->SetNativeShowDetoursActive(false, false);
+        }
+        discovered_exec_helpers_.clear();
 
-    const size_t un = ufunc_hooked_count_.load(std::memory_order_acquire);
-    const uint32_t ufunc_native_off = bridge_ ? bridge_->Reflection().Profile().ufunc_native_ptr : 0xD8u;
-    const uint32_t ufunc_flags_off = bridge_ ? bridge_->Reflection().Profile().ufunc_flags : 0xB0u;
-    for (size_t i = 0; i < un; ++i) {
-        auto& us = ufunc_slots_[i];
-        if (us.ufunc) {
-            // GC-safe weak verification: never write into a freed/unloaded Blueprint BFL_SpfApi UFunction*!
-            const bool alive = !bridge_ || us.ufunc_weak.object_index < 0 ||
-                               (bridge_->Reflection().ResolveWeak(us.ufunc_weak) == us.ufunc);
-            if (alive) {
-                ue54_internal::InvokeWithSeh([&]() {
-                    if (us.orig_func) {
-                        auto* func_slot = reinterpret_cast<void* volatile*>(static_cast<uint8_t*>(us.ufunc) + ufunc_native_off);
-                        InterlockedExchangePointer(func_slot, reinterpret_cast<void*>(us.orig_func));
-                    }
-                    if (us.modified_flags) {
-                        auto* flags_ptr = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(us.ufunc) + ufunc_flags_off);
-                        *flags_ptr = us.orig_flags;
-                    }
-                });
+        un = ufunc_hooked_count_.load(std::memory_order_acquire);
+        const uint32_t ufunc_native_off = bridge_ ? bridge_->Reflection().Profile().ufunc_native_ptr : 0xD8u;
+        const uint32_t ufunc_flags_off = bridge_ ? bridge_->Reflection().Profile().ufunc_flags : 0xB0u;
+        for (size_t i = 0; i < un; ++i) {
+            auto& us = ufunc_slots_[i];
+            if (us.ufunc) {
+                const bool alive = !bridge_ || us.ufunc_weak.object_index < 0 ||
+                                   (bridge_->Reflection().ResolveWeak(us.ufunc_weak) == us.ufunc);
+                if (alive) {
+                    ue54_internal::InvokeWithSeh([&]() {
+                        if (us.orig_func) {
+                            auto* func_slot = reinterpret_cast<void* volatile*>(static_cast<uint8_t*>(us.ufunc) + ufunc_native_off);
+                            InterlockedExchangePointer(func_slot, reinterpret_cast<void*>(us.orig_func));
+                        }
+                        if (us.modified_flags) {
+                            auto* flags_ptr = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(us.ufunc) + ufunc_flags_off);
+                            *flags_ptr = us.orig_flags;
+                        }
+                    });
+                }
             }
         }
-    }
-    const size_t ln = lifecycle_hooked_count_.load(std::memory_order_acquire);
-    for (size_t i = 0; i < ln; ++i) {
-        auto& ls = lifecycle_slots_[i];
-        if (ls.vtable) {
-            if (ls.orig_on_register && ls.on_register_idx != UINT32_MAX) {
-                PatchSlot(ls.vtable, ls.on_register_idx, reinterpret_cast<void*>(ls.orig_on_register), nullptr);
-            }
-            if (ls.orig_on_unregister && ls.on_unregister_idx != UINT32_MAX) {
-                PatchSlot(ls.vtable, ls.on_unregister_idx, reinterpret_cast<void*>(ls.orig_on_unregister), nullptr);
-            }
-            if (ls.orig_set_skinned && ls.set_skinned_idx != UINT32_MAX) {
-                PatchSlot(ls.vtable, ls.set_skinned_idx, reinterpret_cast<void*>(ls.orig_set_skinned), nullptr);
-            }
-            if (ls.orig_set_skeletal && ls.set_skeletal_idx != UINT32_MAX) {
-                PatchSlot(ls.vtable, ls.set_skeletal_idx, reinterpret_cast<void*>(ls.orig_set_skeletal), nullptr);
+        ln = lifecycle_hooked_count_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < ln; ++i) {
+            auto& ls = lifecycle_slots_[i];
+            if (ls.vtable) {
+                if (ls.orig_on_register && ls.on_register_idx != UINT32_MAX) {
+                    PatchSlot(ls.vtable, ls.on_register_idx, reinterpret_cast<void*>(ls.orig_on_register), nullptr);
+                }
+                if (ls.orig_on_unregister && ls.on_unregister_idx != UINT32_MAX) {
+                    PatchSlot(ls.vtable, ls.on_unregister_idx, reinterpret_cast<void*>(ls.orig_on_unregister), nullptr);
+                }
+                if (ls.orig_set_skinned && ls.set_skinned_idx != UINT32_MAX) {
+                    PatchSlot(ls.vtable, ls.set_skinned_idx, reinterpret_cast<void*>(ls.orig_set_skinned), nullptr);
+                }
+                if (ls.orig_set_skeletal && ls.set_skeletal_idx != UINT32_MAX) {
+                    PatchSlot(ls.vtable, ls.set_skeletal_idx, reinterpret_cast<void*>(ls.orig_set_skeletal), nullptr);
+                }
             }
         }
-    }
-    const size_t n = hooked_count_.load(std::memory_order_acquire);
-    for (size_t i = 0; i < n; ++i) {
-        if (!slots_[i].retired && slots_[i].vtable && slots_[i].original_pe) {
-            PatchSlot(slots_[i].vtable, slots_[i].index, reinterpret_cast<void*>(slots_[i].original_pe), nullptr);
-            slots_[i].retired = true;
+        n = hooked_count_.load(std::memory_order_acquire);
+        for (size_t i = 0; i < n; ++i) {
+            if (!slots_[i].retired && slots_[i].vtable && slots_[i].original_pe) {
+                PatchSlot(slots_[i].vtable, slots_[i].index, reinterpret_cast<void*>(slots_[i].original_pe), nullptr);
+                slots_[i].retired = true;
+            }
         }
     }
 
@@ -2006,6 +2107,7 @@ void SpfUe54ClassVTableHooker::UninstallAll() {
 
     // 3) Free trampoline slabs & clear slot tables ONLY when completely drained (prevents trampoline UAF!).
     if (drained) {
+        Sleep(10); // Post-unpatch grace period so any thread exiting relay/trampoline finishes cleanly.
         orig_native_show_section_.store(nullptr, std::memory_order_release);
         orig_native_show_all_.store(nullptr, std::memory_order_release);
         native_show_section_detour_.ReleaseTrampoline();
@@ -2021,16 +2123,17 @@ void SpfUe54ClassVTableHooker::UninstallAll() {
         bridge_ = nullptr;
         ctx_ = nullptr;
     } else {
+        // Abandon trampoline ownership so ~X64Detour() NEVER calls VirtualFree on active executable code!
+        native_show_section_detour_.DetachAndLeak();
+        native_show_all_detour_.DetachAndLeak();
         SpfLogger::Instance().Log(
             LogLevel::Warn, "UE54",
-            "UninstallAll: %u hook(s) still in flight after 200ms drain; retaining trampolines safely",
+            "UninstallAll: %u hook(s) still in flight after 200ms drain; leaked trampolines safely",
             in_flight_hooks_.load(std::memory_order_acquire));
     }
     active_cdos_ = {};
     last_late_calib_ms_ = 0;
     last_native_calib_ms_ = 0;
-    last_view_notify_ms_ = 0;
-    last_view_notify_pc_weak_ = {};
     last_ctx_pruned_pc_weak_ = {};
     bfl_spf_api_hooked_ = false;
     last_bfl_scan_gobjects_count_ = -1;
@@ -2096,7 +2199,8 @@ void SpfUe54ClassVTableHooker::RebuildTrackedBloom() {
 void SpfUe54ClassVTableHooker::RebuildModTargetWhitelist(const SpfStateStore& store, const SpfUeRuntime& runtime) {
     const bool has_global_mats = store.HasGlobalMaterialRules() && !runtime.MaterialModsOnly();
     const bool has_global_attach = store.HasGlobalAttachments();
-    const bool has_global_phys = store.HasPhysicsRules();
+    // Only GLOBAL-scope physics rules require Mode 2; mod-scoped physics stays in ultra-fast Mode 1!
+    const bool has_global_phys = store.HasGlobalPhysicsRules();
     const uint64_t cur_gen = store.Generation();
     const uint8_t cur_flags = static_cast<uint8_t>(
         (has_global_mats ? 1u : 0u) |
@@ -2251,7 +2355,7 @@ bool SpfUe54ClassVTableHooker::IsNonCharacterShortNameFast(std::string_view low,
     auto starts = [&](std::string_view p) { return low.size() >= p.size() && low.substr(0, p.size()) == p; };
     auto has = [&](std::string_view s) { return low.find(s) != std::string_view::npos; };
     if (starts("wp_") || starts("sm_") || starts("fx_") || starts("vfx_") ||
-        starts("prop_") || starts("env_") || starts("door_") || starts("cine_") ||
+        starts("prop_") || starts("env_") || starts("door_") ||
         has("sk_wp_") || has("weapon") || has("niagara") || has("foliage") ||
         has("projectile") || has("bullet") || has("decal")) {
         return true;
@@ -2291,6 +2395,31 @@ bool SpfUe54ClassVTableHooker::ProbePhysicsWhitelistHashLockFree(uint64_t h) con
         idx = (idx + 1u) & mask;
     }
     return false;
+}
+
+bool SpfUe54ClassVTableHooker::ShouldFastSkipNonModSectionAssetLockFree(const void* asset) const {
+    if (!asset || !bridge_) return false;
+    const uint64_t ep = whitelist_epoch_.load(std::memory_order_acquire);
+    const uint8_t wl_mode = mod_whitelist_active_.load(std::memory_order_acquire);
+    if (wl_mode == 1u) {
+        return ShouldFastSkipAssetLockFree(asset);
+    }
+    if (wl_mode == 2u) {
+        if (ctx_ && ctx_->store.Generation() != whitelist_store_gen_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const auto& refl = bridge_->Reflection();
+        const auto& prof = refl.Profile();
+        if (!IsFastHotPtr(asset, prof.uobj_name + sizeof(UeFName))) return false;
+        const UeFName live_fn = ReadField<UeFName>(asset, prof.uobj_name);
+        if (live_fn.comparison_index <= 0) return false;
+        uint64_t h = 0;
+        if (!refl.HashFNameLowerZeroAlloc(live_fn, h)) return false;
+        const bool in_mod_wl = ProbeModWhitelistHashLockFree(h);
+        if (whitelist_epoch_.load(std::memory_order_acquire) != ep) return false;
+        return !in_mod_wl;
+    }
+    return ShouldFastSkipAssetLockFree(asset);
 }
 
 bool SpfUe54ClassVTableHooker::ShouldFastSkipAssetLockFree(const void* asset) const {
@@ -2664,7 +2793,7 @@ bool SpfUe54ClassVTableHooker::InspectCandidateComponent(
 
     const bool managed = cached_info->matches_mod;
     const bool global_candidate = cached_info->matches_global_target &&
-        (store.HasPhysicsRules() || store.HasGlobalAttachments() ||
+        (store.HasGlobalPhysicsRules() || store.HasGlobalAttachments() ||
          (store.HasGlobalMaterialRules() && !runtime.MaterialModsOnly()));
     if (managed || global_candidate) {
         void* player_pawn = bridge.GetCachedPlayerPawn();
@@ -2679,11 +2808,11 @@ bool SpfUe54ClassVTableHooker::InspectCandidateComponent(
             outer_name, comp_weak.object_index, comp_weak.serial_number);
         if (bound) {
             inspector_snapshot_comps_.erase(ch);
-            bool needs_anim_pp = store.HasPhysicsRules();
+            bool needs_anim_pp = store.HasGlobalPhysicsRules();
             if (!needs_anim_pp && managed) {
                 const auto mprogs = store.MatchMesh(full_path, short_name);
                 for (const auto* mp : mprogs) {
-                    if (mp && (!mp->physics_layers.empty() || !mp->anim_vars.empty())) {
+                    if (mp && (!mp->physics_layers.empty() || !mp->anim_vars.empty() || !mp->physics_profiles.empty())) {
                         needs_anim_pp = true;
                         break;
                     }
@@ -2692,7 +2821,8 @@ bool SpfUe54ClassVTableHooker::InspectCandidateComponent(
             const auto prev_it = tracked_comps_.find(ch);
             const bool prev_existed = (prev_it != tracked_comps_.end());
             const bool prev_needs_anim_pp = prev_existed && prev_it->second.needs_anim_pp_observe;
-            tracked_comps_[ch] = {comp_weak, asset, full_path, short_name, now_ms, needs_anim_pp};
+            const bool prev_has_registered = prev_existed && prev_it->second.has_registered;
+            tracked_comps_[ch] = {comp_weak, asset, full_path, short_name, now_ms, needs_anim_pp, prev_has_registered};
             if (prev_existed && prev_needs_anim_pp != needs_anim_pp) {
                 RebuildTrackedBloom();
             } else if (!prev_existed) {
@@ -2719,6 +2849,8 @@ bool SpfUe54ClassVTableHooker::InspectCandidateComponent(
                     static_cast<int>(src), is_pawn ? 1 : 0, lods, tracked_comps_.size());
                 return true;
             }
+        } else if (!managed) {
+            RecordNegativeAssetLocked(asset, refl);
         }
     } else {
         if (tracked_comps_.erase(ch) > 0) {
@@ -2942,7 +3074,8 @@ size_t SpfUe54ClassVTableHooker::TickLiveComponentDiscovery(
 
 size_t SpfUe54ClassVTableHooker::PruneDeadTrackedComponents(
     SpfUe54LiveBridge& bridge,
-    SpfUeRuntime& runtime) {
+    SpfUeRuntime& runtime,
+    bool in_ue_hook) {
     const auto& refl = bridge.Reflection();
     size_t pruned = 0;
     bool tracked_pruned = false;
@@ -2951,7 +3084,7 @@ size_t SpfUe54ClassVTableHooker::PruneDeadTrackedComponents(
             const UeComponentHandle ch = it->first;
             it = tracked_comps_.erase(it);
             tracked_pruned = true;
-            runtime.OnComponentUnregistered(ch);
+            runtime.OnComponentUnregistered(ch, in_ue_hook);
             bridge.EvictComponentCaches(ch);
             ++pruned;
         } else {
@@ -2960,7 +3093,9 @@ size_t SpfUe54ClassVTableHooker::PruneDeadTrackedComponents(
     }
     for (auto it = inspector_snapshot_comps_.begin(); it != inspector_snapshot_comps_.end(); ) {
         if (!refl.ResolveWeak(it->second.comp_weak)) {
+            const UeComponentHandle ch = it->first;
             it = inspector_snapshot_comps_.erase(it);
+            bridge.EvictComponentCaches(ch);
         } else {
             ++it;
         }

@@ -11,9 +11,12 @@ namespace spf {
 namespace {
 
 std::atomic<SpfWin32InputHook*> g_active_input_hook{nullptr};
+// Global in-flight counter protecting host/self dereference ONLY (never held across CallWindowProcW!).
+std::atomic<uint32_t> g_in_flight_host_access{0};
 // Preserved across Detach() when another overlay (ReShade/Steam/RTSS/Discord) subclassed on top of SPF:
-// ensures SubclassWndProc ALWAYS forwards to UE's real WndProc rather than severing game input via DefWindowProcW!
+// ensures SubclassWndProc ALWAYS forwards to UE's real WndProc AND prevents recursive re-subclassing on re-attach!
 std::atomic<WNDPROC> g_passthrough_orig_wndproc{nullptr};
+std::atomic<HWND> g_chained_hwnd{nullptr};
 
 } // namespace
 
@@ -40,6 +43,8 @@ bool SpfWin32InputHook::AttachToWindow(HWND hwnd, SpfRuntimeHost* host) {
     pump_posted_.store(false, std::memory_order_release);
     in_game_tick_.store(false, std::memory_order_release);
     pointer_capture_mask_.store(0u, std::memory_order_release);
+    swallowed_button_down_mask_.store(0u, std::memory_order_release);
+    for (auto& s : swallowed_vk_down_) s.store(0u, std::memory_order_relaxed);
     wheel_accum_.store(0, std::memory_order_release);
     has_prev_mouse_ = false;
 
@@ -50,20 +55,36 @@ bool SpfWin32InputHook::AttachToWindow(HWND hwnd, SpfRuntimeHost* host) {
     last_qpc_ = static_cast<uint64_t>(now.QuadPart);
     last_tick_qpc_.store(0u, std::memory_order_release);
 
-    g_active_input_hook.store(this, std::memory_order_release);
+    // If SubclassWndProc is already chained on this HWND (e.g. a downstream overlay prevented removal
+    // during an earlier Detach()), reuse the existing slot WITHOUT calling SetWindowLongPtrW again
+    // (avoids recursive SubclassWndProc -> SubclassWndProc stack overflow!).
+    const HWND prev_chained = g_chained_hwnd.load(std::memory_order_acquire);
+    const WNDPROC saved_orig = g_passthrough_orig_wndproc.load(std::memory_order_acquire);
+    if (prev_chained == hwnd && saved_orig != nullptr && saved_orig != &SpfWin32InputHook::SubclassWndProc) {
+        orig_wndproc_.store(saved_orig, std::memory_order_release);
+        g_active_input_hook.store(this, std::memory_order_release);
+    } else {
+        g_active_input_hook.store(this, std::memory_order_release);
 
-    WNDPROC prev_proc = reinterpret_cast<WNDPROC>(
-        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&SpfWin32InputHook::SubclassWndProc)));
-    if (!prev_proc) {
-        SpfWin32InputHook* exp = this;
-        g_active_input_hook.compare_exchange_strong(exp, nullptr, std::memory_order_acq_rel);
-        hwnd_.store(nullptr, std::memory_order_release);
-        host_.store(nullptr, std::memory_order_release);
-        return false;
-    }
-    orig_wndproc_.store(prev_proc, std::memory_order_release);
-    if (prev_proc != &SpfWin32InputHook::SubclassWndProc) {
-        g_passthrough_orig_wndproc.store(prev_proc, std::memory_order_release);
+        WNDPROC prev_proc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&SpfWin32InputHook::SubclassWndProc)));
+        if (!prev_proc || prev_proc == &SpfWin32InputHook::SubclassWndProc) {
+            if (prev_proc == &SpfWin32InputHook::SubclassWndProc && saved_orig != nullptr &&
+                saved_orig != &SpfWin32InputHook::SubclassWndProc) {
+                orig_wndproc_.store(saved_orig, std::memory_order_release);
+                g_chained_hwnd.store(hwnd, std::memory_order_release);
+            } else {
+                SpfWin32InputHook* exp = this;
+                g_active_input_hook.compare_exchange_strong(exp, nullptr, std::memory_order_acq_rel);
+                hwnd_.store(nullptr, std::memory_order_release);
+                host_.store(nullptr, std::memory_order_release);
+                return false;
+            }
+        } else {
+            orig_wndproc_.store(prev_proc, std::memory_order_release);
+            g_passthrough_orig_wndproc.store(prev_proc, std::memory_order_release);
+            g_chained_hwnd.store(hwnd, std::memory_order_release);
+        }
     }
 
     const HWND fg = GetForegroundWindow();
@@ -120,6 +141,12 @@ void SpfWin32InputHook::Detach() {
     detaching_.store(true, std::memory_order_release);
     pump_posted_.store(false, std::memory_order_release);
     last_tick_qpc_.store(0u, std::memory_order_release);
+    pointer_capture_mask_.store(0u, std::memory_order_release);
+    swallowed_button_down_mask_.store(0u, std::memory_order_release);
+    for (auto& s : swallowed_vk_down_) s.store(0u, std::memory_order_relaxed);
+    // Clear global active hook BEFORE draining so NO new SubclassWndProc entry can touch `this`!
+    SpfWin32InputHook* exp = this;
+    g_active_input_hook.compare_exchange_strong(exp, nullptr, std::memory_order_acq_rel);
     if (IsWindow(hwnd)) {
         // Only restore GWLP_WNDPROC if we are still the top-most subclasser; otherwise leave chain intact
         // so downstream overlays/plugins (ReShade/Steam/RTSS/Discord) are not orphaned — SubclassWndProc
@@ -127,41 +154,75 @@ void SpfWin32InputHook::Detach() {
         const LONG_PTR cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if (cur_proc == reinterpret_cast<LONG_PTR>(&SubclassWndProc)) {
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
+            HWND ch_exp = hwnd;
+            g_chained_hwnd.compare_exchange_strong(ch_exp, nullptr, std::memory_order_acq_rel);
         }
     }
-    for (int i = 0; i < 200 && in_flight_wndproc_.load(std::memory_order_acquire) > 0; ++i) {
+    // Wait for any in-flight host accesses (never held across CallWindowProcW, so cannot deadlock on modal loops).
+    for (int i = 0; i < 400 && (g_in_flight_host_access.load(std::memory_order_acquire) > 0 ||
+                                in_flight_wndproc_.load(std::memory_order_acquire) > 0); ++i) {
         Sleep(1);
     }
-    SpfWin32InputHook* exp = this;
-    g_active_input_hook.compare_exchange_strong(exp, nullptr, std::memory_order_acq_rel);
     hwnd_.store(nullptr, std::memory_order_release);
     orig_wndproc_.store(nullptr, std::memory_order_release);
     host_.store(nullptr, std::memory_order_release);
 }
 
 LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    WNDPROC orig = g_passthrough_orig_wndproc.load(std::memory_order_acquire);
+    struct GlobalAccessGuard {
+        bool active = false;
+        void Enter() noexcept {
+            g_in_flight_host_access.fetch_add(1u, std::memory_order_acq_rel);
+            active = true;
+        }
+        void Leave() noexcept {
+            if (active) {
+                g_in_flight_host_access.fetch_sub(1u, std::memory_order_acq_rel);
+                active = false;
+            }
+        }
+        ~GlobalAccessGuard() noexcept { Leave(); }
+    } global_guard;
+    global_guard.Enter();
+
     SpfWin32InputHook* self = g_active_input_hook.load(std::memory_order_acquire);
-    WNDPROC orig = self ? self->orig_wndproc_.load(std::memory_order_acquire) : nullptr;
-    if (!orig) orig = g_passthrough_orig_wndproc.load(std::memory_order_acquire);
+    if (self) {
+        WNDPROC self_orig = self->orig_wndproc_.load(std::memory_order_acquire);
+        if (self_orig && self_orig != &SubclassWndProc) orig = self_orig;
+    }
     if (!orig || orig == &SubclassWndProc) {
+        global_guard.Leave();
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     if (!self || self->detaching_.load(std::memory_order_acquire)) {
+        global_guard.Leave();
         return CallWindowProcW(orig, hwnd, msg, wp, lp);
     }
     SpfRuntimeHost* host_ptr = self->host_.load(std::memory_order_acquire);
     if (!host_ptr) {
+        global_guard.Leave();
         return CallWindowProcW(orig, hwnd, msg, wp, lp);
     }
     struct InFlightGuard {
-        std::atomic<uint32_t>& counter;
-        explicit InFlightGuard(std::atomic<uint32_t>& c) noexcept : counter(c) {
-            counter.fetch_add(1u, std::memory_order_acq_rel);
+        std::atomic<uint32_t>* counter = nullptr;
+        void Enter(std::atomic<uint32_t>& c) noexcept {
+            counter = &c;
+            counter->fetch_add(1u, std::memory_order_acq_rel);
         }
-        ~InFlightGuard() noexcept { counter.fetch_sub(1u, std::memory_order_acq_rel); }
-    } guard(self->in_flight_wndproc_);
+        void Leave() noexcept {
+            if (counter) {
+                counter->fetch_sub(1u, std::memory_order_acq_rel);
+                counter = nullptr;
+            }
+        }
+        ~InFlightGuard() noexcept { Leave(); }
+    } guard;
+    guard.Enter(self->in_flight_wndproc_);
     host_ptr = self->host_.load(std::memory_order_acquire);
     if (self->detaching_.load(std::memory_order_acquire) || !host_ptr) {
+        guard.Leave();
+        global_guard.Leave();
         return CallWindowProcW(orig, hwnd, msg, wp, lp);
     }
 
@@ -250,9 +311,17 @@ LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM 
                 RAWINPUTHEADER h{};
                 UINT size = sizeof(h);
                 if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_HEADER, &h, &size, sizeof(h)) == sizeof(h)
-                    && h.dwType == RIM_TYPEMOUSE) return DefWindowProcW(hwnd, msg, wp, lp);
+                    && h.dwType == RIM_TYPEMOUSE) {
+                    guard.Leave();
+                    global_guard.Leave();
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
             }
             if (msg == WM_MOUSEMOVE) return 0;
+            if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
+                if (GetCapture() == hwnd) ReleaseCapture();
+                ClipCursor(nullptr);
+            }
         }
         if (msg == WM_SIZE) {
             // Instantly notify overlay UI thread on game minimize/restore (0 IsIconic polling!)
@@ -261,13 +330,22 @@ LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM 
             }
         } else if (msg == WM_SETFOCUS) {
             host.InputRouter().SetWindowFocused(true);
+            if (host.Panel().IsOpen()) host.OverlayWindow().Wake();
         } else if (msg == WM_KILLFOCUS) {
             host.InputRouter().SetWindowFocused(false);
             self->pointer_capture_mask_.store(0u, std::memory_order_release);
+            self->swallowed_button_down_mask_.store(0u, std::memory_order_release);
+            for (auto& s : self->swallowed_vk_down_) s.store(0u, std::memory_order_relaxed);
+            if (host.Panel().IsOpen()) host.OverlayWindow().Wake();
         } else if (msg == WM_ACTIVATE) {
             const bool active = LOWORD(wp) != WA_INACTIVE;
             host.InputRouter().SetWindowFocused(active);
-            if (!active) self->pointer_capture_mask_.store(0u, std::memory_order_release);
+            if (!active) {
+                self->pointer_capture_mask_.store(0u, std::memory_order_release);
+                self->swallowed_button_down_mask_.store(0u, std::memory_order_release);
+                for (auto& s : self->swallowed_vk_down_) s.store(0u, std::memory_order_relaxed);
+            }
+            if (host.Panel().IsOpen()) host.OverlayWindow().Wake();
         } else if (msg == WM_MOUSEMOVE && self->pointer_tracking_enabled_.load(std::memory_order_acquire)) {
             // Pure mouse-event-driven hover hit-testing: skip completely when cursor is hidden (combat camera mode)!
             if (!self->pointer_dragging_.load(std::memory_order_relaxed) &&
@@ -275,6 +353,8 @@ LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM 
                 CURSORINFO ci{};
                 ci.cbSize = sizeof(CURSORINFO);
                 if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0) {
+                    guard.Leave();
+                    global_guard.Leave();
                     return CallWindowProcW(orig, hwnd, msg, wp, lp);
                 }
             }
@@ -288,23 +368,60 @@ LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM 
         } else if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_RBUTTONDOWN ||
                     msg == WM_RBUTTONUP || msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) &&
                    self->pointer_tracking_enabled_.load(std::memory_order_acquire)) {
+            const bool is_down = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN);
+            const uint8_t bit = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) ? 1u
+                                : ((msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) ? 2u : 4u);
             const uint8_t cap = self->pointer_capture_mask_.load(std::memory_order_acquire);
-            const bool match_l = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) && ((cap & 1u) != 0);
-            const bool match_r = (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) && ((cap & 2u) != 0);
-            const bool match_m = (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) && ((cap & 4u) != 0);
             self->RequestGameThreadPump();
-            if (match_l || match_r || match_m) {
-                return 0; // Swallow button click while hovering/dragging a capture [Interact*] zone!
+            if (is_down) {
+                if ((cap & bit) != 0) {
+                    self->swallowed_button_down_mask_.fetch_or(bit, std::memory_order_acq_rel);
+                    return 0; // Swallow button press while hovering a capture [Interact*] zone!
+                }
+            } else {
+                // Only swallow button UP if SPF swallowed the matching DOWN (prevents stuck UE camera/attack buttons!).
+                const uint8_t prev_mask = self->swallowed_button_down_mask_.fetch_and(
+                    static_cast<uint8_t>(~bit), std::memory_order_acq_rel);
+                if ((prev_mask & bit) != 0) {
+                    return 0;
+                }
+            }
+        } else if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) {
+            const bool pressed = (msg == WM_XBUTTONDOWN);
+            const WORD xb = GET_XBUTTON_WPARAM(wp);
+            const uint32_t vk = (xb == XBUTTON1) ? VK_XBUTTON1 : ((xb == XBUTTON2) ? VK_XBUTTON2 : 0u);
+            if (vk != 0 && host.IsVkWatchedFast(vk, pressed)) {
+                if (pressed) host.InputRouter().SetWindowFocused(true);
+                const uint8_t mods = QueryCurrentModifiers();
+                bool queued = false;
+                const bool swallow_global = host.EnqueueRawKeyEvent(vk, pressed, mods, &queued);
+                if (queued) self->RequestGameThreadPump();
+                if (pressed) {
+                    if (swallow_global) {
+                        self->swallowed_vk_down_[vk].store(1u, std::memory_order_release);
+                        return TRUE;
+                    }
+                } else if (self->swallowed_vk_down_[vk].exchange(0u, std::memory_order_acq_rel) != 0) {
+                    return TRUE;
+                }
             }
         } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) {
             const bool pressed = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
             const bool is_repeat = pressed && ((lp & (1LL << 30)) != 0);
-            if (!is_repeat) {
-                const uint32_t vk = static_cast<uint32_t>(wp & 0xFFu);
+            const uint32_t vk = static_cast<uint32_t>(wp & 0xFFu);
+            if (is_repeat) {
+                // Swallow auto-repeats of keys whose initial press SPF swallowed (stops held F11/Ins/ESC leaking to UE!).
+                if (self->swallowed_vk_down_[vk].load(std::memory_order_acquire) != 0) {
+                    return 0;
+                }
+            } else {
                 // Lock-free ~1ns fast-skip for 99% of unbound gameplay keys (WASD/Shift/Space/1-4):
                 // ZERO GetAsyncKeyState syscalls and ZERO runtime_mutex_ lock acquisitions!
-                if (!host.IsVkWatchedFast(vk, pressed)) {
+                if (!host.IsVkWatchedFast(vk, pressed) &&
+                    (pressed || self->swallowed_vk_down_[vk].load(std::memory_order_acquire) == 0)) {
                     host.RecordWndProcKeyFastSkip();
+                    guard.Leave();
+                    global_guard.Leave();
                     return CallWindowProcW(orig, hwnd, msg, wp, lp);
                 }
                 if (pressed) {
@@ -316,14 +433,19 @@ LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM 
                 bool queued = false;
                 const bool swallow_global = host.EnqueueRawKeyEvent(vk, pressed, mods, &queued);
                 if (queued) self->RequestGameThreadPump();
-                if (swallow_global) {
-                    return 0;
-                }
-                // Swallow ESC while fallback ImGui panel is open so UE doesn't open its pause menu behind us!
-                if (pressed && vk == VK_ESCAPE &&
-                    !host.UiOrchestrator().IsUsingNativeUmgShell() && host.Panel().IsOpen() &&
-                    !host.InputRouter().IsTextInputActive()) {
-                    return 0;
+                if (pressed) {
+                    const bool swallow_esc =
+                        (vk == VK_ESCAPE &&
+                         (host.Panel().IsOpen() || host.UiOrchestrator().IsShellOpen()) &&
+                         !host.InputRouter().IsTextInputActive());
+                    if (swallow_global || swallow_esc) {
+                        self->swallowed_vk_down_[vk].store(1u, std::memory_order_release);
+                        return 0;
+                    }
+                } else {
+                    if (self->swallowed_vk_down_[vk].exchange(0u, std::memory_order_acq_rel) != 0) {
+                        return 0;
+                    }
                 }
             }
         }
@@ -349,6 +471,8 @@ LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM 
         if (msg == kWmSpfGameThreadPump) return 0;
     }
 
+    guard.Leave();
+    global_guard.Leave();
     return CallWindowProcW(orig, hwnd, msg, wp, lp);
 }
 

@@ -30,6 +30,7 @@ struct ActiveSectionTransition {
     bool first_step = true;
     bool has_last_visible = false;
     bool last_visible = true;
+    bool cloned_dissolve_mid = false;
 
     bool EffectiveVisible() const {
         if (target_visible) {
@@ -89,7 +90,8 @@ public:
         const std::array<float, 4>& edge_color = {1.2f, 2.42f, 5.0f, 1.0f},
         bool reverse_direction = false) {
         const TransitionKey key{component, section_index};
-        const double dur = std::clamp(duration_sec, 0.05, 5.0);
+        const double raw_dur = std::isfinite(duration_sec) ? duration_sec : 0.35;
+        const double dur = std::clamp(raw_dur, 0.05, 5.0);
         auto it = active_.find(key);
         if (it != active_.end()) {
             // Rapid reversal: smoothly reverse from current progress without snapping!
@@ -133,7 +135,7 @@ public:
     // Step all active transitions by dt seconds; returns per-section visibility & MID scalar updates.
     std::vector<TransitionOutput> Step(double dt) {
         std::vector<TransitionOutput> out;
-        if (active_.empty()) return out;
+        if (active_.empty() || !std::isfinite(dt) || dt < 0.0) return out;
         const double safe_dt = std::clamp(dt, 0.0, 0.1);
         for (auto it = active_.begin(); it != active_.end(); ) {
             auto& tr = it->second;
@@ -188,6 +190,41 @@ public:
         return active_.count(TransitionKey{component, section_index}) > 0;
     }
 
+    void MarkClonedDissolveMid(uintptr_t component, int section_index) {
+        if (auto it = active_.find(TransitionKey{component, section_index}); it != active_.end()) {
+            it->second.cloned_dissolve_mid = true;
+        }
+    }
+
+    bool HasClonedDissolveMid(uintptr_t component, int section_index) const {
+        const auto it = active_.find(TransitionKey{component, section_index});
+        return it != active_.end() && it->second.cloned_dissolve_mid;
+    }
+
+    bool CancelSection(uintptr_t component, int section_index, bool* out_had_dissolve_clone = nullptr) {
+        if (out_had_dissolve_clone) *out_had_dissolve_clone = false;
+        const auto it = active_.find(TransitionKey{component, section_index});
+        if (it == active_.end()) return false;
+        if (out_had_dissolve_clone) {
+            *out_had_dissolve_clone = it->second.cloned_dissolve_mid || !it->second.dissolve_parent_path.empty();
+        }
+        active_.erase(it);
+        return true;
+    }
+
+    std::vector<int> CancelComponentAndCollectSlots(uintptr_t component) {
+        std::vector<int> out;
+        for (auto it = active_.begin(); it != active_.end(); ) {
+            if (it->second.component == component) {
+                out.push_back(it->second.section_index);
+                it = active_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return out;
+    }
+
     void CancelComponent(uintptr_t component) {
         for (auto it = active_.begin(); it != active_.end(); ) {
             if (it->second.component == component) it = active_.erase(it);
@@ -199,7 +236,7 @@ public:
         std::vector<std::pair<uintptr_t, int>> out;
         out.reserve(active_.size());
         for (const auto& [k, tr] : active_) {
-            if (!tr.dissolve_parent_path.empty()) {
+            if (tr.cloned_dissolve_mid || !tr.dissolve_parent_path.empty() || !tr.progress_param.empty()) {
                 out.emplace_back(tr.component, tr.section_index);
             }
         }

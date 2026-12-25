@@ -126,7 +126,7 @@ cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
 if %errorlevel% neq 0 goto :failed
 
 echo [5/5] Building and running all verification suites (build\tests\*)...
-cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
+cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX /bigobj ^
   /Isrc /Ideps\imgui /Ideps\imgui\backends ^
   /Fo"build\obj\test_spf_core.obj" ^
   /Fd"build\obj\test_spf_core.pdb" ^

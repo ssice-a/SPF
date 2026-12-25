@@ -11,6 +11,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <locale>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -515,6 +516,7 @@ ReloadReport SpfStateStore::PublishGeneration(std::vector<ModProgram> candidates
     mesh_names_.clear();
     has_pointer_consumer_ = false;
     has_global_rules_ = false;
+    has_global_physics_rules_ = false;
     has_author_physics_layers_ = false;
     for (size_t i = 0; i < programs_.size(); ++i) {
         const auto& p = programs_[i];
@@ -529,11 +531,17 @@ ReloadReport SpfStateStore::PublishGeneration(std::vector<ModProgram> candidates
             for (const auto& path : p.target_mesh_paths) add(mesh_paths_, path);
             for (const auto& name : p.target_mesh_names) add(mesh_names_, name);
         }
+        bool has_any_phys = false;
         for (const auto& r : p.rules) {
             if (r.simulate_profile_index >= 0) {
-                physics_programs_.push_back(i);
-                if (r.scope == RuleScope::Global) has_global_rules_ = true;
-                break;
+                if (!has_any_phys) {
+                    physics_programs_.push_back(i);
+                    has_any_phys = true;
+                }
+                if (r.scope == RuleScope::Global) {
+                    has_global_rules_ = true;
+                    has_global_physics_rules_ = true;
+                }
             }
         }
         for (const auto& mo : p.material_overrides) {
@@ -668,6 +676,11 @@ bool SpfStateStore::SetScopedParameterValue(
     if (!ValidateAndCoerce(decl, value, coerced, out_error)) return false;
 
     auto& st = states_[static_cast<size_t>(idx)];
+    constexpr size_t kMaxScopedOverrides = 128u;
+    if (st.instance_overrides.find(scope_key) == st.instance_overrides.end() &&
+        st.instance_overrides.size() >= kMaxScopedOverrides) {
+        st.instance_overrides.erase(st.instance_overrides.begin());
+    }
     auto [sit, inserted] = st.instance_overrides.try_emplace(scope_key);
     auto& sc = sit->second;
     if (inserted || sc.configured.size() != prog.parameters.size()) {
@@ -686,6 +699,7 @@ bool SpfStateStore::SetScopedParameterValue(
     const uint32_t dom_mask =
         (u < prog.var_to_dirty_domains.size()) ? prog.var_to_dirty_domains[u] : kDomAll;
     EmitDirtyCommandsFromMask(prog, dom_mask, decl.variable, source, false, out_cmds, scope_key);
+    DispatchRulesAfterCommit(idx, {param_index}, (dom_mask & kDomSections) != 0u, source, env_ctx, out_cmds);
     return true;
 }
 
@@ -744,7 +758,8 @@ bool SpfStateStore::ExecuteActionInstructions(
     PendingActionEffects& pending_effects,
     uint32_t& io_steps,
     int call_depth,
-    std::string* out_error) const {
+    std::string* out_error,
+    std::vector<double>* shared_eval_vars) const {
     if (call_depth > 32) {
         if (out_error) *out_error = "Action call depth limit exceeded";
         return false;
@@ -753,13 +768,18 @@ bool SpfStateStore::ExecuteActionInstructions(
     const auto& cur_st = states_[static_cast<size_t>(mod_idx)];
     // Read expressions against live effective values (curve anim tracks, springs, derived params)
     // overlaid with any in-flight transactional writes in scratch_configured!
-    std::vector<double> eval_vars = cur_st.effective;
-    if (eval_vars.size() < scratch_configured.size()) eval_vars = scratch_configured;
-    for (size_t i = 0; i < scratch_configured.size() && i < cur_st.configured.size(); ++i) {
-        if (std::fabs(scratch_configured[i] - cur_st.configured[i]) > 1e-12) {
-            eval_vars[i] = scratch_configured[i];
+    std::vector<double> owned_eval_vars;
+    if (!shared_eval_vars) {
+        owned_eval_vars = cur_st.effective;
+        if (owned_eval_vars.size() < scratch_configured.size()) owned_eval_vars = scratch_configured;
+        for (size_t i = 0; i < scratch_configured.size() && i < cur_st.configured.size(); ++i) {
+            if (std::fabs(scratch_configured[i] - cur_st.configured[i]) > 1e-12) {
+                owned_eval_vars[i] = scratch_configured[i];
+            }
         }
+        shared_eval_vars = &owned_eval_vars;
     }
+    std::vector<double>& eval_vars = *shared_eval_vars;
     std::vector<double> locals(action.local_names.size(), 0.0);
 
     size_t pc = 0;
@@ -823,7 +843,7 @@ bool SpfStateStore::ExecuteActionInstructions(
             case ActionOpCode::CallAction:
                 if (!ExecuteActionInstructions(
                         mod_idx, prog.actions[ins.target_idx], scratch_configured,
-                        env_ctx, pending_cmds, pending_effects, io_steps, call_depth + 1, out_error)) {
+                        env_ctx, pending_cmds, pending_effects, io_steps, call_depth + 1, out_error, &eval_vars)) {
                     return false;
                 }
                 break;
@@ -1116,7 +1136,10 @@ void SpfStateStore::DispatchRulesAfterCommit(
     bool sections_changed,
     EventSource source,
     const ExprEvalContext& env_ctx,
-    std::vector<RuntimeCommand>& out_cmds) {
+    std::vector<RuntimeCommand>& out_cmds,
+    int depth) {
+    constexpr int kMaxSyncRuleDepth = 16;
+    if (depth >= kMaxSyncRuleDepth) return;
     // 1) Local parameter.changed rules on source mod (O(1) via compiled var_to_param_rules index!)
     {
         const auto& prog = programs_[static_cast<size_t>(source_mod_idx)];
@@ -1172,8 +1195,10 @@ void SpfStateStore::DispatchRulesAfterCommit(
                 ApplyPendingActionEffects(source_mod_idx, pending_effects, rule_dom_mask);
                 if (!rule_changed_params.empty()) {
                     RecomputeEffectiveIncremental(source_mod_idx, rule_changed_params, env_ctx, nullptr);
+                    if (!dst_st.instance_overrides.empty()) SyncSharedChangeIntoScopes(source_mod_idx, env_ctx);
                 } else if (!pending_effects.reset_springs.empty()) {
                     RecomputeEffective(source_mod_idx, env_ctx, nullptr);
+                    if (!dst_st.instance_overrides.empty()) SyncSharedChangeIntoScopes(source_mod_idx, env_ctx);
                 }
                 std::vector<RuntimeCommand> anim_dirty_cmds;
                 for (auto& c : pending) {
@@ -1193,7 +1218,7 @@ void SpfStateStore::DispatchRulesAfterCommit(
                 }
                 if (!rule_changed_params.empty()) {
                     for (int cp : rule_changed_params) {
-                        PropagateSyncChannel(source_mod_idx, cp, dst_st.configured[static_cast<size_t>(cp)], source, env_ctx, out_cmds);
+                        PropagateSyncChannel(source_mod_idx, cp, dst_st.configured[static_cast<size_t>(cp)], source, env_ctx, out_cmds, depth + 1);
                     }
                 }
             }
@@ -1262,6 +1287,7 @@ void SpfStateStore::DispatchRulesAfterCommit(
                 }
                 if (!rule_changed_vars.empty()) {
                     RecomputeEffectiveIncremental(m.mod_idx, rule_changed_vars, env_ctx, nullptr);
+                    if (!dst_st.instance_overrides.empty()) SyncSharedChangeIntoScopes(m.mod_idx, env_ctx);
                     if (gdom_mask == 0u) gdom_mask = kDomSections;
                 }
                 ApplyPendingActionEffects(m.mod_idx, pending_effects, gdom_mask);
@@ -1283,7 +1309,10 @@ void SpfStateStore::PropagateSyncChannel(
     double new_val,
     EventSource source,
     const ExprEvalContext& env_ctx,
-    std::vector<RuntimeCommand>& out_cmds) {
+    std::vector<RuntimeCommand>& out_cmds,
+    int depth) {
+    constexpr int kMaxSyncRuleDepth = 16;
+    if (depth >= kMaxSyncRuleDepth) return;
     const auto& src_prog = programs_[static_cast<size_t>(source_mod_idx)];
     if (src_prog.sync_channel.empty()) return;
     const std::string& var_name = src_prog.parameters[static_cast<size_t>(source_param_idx)].variable;
@@ -1304,6 +1333,7 @@ void SpfStateStore::PropagateSyncChannel(
         dst_st.has_anim_sample[static_cast<size_t>(dst_pidx)] = 0;
         dst_st.dirty = true;
         RecomputeEffectiveIncremental(mi, {dst_pidx}, env_ctx, nullptr);
+        if (!dst_st.instance_overrides.empty()) SyncSharedChangeIntoScopes(mi, env_ctx);
         if (dst_prog.parameters[static_cast<size_t>(dst_pidx)].persist) {
             persisted_[ToLowerAscii(dst_prog.mod_id)].params[ToLowerAscii(var_name)] = coerced;
         }
@@ -1312,7 +1342,7 @@ void SpfStateStore::PropagateSyncChannel(
                 ? dst_prog.var_to_dirty_domains[static_cast<size_t>(dst_pidx)]
                 : kDomSections;
         EmitDirtyCommandsFromMask(dst_prog, dst_mask ? dst_mask : kDomSections, var_name, source, false, out_cmds);
-        DispatchRulesAfterCommit(mi, {dst_pidx}, (dst_mask & kDomSections) != 0u, source, env_ctx, out_cmds);
+        DispatchRulesAfterCommit(mi, {dst_pidx}, (dst_mask & kDomSections) != 0u, source, env_ctx, out_cmds, depth + 1);
     }
 }
 
@@ -1325,13 +1355,39 @@ bool SpfStateStore::ResetModToDefaults(
     if (idx < 0) return false;
     const auto& prog = programs_[static_cast<size_t>(idx)];
     auto& st = states_[static_cast<size_t>(idx)];
+    std::vector<int> changed_params;
     for (size_t i = 0; i < prog.parameters.size(); ++i) {
         if (!prog.parameters[i].is_derived) {
+            if (std::fabs(st.configured[i] - prog.parameters[i].default_value) > 1e-6 || st.has_anim_sample[i] != 0) {
+                changed_params.push_back(static_cast<int>(i));
+            }
             st.configured[i] = prog.parameters[i].default_value;
             st.has_anim_sample[i] = 0;
             if (prog.parameters[i].persist) {
                 persisted_[ToLowerAscii(mod_id)].params[ToLowerAscii(prog.parameters[i].variable)] = st.configured[i];
             }
+        }
+    }
+    for (size_t si = 0; si < prog.springs.size() && si < st.spring_states.size(); ++si) {
+        st.spring_states[si].value = prog.springs[si].initial;
+        st.spring_states[si].velocity = 0.0;
+        st.spring_states[si].last_target = prog.springs[si].initial;
+    }
+    for (auto& ist : st.interact_states) {
+        ist.hovered = false;
+        ist.dragging = false;
+        ist.raw_offset = {};
+        ist.smooth_offset = {};
+        ist.velocity = {};
+        ist.stroke = 0.0f;
+        ist.state_changed = false;
+    }
+    for (size_t ai = 0; ai < prog.animations.size() && ai < st.anim_states.size(); ++ai) {
+        const bool was_playing = st.anim_states[ai].playing;
+        st.anim_states[ai].playing = false;
+        st.anim_states[ai].time_sec = 0.0;
+        if (was_playing) {
+            out_cmds.push_back({RuntimeCommand::Kind::StopAnim, mod_id, prog.animations[ai].id, 0.0, source});
         }
     }
     for (size_t bi = 0; bi < st.stamp_buffers.size(); ++bi) {
@@ -1353,6 +1409,12 @@ bool SpfStateStore::ResetModToDefaults(
     out_cmds.push_back({RuntimeCommand::Kind::AttachmentsDirty, mod_id, "reset", 0.0, source});
     if (!prog.mpc_overrides.empty()) {
         out_cmds.push_back({RuntimeCommand::Kind::MpcDirty, mod_id, "reset", 0.0, source});
+    }
+    if (!changed_params.empty()) {
+        DispatchRulesAfterCommit(idx, changed_params, true, source, env_ctx, out_cmds);
+        for (int cp : changed_params) {
+            PropagateSyncChannel(idx, cp, st.configured[static_cast<size_t>(cp)], source, env_ctx, out_cmds);
+        }
     }
     return true;
 }
@@ -1651,7 +1713,7 @@ void SpfStateStore::StepCurveAnimations(
     double dt,
     const ExprEvalContext& env_ctx,
     std::vector<RuntimeCommand>& out_cmds) {
-    if (global_paused_ || dt <= 0.0) return;
+    if (global_paused_ || !std::isfinite(dt) || dt <= 0.0) return;
 
     for (size_t index : curve_programs_) {
         const int mi = static_cast<int>(index);
@@ -1711,6 +1773,7 @@ void SpfStateStore::StepCurveAnimations(
             const double dur = std::max(1e-4, anim.duration);
             ps.duration = dur;
             const double prev_t = ps.time_sec;
+            const bool prev_playing = ps.playing;
             ps.time_sec += dt * speed;
             if (anim.loop) {
                 if (ps.time_sec >= dur) ps.time_sec = std::fmod(ps.time_sec, dur);
@@ -1720,7 +1783,7 @@ void SpfStateStore::StepCurveAnimations(
                 ps.playing = false;
             }
 
-            if (has_time_consumer && std::fabs(ps.time_sec - prev_t) > 1e-6) {
+            if ((has_time_consumer && std::fabs(ps.time_sec - prev_t) > 1e-6) || (prev_playing != ps.playing)) {
                 mod_dirty = true;
                 anim_time_dirty = true;
                 if (ai < prog.anim_to_dirty_domains.size()) {
@@ -2160,7 +2223,7 @@ bool SpfStateStore::StepSpringsAndInteracts(
     double dt,
     const ExprEvalContext& env_ctx,
     std::vector<RuntimeCommand>* out_cmds) {
-    if (global_paused_ || dt <= 0.0) return false;
+    if (global_paused_ || !std::isfinite(dt) || dt <= 0.0) return false;
     bool any_changed = false;
     for (size_t mi : dynamic_programs_) {
         const auto& prog = programs_[mi];
@@ -2810,6 +2873,7 @@ const TransitionDecl* SpfStateStore::FindTransition(
 // Unified human-editable INI persistence (SPF/state.ini, atomic write)
 std::string SpfStateStore::SerializePersistedState() const {
     std::ostringstream ofs;
+    ofs.imbue(std::locale::classic());
     ofs << "; SPF (Silver Palace Framework) Persisted User State (auto-saved, human-editable)\n";
     ofs << "[Meta]\nformat=2\n\n";
 
@@ -2989,8 +3053,12 @@ bool SpfStateStore::LoadPersistedState(const std::string& path, std::string* out
 void SpfInputRouter::SetGlobalConfig(const GlobalConfig& cfg) { cfg_ = cfg; }
 
 void SpfInputRouter::SetWindowFocused(bool focused) {
-    focused_.store(focused, std::memory_order_release);
-    if (!focused) key_down_.fill(0);
+    const bool prev = focused_.exchange(focused, std::memory_order_acq_rel);
+    // Signal the GameThread to clear key_down_ on focus loss AND focus gain without touching
+    // key_down_ from WndProc/overlay threads (eliminates cross-thread data race & stuck keys).
+    if (!focused || prev != focused) {
+        focus_clear_epoch_.fetch_add(1, std::memory_order_release);
+    }
 }
 
 void SpfInputRouter::SetPanelOpen(bool open) { panel_open_.store(open, std::memory_order_release); }
@@ -3019,52 +3087,88 @@ InputDispatchResult SpfInputRouter::OnKeyEvent(
     InputDispatchResult res;
     if (vk == 0 || vk >= 256) return res;
 
-    const bool was_down = key_down_[vk] != 0;
-    key_down_[vk] = pressed ? 1 : 0;
+    const uint32_t clear_epoch = focus_clear_epoch_.load(std::memory_order_acquire);
+    if (clear_epoch != applied_clear_epoch_) {
+        key_down_.fill(0);
+        key_down_mods_.fill(0);
+        applied_clear_epoch_ = clear_epoch;
+    }
 
-    // Ignore key repeats and unfocused events (never fire phantom presses on refocus).
-    // Exception: global hotkeys explicitly forwarded from the focused standalone SPF overlay window.
-    if (!focused_ && !allow_unfocused_global) return res;
+    const bool is_focused = focused_.load(std::memory_order_acquire);
+    // Ignore unfocused events BEFORE mutating key_down_[vk] so background presses can never
+    // leave key_down_ stuck or trigger phantom transitions on refocus.
+    if (!is_focused && !allow_unfocused_global) return res;
+
+    const bool was_down = key_down_[vk] != 0;
+    const uint8_t down_mods = key_down_mods_[vk];
+    key_down_[vk] = pressed ? 1 : 0;
+    if (pressed && !was_down) {
+        key_down_mods_[vk] = modifiers;
+    } else if (!pressed) {
+        key_down_mods_[vk] = 0;
+    }
+
     if (pressed && was_down) return res;
 
     const KeyBindingSpec cur{vk, modifiers, {}};
+    const KeyBindingSpec alt_release{vk, down_mods, {}};
+    const bool has_alt_release = (!pressed && was_down && down_mods != modifiers);
+    const bool is_text_input = text_input_active_.load(std::memory_order_acquire);
 
-    // Global reserved hotkeys (always work except when typing in a text box)
-    if (pressed && !text_input_active_) {
-        // Check modified force_asi_panel (e.g. Ctrl+Ins) BEFORE unmodified toggle_panel (Ins)!
-        if (cfg_.force_asi_panel_key.IsBound() && cur == cfg_.force_asi_panel_key) {
-            res.force_asi_panel_requested = true;
+    // Global reserved hotkeys (check on BOTH press and release so releasing F10/F11/Ins
+    // can never leak into a mod's trigger=release binding!).
+    if (!is_text_input) {
+        const bool match_force_asi =
+            cfg_.force_asi_panel_key.IsBound() &&
+            (cur == cfg_.force_asi_panel_key || (has_alt_release && alt_release == cfg_.force_asi_panel_key));
+        const bool match_toggle_panel =
+            OverlapsGlobalShortcut(cur, cfg_.toggle_panel_key) ||
+            (has_alt_release && OverlapsGlobalShortcut(alt_release, cfg_.toggle_panel_key));
+        const bool match_reload =
+            OverlapsGlobalShortcut(cur, cfg_.reload_controls_key) ||
+            (has_alt_release && OverlapsGlobalShortcut(alt_release, cfg_.reload_controls_key));
+        const bool match_pause =
+            OverlapsGlobalShortcut(cur, cfg_.toggle_global_pause_key) ||
+            (has_alt_release && OverlapsGlobalShortcut(alt_release, cfg_.toggle_global_pause_key));
+
+        if (match_force_asi) {
+            if (pressed) res.force_asi_panel_requested = true;
             res.consumed = true;
             return res;
         }
-        if (OverlapsGlobalShortcut(cur, cfg_.toggle_panel_key)) {
-            res.toggle_panel_requested = true;
+        if (match_toggle_panel) {
+            if (pressed) res.toggle_panel_requested = true;
             res.consumed = true;
             return res;
         }
-        if (OverlapsGlobalShortcut(cur, cfg_.reload_controls_key)) {
-            res.reload_controls_requested = true;
+        if (match_reload) {
+            if (pressed) res.reload_controls_requested = true;
             res.consumed = true;
             return res;
         }
-        if (OverlapsGlobalShortcut(cur, cfg_.toggle_global_pause_key)) {
-            res.toggle_global_pause_requested = true;
+        if (match_pause) {
+            if (pressed) res.toggle_global_pause_requested = true;
             res.consumed = true;
             return res;
         }
     }
 
-    if (!focused_) return res;
+    if (!is_focused) return res;
 
     // When panel is open or typing in an input box, suppress mod gameplay hotkeys
-    if (panel_open_ || text_input_active_ || store.IsGlobalPaused() ||
-        !store.KeyConsumers(vk, pressed, modifiers)) return res;
+    const bool has_consumer =
+        store.KeyConsumers(vk, pressed, modifiers) != 0 ||
+        (has_alt_release && store.KeyConsumers(vk, false, down_mods) != 0);
+    if (panel_open_.load(std::memory_order_acquire) || is_text_input || store.IsGlobalPaused() || !has_consumer) {
+        return res;
+    }
 
     auto dispatch_prog = [&](const ModProgram& prog) {
         // 1) Key bindings (includes desugared ToggleGroups and Animations)
         for (const auto& kb : prog.key_bindings) {
             const KeyBindingSpec eff = store.GetEffectiveKeyBinding(prog.mod_id, kb.section_id, kb.binding);
-            if (!eff.IsBound() || eff != cur) continue;
+            if (!eff.IsBound()) continue;
+            if (eff != cur && !(has_alt_release && eff == alt_release)) continue;
 
             const bool want_press = (kb.trigger != KeyTriggerType::Release);
             if (pressed != want_press) continue;
@@ -3114,7 +3218,8 @@ InputDispatchResult SpfInputRouter::OnKeyEvent(
         for (const auto& r : prog.rules) {
             const bool match_ev = (pressed && r.event_kind == RuleEventKind::KeyPress) ||
                                   (!pressed && r.event_kind == RuleEventKind::KeyRelease);
-            if (!match_ev || r.event_key != cur) continue;
+            if (!match_ev) continue;
+            if (r.event_key != cur && !(has_alt_release && r.event_key == alt_release)) continue;
             const auto* st = store.FindState(prog.mod_id);
             if (!st) continue;
             ExprEvalContext ctx = env_ctx;

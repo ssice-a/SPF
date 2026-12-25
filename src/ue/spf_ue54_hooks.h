@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -214,7 +215,7 @@ public:
     };
 
     // Prune any GC-collected components from tracked_comps_ via GUObjectArray weak handles (0 syscalls!).
-    size_t PruneDeadTrackedComponents(SpfUe54LiveBridge& bridge, SpfUeRuntime& runtime);
+    size_t PruneDeadTrackedComponents(SpfUe54LiveBridge& bridge, SpfUeRuntime& runtime, bool in_ue_hook = false);
 
     // Enumerate live SkinnedMeshComponents for Material Editor (mods_only=true uses tracked_comps_ only;
     // mods_only=false returns tracked_comps_ + lifecycle-captured character meshes in O(1), and only scans
@@ -323,6 +324,7 @@ private:
         std::string short_name;
         uint64_t bound_time_ms = 0;
         bool needs_anim_pp_observe = false;
+        bool has_registered = false;
     };
 
     struct CachedAssetInfo {
@@ -428,9 +430,8 @@ private:
     std::atomic<uint64_t> total_hook_ns_{0};
     std::atomic<uint32_t> game_thread_id_{0};
     std::atomic<bool> detaching_{false};
+    mutable std::mutex patch_mu_;
     std::atomic<bool> has_full_lifecycle_hooks_{false};
-    uint64_t last_view_notify_ms_ = 0;
-    UeWeakObjectHandle last_view_notify_pc_weak_{};
     UeWeakObjectHandle last_ctx_pruned_pc_weak_{};
     bool IsOnGameThreadFast() const noexcept;
     void RefreshFullLifecycleFlag() noexcept {
@@ -508,6 +509,7 @@ private:
     mutable std::array<std::atomic<uint64_t>, kFNameVerdictCacheSize> fname_verdict_cache_{};
     bool ProbeModWhitelistHashLockFree(uint64_t h) const;
     bool ProbePhysicsWhitelistHashLockFree(uint64_t h) const;
+    bool ShouldFastSkipNonModSectionAssetLockFree(const void* asset) const;
     static bool IsNonCharacterShortNameFast(std::string_view low_name, bool reject_non_body_parts);
 
     // Lock-free 2048-slot ABA-safe negative USkinnedAsset* rejection cache (~4 ns fallback when global rules are ON).

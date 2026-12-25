@@ -465,18 +465,26 @@ public:
             view.material_programs_ = material_programs_;
             view.attachment_programs_ = attachment_programs_;
             view.mpc_programs_ = mpc_programs_;
+            view.mesh_paths_ = mesh_paths_;
+            view.mesh_names_ = mesh_names_;
             view.has_continuous_mpc_ = has_continuous_mpc_;
             view.has_global_rules_ = has_global_rules_;
+            view.has_global_physics_rules_ = has_global_physics_rules_;
             view.has_author_physics_layers_ = has_author_physics_layers_;
             view.generation_.store(Generation(), std::memory_order_release);
         }
         view.states_ = states_;
+        view.key_consumers_ = key_consumers_;
+        view.has_pointer_consumer_ = has_pointer_consumer_;
+        view.default_translucent_parent_ = default_translucent_parent_;
+        view.default_opacity_param_ = default_opacity_param_;
         view.global_paused_ = global_paused_;
         view.last_reload_errors_ = last_reload_errors_;
         view.last_reload_warnings_ = last_reload_warnings_;
     }
     bool HasGlobalMaterialRules() const { return !material_programs_.empty(); }
     bool HasPhysicsRules() const { return !physics_programs_.empty(); }
+    bool HasGlobalPhysicsRules() const { return has_global_physics_rules_; }
     bool HasAuthorPhysicsLayers() const { return has_author_physics_layers_; }
 
     // One byte per Win32 key, modifier combination and edge. Rebuilt only on publish or rebind.
@@ -539,25 +547,29 @@ private:
         PendingActionEffects& pending_effects,
         uint32_t& io_steps,
         int call_depth,
-        std::string* out_error) const;
+        std::string* out_error,
+        std::vector<double>* shared_eval_vars = nullptr) const;
     void DispatchRulesAfterCommit(
         int source_mod_idx,
         const std::vector<int>& changed_params,
         bool sections_changed,
         EventSource source,
         const ExprEvalContext& env_ctx,
-        std::vector<RuntimeCommand>& out_cmds);
+        std::vector<RuntimeCommand>& out_cmds,
+        int depth = 0);
     void PropagateSyncChannel(
         int source_mod_idx,
         int source_param_idx,
         double new_val,
         EventSource source,
         const ExprEvalContext& env_ctx,
-        std::vector<RuntimeCommand>& out_cmds);
+        std::vector<RuntimeCommand>& out_cmds,
+        int depth = 0);
 
     std::atomic<uint64_t> generation_{0};
     bool global_paused_ = false;
     bool has_global_rules_ = false;
+    bool has_global_physics_rules_ = false;
     bool has_author_physics_layers_ = false;
     bool has_pointer_consumer_ = false;
     std::vector<size_t> dynamic_programs_;

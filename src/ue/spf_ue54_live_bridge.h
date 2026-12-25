@@ -52,7 +52,8 @@ public:
     }
 
     // Evict any MID or UMG child handles whose UObject was garbage-collected or slot-recycled by UE.
-    size_t PurgeStaleCaches();
+    // Pass is_map_transition=false for routine periodic hygiene so live-world steady-state caches stay warm.
+    size_t PurgeStaleCaches(bool is_map_transition = true);
     // Inject update-resilient external material defaults from _SPF\game_profile.ini (zero C++ hardcoding!)
     void SetMaterialDefaults(
         std::vector<std::string> translucent_parents,
@@ -68,6 +69,11 @@ public:
         profile_translucent_reset_scalars_ = std::move(translucent_reset_scalars);
         profile_dissolve_parents_ = std::move(dissolve_parents);
         profile_morph_usage_bit_override_ = morph_usage_bit_override;
+        for (auto& kv : saved_slot_materials_) {
+            kv.second.translucent_parent_missing = false;
+            kv.second.translucent_parent_failed_ms = 0;
+            kv.second.translucent_parent_failed_path.clear();
+        }
     }
     void SetAntiFadeProfile(const AntiFadeProfileConfig& prof);
     void SetHideUidProfile(const HideUidProfileConfig& prof);
@@ -167,6 +173,14 @@ public:
     }
     bool HasAnyMorphCompatCompFast() const {
         return morph_compat_comp_count_.load(std::memory_order_relaxed) > 0;
+    }
+    bool HasMorphCompatForCompFast(const void* comp) const {
+        if (!comp || morph_compat_comp_count_.load(std::memory_order_relaxed) == 0) return false;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(comp);
+        const size_t h0 = static_cast<size_t>(((p >> 4) ^ (p >> 17)) & 4095u);
+        const size_t h1 = static_cast<size_t>((((p >> 7) * 2654435761ULL) >> 20) & 4095u);
+        return (morph_compat_comps_bloom_[h0 >> 6].load(std::memory_order_relaxed) & (1ULL << (h0 & 63u))) != 0 &&
+               (morph_compat_comps_bloom_[h1 >> 6].load(std::memory_order_relaxed) & (1ULL << (h1 & 63u))) != 0;
     }
     bool HasAnySavedNeedInitPpabpFast() const {
         return saved_need_init_count_.load(std::memory_order_relaxed) > 0;
@@ -470,7 +484,7 @@ public:
     void MountViewportWidget(UeWidgetHandle widget, int z_order, UiInputMode input_mode) override;
     void UnmountViewportWidget(UeWidgetHandle widget) override;
     void SetWidgetVisible(UeWidgetHandle widget, bool visible) override;
-    void SetCursorAndInputMode(UiInputMode effective_mode) override;
+    bool SetCursorAndInputMode(UiInputMode effective_mode) override;
 
     void CallShellSetVisible(UeWidgetHandle shell, bool visible) override;
     void CallShellRefreshMods(
@@ -558,8 +572,9 @@ private:
         UeWeakObjectHandle key_weak;
     };
 
-    struct NiagaraCompMidEntry {
+    struct NiagaraCompUsageEntry {
         UeWeakObjectHandle comp_weak;
+        UeWeakObjectHandle sys_weak;
         UeWeakObjectHandle mid_weak;
     };
 
@@ -726,7 +741,12 @@ private:
     std::array<std::atomic<uint64_t>, 64> tracked_comps_bloom_{}; // Lock-free 4096-bit mirror of component_weaks_
     void RebuildTrackedCompsBloomLocked();
     std::array<std::atomic<uint64_t>, 64> saved_slot_comps_bloom_{}; // Lock-free 4096-bit mirror of saved_slot_materials_ owners
+    void AddSavedSlotCompBloomLocked(const void* comp_ptr);
     void RebuildSavedSlotCompsBloomLocked();
+    std::array<std::atomic<uint64_t>, 64> morph_compat_comps_bloom_{}; // Lock-free 4096-bit mirror of morph_compat_ready_comps_
+    void AddMorphCompatBloomLocked(UeComponentHandle comp);
+    void RebuildMorphCompatBloomLocked();
+    void AddSavedNeedInitBloomLocked(UeComponentHandle comp);
     void RebuildSavedNeedInitBloomLocked();
     std::atomic<uint32_t> saved_slot_mat_count_{0};
     std::atomic<uint32_t> bound_child_count_{0};
@@ -836,8 +856,12 @@ private:
         std::string orig_mat_name;
         std::string orig_mat_path;
         std::string orig_parent_path;
+        bool orig_mat_pinned = false;
         bool orig_blend_known = false;
         bool orig_is_translucent = false;
+        bool translucent_parent_missing = false;
+        uint64_t translucent_parent_failed_ms = 0;
+        std::string translucent_parent_failed_path;
         bool translucent_swapped = false;
         bool has_applied_opacity = false;
         float last_opacity = 1.0f;
@@ -991,8 +1015,11 @@ private:
         std::vector<UeNativePhysicsNodeHandle> phys_handles;
     };
     bool GetOrBuildMiClassLayout(const void* mat_obj, CachedMiClassLayout& out_layout);
-    void PinMaterialRootLocked(void* mat_obj);
-    void UnpinMaterialRootLocked(void* mat_obj);
+    bool PinMaterialRootLocked(void* mat_obj);
+    void UnpinMaterialRootLocked(const UeWeakObjectHandle& mat_weak, bool was_pinned);
+    void RemoveMidPtrTrackingLocked(UeComponentHandle comp, void* mid_ptr);
+    bool HasLiveMorphCompatLocked(UeComponentHandle comp, const void* comp_obj) const;
+    void EvictLruNiagaraTemplatesIfNeededLocked(size_t max_entries, const std::string& exempt_key = {});
     CachedSkelMeshLayout GetOrBuildSkelMeshLayout(const void* mesh_asset) const;
     CachedCompScuLayout GetOrBuildCompMorphLayout(const void* comp_obj);
     CachedCompAnimLayout GetOrBuildCompAnimLayout(const void* comp_obj) const;
@@ -1077,10 +1104,10 @@ private:
     bool mat_cached_usage_flags_probed_ = false;
     std::unordered_map<void*, CachedMeshMorphFNames> mesh_morph_fnames_cache_;
     mutable std::unordered_map<void*, CachedMeshBoneFNames> mesh_bone_fnames_cache_;
-    std::unordered_set<UeComponentHandle> morph_diag_logged_comps_;
+    std::unordered_map<UeComponentHandle, UeWeakObjectHandle> morph_diag_logged_comps_;
     std::unordered_set<std::string> morph_missing_logged_keys_;
-    std::unordered_set<UeComponentHandle> anim_var_diag_logged_comps_;
-    std::unordered_set<UeComponentHandle> anim_var_matched_logged_comps_;
+    std::unordered_map<UeComponentHandle, UeWeakObjectHandle> anim_var_diag_logged_comps_;
+    std::unordered_map<UeComponentHandle, UeWeakObjectHandle> anim_var_matched_logged_comps_;
     std::vector<SavedMorphMaterialBitBackup> morph_mat_bit_backups_;
     std::vector<SavedMorphMaterialU32Backup> morph_mat_u32_backups_;
     std::vector<SavedLodSkinCacheBackup> morph_lod_scu_backups_;
@@ -1097,7 +1124,7 @@ private:
     std::atomic<uint32_t> saved_need_init_count_{0};
     std::array<std::atomic<uint64_t>, 64> saved_need_init_bloom_{}; // Lock-free 4096-bit 2-hash bloom
     std::unordered_map<UeComponentHandle, UeWeakObjectHandle> need_init_reinit_attempted_;
-    std::unordered_set<UeComponentHandle> prehook_need_init_logged_;
+    std::unordered_map<UeComponentHandle, UeWeakObjectHandle> prehook_need_init_logged_;
     struct CachedPreHookBoneMatch {
         UeWeakObjectHandle asset_weak;
         uint64_t store_gen = 0;
@@ -1259,6 +1286,7 @@ private:
     UeWeakObjectHandle cached_gsm_class_weak_{};
     bool anti_fade_sys_classes_probed_ = false;
     uint64_t last_antifade_gobj_scan_ms_ = 0;
+    uint64_t antifade_gobj_backoff_ms_ = 5000u;
     bool anti_fade_empty_diag_logged_ = false;
     bool anti_fade_mpc_needs_reapply_ = false;
     std::vector<CompiledAntiFadeGroup> anti_fade_groups_;
@@ -1284,8 +1312,11 @@ private:
     struct CompiledHideUidChildRule {
         std::string child_widget;
         uint8_t target_vis = 1;
-        uint32_t cached_prop_off = UINT32_MAX;
-        bool prop_probed = false;
+        struct CachedClsOff {
+            UeWeakObjectHandle cls_weak{};
+            uint32_t prop_off = UINT32_MAX;
+        };
+        std::unordered_map<const void*, CachedClsOff> cached_prop_off_by_cls;
     };
     struct CompiledHideUidGroup {
         std::string widget_class;
@@ -1326,6 +1357,11 @@ private:
     int32_t uid_gobj_watermark_ = 0;
     uint64_t hide_uid_diag_logged_mask_ = 0;
 
+    struct Scheme2BindingBackup {
+        UeWeakObjectHandle rp_weak{};
+        uint32_t field_off = 0;
+        UeFName orig_fname{};
+    };
     struct NiagaraTemplateCacheEntry {
         UeWeakObjectHandle pkg_weak{};
         UeWeakObjectHandle sys_weak{};
@@ -1335,10 +1371,14 @@ private:
         bool mid_was_root = false;
         bool used_scheme2_fallback = false;
         std::string fallback_mat_param;
+        std::vector<Scheme2BindingBackup> scheme2_backups;
+        uint64_t last_use_seq = 0;
     };
+    void RestoreAndUnpinNiagaraTemplateLocked(NiagaraTemplateCacheEntry& entry);
     std::unordered_map<std::string, NiagaraTemplateCacheEntry> niagara_template_cache_;
-    std::unordered_map<UeComponentHandle, NiagaraCompMidEntry> niagara_comp_mid_map_;
+    std::unordered_map<UeComponentHandle, NiagaraCompUsageEntry> niagara_comp_usage_map_;
     uint64_t niagara_clone_epoch_ = 1;
+    uint64_t niagara_template_lru_seq_ = 0;
     bool niagara_core_syms_probed_ = false;
 
     std::unordered_map<void*, CachedMeshAssetPath> obs_mesh_path_cache_;

@@ -734,6 +734,9 @@ void SpfUeAnimChain::SyncNativePhysicsRules(
         if (any_newly_unlocked_cdo) {
             cdo_unlocked_comps_.insert(reg.component);
         }
+        if (rule.unlock_excluded) {
+            live_unlock_comps_.insert(reg.component);
+        }
 
         // Live hot-rebuild for Alf / Tinsley: after patching ExcludeBones on the CDO,
         // call ReinitPostProcessAnimInstance ONCE on a clean GameThread tick (NEVER re-entrantly inside
@@ -893,6 +896,7 @@ void SpfUeAnimChain::ClearNativePhysics(UeComponentHandle comp, bool allow_ue_ca
     pending_physics_retry_.erase(comp);
     pending_cdo_reinit_comps_.erase(comp);
     pending_force_ppabp_comps_.erase(comp);
+    live_unlock_comps_.erase(comp);
     diag_cache_.erase(comp);
 }
 
@@ -900,8 +904,10 @@ void SpfUeAnimChain::RemoveComponent(
     UeComponentHandle comp,
     bool allow_ue_calls,
     std::vector<UeAnimInstanceHandle>* out_deferred_primary_insts) {
+    const bool had_force = ShouldForceEnablePpabp(comp);
     ClearNativePhysics(comp, allow_ue_calls);
     cdo_unlocked_comps_.erase(comp);
+    live_unlock_comps_.erase(comp);
     non_matching_physics_comps_.erase(comp);
     physics_retry_counts_.erase(comp);
     pending_author_layer_retry_.erase(comp);
@@ -909,22 +915,27 @@ void SpfUeAnimChain::RemoveComponent(
     logged_physics_comps_.erase(comp);
     desired_layers_by_mod_.erase(comp);
     auto it = chains_.find(comp);
-    if (it == chains_.end()) return;
-    if (allow_ue_calls && backend_ && backend_->IsComponentAlive(comp)) {
-        for (const auto& s : it->second) {
-            if (!s.link_tag.empty() && s.enabled) backend_->UnlinkPostProcessAnimGraphByTag(comp, s.link_tag);
-        }
-        for (const auto& s : it->second) {
-            if (s.link_tag.empty() && s.anim_instance != 0) backend_->DestroySecondaryAnimInstance(comp, s.anim_instance);
-        }
-    } else if (!allow_ue_calls && out_deferred_primary_insts) {
-        for (const auto& s : it->second) {
-            if (s.link_tag.empty() && s.anim_instance != 0) {
-                out_deferred_primary_insts->push_back(s.anim_instance);
+    if (it != chains_.end()) {
+        if (allow_ue_calls && backend_ && backend_->IsComponentAlive(comp)) {
+            for (const auto& s : it->second) {
+                if (!s.link_tag.empty() && s.enabled) backend_->UnlinkPostProcessAnimGraphByTag(comp, s.link_tag);
+            }
+            for (const auto& s : it->second) {
+                if (s.link_tag.empty() && s.anim_instance != 0) backend_->DestroySecondaryAnimInstance(comp, s.anim_instance);
+            }
+        } else if (!allow_ue_calls && out_deferred_primary_insts) {
+            for (const auto& s : it->second) {
+                if (s.link_tag.empty() && s.anim_instance != 0) {
+                    out_deferred_primary_insts->push_back(s.anim_instance);
+                }
             }
         }
+        chains_.erase(it);
     }
-    chains_.erase(it);
+    forced_ppabp_comps_.erase(comp);
+    if (had_force && allow_ue_calls && backend_ && backend_->IsComponentAlive(comp)) {
+        backend_->RestoreDisablePostProcessBlueprint(comp);
+    }
     last_ppabp_ptr_.erase(comp);
 }
 
@@ -1151,7 +1162,12 @@ bool SpfUeRuntime::OnComponentMeshBound(
 }
 
 void SpfUeRuntime::OnComponentUnregistered(UeComponentHandle comp, bool in_ue_lifecycle_hook) {
-    transitions_.CancelComponent(comp);
+    const auto cancelled_slots = transitions_.CancelComponentAndCollectSlots(comp);
+    if (!in_ue_lifecycle_hook && backend_ && !cancelled_slots.empty() && backend_->IsComponentAlive(comp)) {
+        for (int sl : cancelled_slots) {
+            backend_->RestoreMaterialSlot(comp, sl);
+        }
+    }
     pending_author_layers_.erase(comp);
     if (active_drag_comp_ == comp) active_drag_comp_ = 0;
     for (auto& entry : interaction_owners_) {
@@ -1401,6 +1417,8 @@ size_t SpfUeRuntime::VerifyAndHealLatePhysics(
         if (!rules.empty()) {
             anim_chain_.SyncNativePhysicsRules(reg, rules);
             ++healed;
+        } else {
+            anim_chain_.ClearPendingPhysicsRetries(comp);
         }
     }
     return healed;
@@ -1780,7 +1798,14 @@ void SpfUeRuntime::ApplyCommands(
         }
         const uint32_t dmask = mask & kDirtyAll;
         const bool continuous_only_mask = (dmask & ~(kDirtyMorphs | kDirtyAnimVars | kDirtyMaterials)) == 0u;
-        for (auto& [comp, reg] : components_) {
+        // Snapshot keys so re-entrant UE callbacks (e.g. SpawnAndAttachMesh) can NEVER invalidate iterators!
+        std::vector<UeComponentHandle> comp_keys;
+        comp_keys.reserve(components_.size());
+        for (const auto& [comp, _] : components_) comp_keys.push_back(comp);
+        for (UeComponentHandle comp : comp_keys) {
+            auto cit = components_.find(comp);
+            if (cit == components_.end()) continue;
+            auto& reg = cit->second;
             if (!reg.HasMod(mod_id)) continue;
             if (reg.source == EntitySource::Ui && !cfg_.sync_ui_preview_with_world) continue;
             if (skip_hidden_continuous && continuous_only_mask && backend_->IsComponentHiddenFast(comp)) {
@@ -1811,7 +1836,13 @@ void SpfUeRuntime::ApplyCommands(
         } else if (global_pending_tr.decl != nullptr) {
             mod_tr = &global_pending_tr;
         }
-        for (auto& [comp, reg] : components_) {
+        std::vector<UeComponentHandle> comp_keys;
+        comp_keys.reserve(components_.size());
+        for (const auto& [comp, _] : components_) comp_keys.push_back(comp);
+        for (UeComponentHandle comp : comp_keys) {
+            auto cit = components_.find(comp);
+            if (cit == components_.end()) continue;
+            auto& reg = cit->second;
             if (!reg.HasMod(mod_id)) continue;
             if (reg.source == EntitySource::Ui && !cfg_.sync_ui_preview_with_world) continue;
             const std::string skey = reg.ComputeInstanceScopeKey(prog->instance_scope);
@@ -1824,7 +1855,13 @@ void SpfUeRuntime::ApplyCommands(
     }
 
     if (global_materials_dirty && !store.IsGlobalPaused()) {
-        for (auto& [comp, reg] : components_) {
+        std::vector<UeComponentHandle> comp_keys;
+        comp_keys.reserve(components_.size());
+        for (const auto& [comp, _] : components_) comp_keys.push_back(comp);
+        for (UeComponentHandle comp : comp_keys) {
+            auto cit = components_.find(comp);
+            if (cit == components_.end()) continue;
+            auto& reg = cit->second;
             if (cfg_.material_mods_only && reg.matched_mod_ids.empty()) continue;
             if (reg.source == EntitySource::Ui && !cfg_.sync_ui_preview_with_world) continue;
             ExprEvalContext ctx = env_ctx;
@@ -1837,7 +1874,13 @@ void SpfUeRuntime::ApplyCommands(
     if (global_physics_dirty && store.HasPhysicsRules() && !store.IsGlobalPaused()) {
         anim_chain_.ResetNonMatchingPhysicsCache();
         bool any_unlock_active = false;
-        for (auto& [comp, reg] : components_) {
+        std::vector<UeComponentHandle> comp_keys;
+        comp_keys.reserve(components_.size());
+        for (const auto& [comp, _] : components_) comp_keys.push_back(comp);
+        for (UeComponentHandle comp : comp_keys) {
+            auto cit = components_.find(comp);
+            if (cit == components_.end()) continue;
+            auto& reg = cit->second;
             if (reg.is_poseable_mesh || (reg.source == EntitySource::Ui && !cfg_.sync_ui_preview_with_world)) continue;
             ExprEvalContext ctx = env_ctx;
             reg.PopulateTargetContext(ctx);
@@ -1859,7 +1902,13 @@ void SpfUeRuntime::ApplyCommands(
     }
 
     if (global_attachments_dirty && store.HasGlobalAttachments() && !store.IsGlobalPaused()) {
-        for (auto& [comp, reg] : components_) {
+        std::vector<UeComponentHandle> comp_keys;
+        comp_keys.reserve(components_.size());
+        for (const auto& [comp, _] : components_) comp_keys.push_back(comp);
+        for (UeComponentHandle comp : comp_keys) {
+            auto cit = components_.find(comp);
+            if (cit == components_.end()) continue;
+            auto& reg = cit->second;
             if (reg.source == EntitySource::Ui && !cfg_.sync_ui_preview_with_world) continue;
             ExprEvalContext ctx = env_ctx;
             reg.PopulateTargetContext(ctx);
@@ -1902,19 +1951,27 @@ void SpfUeRuntime::StepFrame(double dt) {
 
 void SpfUeRuntime::RecountActiveGroundTraces() {
     size_t cnt = 0;
+    size_t active_unpaused_cnt = 0;
     uint32_t min_ms = 500u;
     for (const auto& [_, recs] : attachments_) {
         for (const auto& rec : recs) {
-            if (rec.is_niagara && rec.visible && rec.ground_trace_enabled && rec.child_component != 0) {
+            // Also count hidden-paused non-ground-traced Niagara so it wakes up when its parent unhides!
+            if (rec.is_niagara && rec.visible && (rec.ground_trace_enabled || rec.hidden_paused) &&
+                rec.child_component != 0) {
                 ++cnt;
-                const uint32_t iv = static_cast<uint32_t>(
-                    std::clamp(std::lround(static_cast<double>(rec.ground_trace_interval) * 1000.0), 16L, 500L));
-                if (iv < min_ms) min_ms = iv;
+                if (rec.ground_trace_enabled && !rec.hidden_paused) {
+                    ++active_unpaused_cnt;
+                    const uint32_t iv = static_cast<uint32_t>(
+                        std::clamp(std::lround(static_cast<double>(rec.ground_trace_interval) * 1000.0), 16L, 500L));
+                    if (iv < min_ms) min_ms = iv;
+                }
             }
         }
     }
     active_ground_trace_count_ = cnt;
-    min_ground_trace_interval_ms_ = (cnt > 0) ? min_ms : 50u;
+    // When every tracked Niagara sits on a hidden/pooled actor, poll at 4Hz (250ms) to detect unhide
+    // instead of waking the GameThread at 20-62Hz!
+    min_ground_trace_interval_ms_ = (active_unpaused_cnt > 0) ? min_ms : ((cnt > 0) ? 250u : 50u);
 }
 
 void SpfUeRuntime::RunSingleGroundTrace(
@@ -1972,8 +2029,17 @@ void SpfUeRuntime::StepNiagaraGroundTraces(double dt) {
     constexpr size_t kMaxTracesPerTick = 4u;
     std::vector<UeComponentHandle> dead_parents;
 
-    for (auto it = attachments_.begin(); it != attachments_.end(); ++it) {
-        const UeComponentHandle parent_comp = it->first;
+    // Collect parent handles in a flat list so round-robin ground_trace_cursor_ prevents >4 emitter starvation!
+    std::vector<UeComponentHandle> parent_keys;
+    parent_keys.reserve(attachments_.size());
+    for (const auto& [pc, _] : attachments_) parent_keys.push_back(pc);
+    const size_t np = parent_keys.size();
+    const size_t start_pi = (np > 0) ? (ground_trace_cursor_ % np) : 0u;
+
+    for (size_t step = 0; step < np; ++step) {
+        const UeComponentHandle parent_comp = parent_keys[(start_pi + step) % np];
+        auto it = attachments_.find(parent_comp);
+        if (it == attachments_.end()) continue;
         auto& recs = it->second;
         if (!backend_->IsComponentAlive(parent_comp)) {
             dead_parents.push_back(parent_comp);
@@ -1988,6 +2054,7 @@ void SpfUeRuntime::StepNiagaraGroundTraces(double dt) {
                 continue;
             }
             if (!backend_->IsComponentAlive(rec.child_component)) {
+                global_niagara_param_cache_.erase(rec.child_component);
                 rit = recs.erase(rit);
                 pruned_any = true;
                 continue;
@@ -2000,6 +2067,7 @@ void SpfUeRuntime::StepNiagaraGroundTraces(double dt) {
                     rec.hidden_paused = true;
                     rec.ground_trace_accum = 0.0;
                     rec.ground_trace_initialized = false;
+                    pruned_any = true;
                 }
                 ++tick_perf_.hidden_skips;
                 ++rit;
@@ -2008,6 +2076,7 @@ void SpfUeRuntime::StepNiagaraGroundTraces(double dt) {
                 backend_->SetNiagaraVisible(rec.child_component, true);
                 rec.hidden_paused = false;
                 rec.ground_trace_accum = 0.0;
+                pruned_any = true;
                 if (rec.ground_trace_enabled && traces_this_tick < kMaxTracesPerTick) {
                     RunSingleGroundTrace(parent_comp, rec, true);
                     ++traces_this_tick;
@@ -2029,6 +2098,12 @@ void SpfUeRuntime::StepNiagaraGroundTraces(double dt) {
             }
             ++rit;
         }
+        if (recs.empty()) {
+            attachments_.erase(it);
+        }
+    }
+    if (np > 1) {
+        ground_trace_cursor_ = (start_pi + 1u) % np;
     }
     for (UeComponentHandle dp : dead_parents) {
         OnComponentUnregistered(dp);
@@ -2841,18 +2916,28 @@ void SpfUeRuntime::ResyncAllComponents(const SpfStateStore& store, const ExprEva
         anim_chain_.ResetNonMatchingPhysicsCache();
         cached_mat_headers_.clear();
     }
-    if (store.IsGlobalPaused()) {
-        pending_author_layers_.clear();
+    if (store.IsGlobalPaused() || !cutscene_only) {
         const auto dissolve_slots = transitions_.ConsumeAllDissolveSlots();
         for (const auto& [dcomp, dslot] : dissolve_slots) {
-            if (dcomp != 0 && dslot >= 0) {
+            if (dcomp != 0 && dslot >= 0 && backend_->IsComponentAlive(dcomp)) {
                 backend_->RestoreMaterialSlot(dcomp, dslot);
             }
         }
     }
+    if (store.IsGlobalPaused()) {
+        pending_author_layers_.clear();
+    }
     bool any_unlock_active = false;
     std::vector<UeComponentHandle> expired;
-    for (auto& [comp, reg] : components_) {
+    // Snapshot keys before iterating so re-entrant UE lifecycle callbacks never invalidate iterators!
+    std::vector<UeComponentHandle> comp_keys;
+    comp_keys.reserve(components_.size());
+    for (const auto& [c, _] : components_) comp_keys.push_back(c);
+
+    for (UeComponentHandle comp : comp_keys) {
+        auto cit = components_.find(comp);
+        if (cit == components_.end()) continue;
+        auto& reg = cit->second;
         if (!reg.matched_mod_ids.empty()) {
             std::vector<std::string> surviving;
             surviving.reserve(reg.matched_mod_ids.size());
@@ -2863,9 +2948,16 @@ void SpfUeRuntime::ResyncAllComponents(const SpfStateStore& store, const ExprEva
                 reg.matched_mod_ids = std::move(surviving);
                 reg.matched_mod_id = reg.matched_mod_ids.empty() ? std::string{} : reg.matched_mod_ids.front();
                 anim_chain_.PruneUnmatchedModLayers(reg);
+                if (auto lit = last_applied_by_mod_.find(comp); lit != last_applied_by_mod_.end()) {
+                    for (auto mit = lit->second.begin(); mit != lit->second.end(); ) {
+                        if (!store.FindProgram(mit->first)) mit = lit->second.erase(mit);
+                        else ++mit;
+                    }
+                    if (lit->second.empty()) last_applied_by_mod_.erase(lit);
+                }
                 ++entity_count_revision_;
             }
-            if (reg.matched_mod_ids.empty() && !store.HasPhysicsRules() &&
+            if (reg.matched_mod_ids.empty() && !store.HasGlobalPhysicsRules() &&
                 !store.HasGlobalAttachments() &&
                 (!store.HasGlobalMaterialRules() || cfg_.material_mods_only)) {
                 RestoreGlobalMaterialSlotsForComponent(comp);
@@ -2873,7 +2965,7 @@ void SpfUeRuntime::ResyncAllComponents(const SpfStateStore& store, const ExprEva
                 continue;
             }
         }
-        if (reg.matched_mod_ids.empty() && !store.HasPhysicsRules() &&
+        if (reg.matched_mod_ids.empty() && !store.HasGlobalPhysicsRules() &&
             !store.HasGlobalAttachments() &&
             (!store.HasGlobalMaterialRules() || cfg_.material_mods_only)) {
             RestoreGlobalMaterialSlotsForComponent(comp);
@@ -2930,45 +3022,71 @@ void SpfUeRuntime::ResyncAllComponents(const SpfStateStore& store, const ExprEva
             }
             anim_chain_.RemoveComponent(comp, true);
         } else {
-            for (const auto& mid : reg.matched_mod_ids) {
+            // Honor cutscene_only: non-cutscene world/NPC components use diff-only apply (0 redundant ProcessEvents
+            // unless expressions depend on game.in_cutscene!) and skip redundant live physics re-init on camera cuts!
+            const bool force_comp_apply = !cutscene_only || (reg.source == EntitySource::Cutscene);
+            bool synced_native_phys = false;
+            const std::vector<std::string> mod_ids_copy = reg.matched_mod_ids;
+            for (const auto& mid : mod_ids_copy) {
                 if (const ModProgram* prog = store.FindProgram(mid)) {
-                    if (reg.source != EntitySource::Ui || cfg_.sync_ui_preview_with_world) {
-                        ApplyComponentState(reg, *prog, store, env_ctx, nullptr, kDirtyAll, true, true);
+                    auto cur_cit = components_.find(comp);
+                    if (cur_cit == components_.end()) break;
+                    if (cur_cit->second.source != EntitySource::Ui || cfg_.sync_ui_preview_with_world) {
+                        ApplyComponentState(cur_cit->second, *prog, store, env_ctx, nullptr, kDirtyAll, force_comp_apply, true);
+                        synced_native_phys = true;
                     }
                 }
             }
-            if (reg.source != EntitySource::Ui || cfg_.sync_ui_preview_with_world) {
+            cit = components_.find(comp);
+            if (cit == components_.end()) continue;
+            auto& cur_reg = cit->second;
+            if (cur_reg.source != EntitySource::Ui || cfg_.sync_ui_preview_with_world) {
                 ExprEvalContext ctx = env_ctx;
-                reg.PopulateTargetContext(ctx);
-                const auto gm_rules = store.EvaluateGlobalMaterialRulesForMods(ctx, reg.matched_mod_ids);
-                ApplyGlobalMaterialRulesToComponent(reg, gm_rules);
+                cur_reg.PopulateTargetContext(ctx);
+                const auto gm_rules = store.EvaluateGlobalMaterialRulesForMods(ctx, cur_reg.matched_mod_ids);
+                ApplyGlobalMaterialRulesToComponent(cur_reg, gm_rules);
                 if (store.HasGlobalAttachments()) {
                     const auto ga_evals = store.EvaluateGlobalAttachments(ctx);
-                    SyncGlobalAttachmentsForComponent(reg, ga_evals);
+                    SyncGlobalAttachmentsForComponent(cur_reg, ga_evals);
                 } else if (auto ait = attachments_.find(comp); ait != attachments_.end()) {
-                    for (auto& rec : ait->second) {
-                        if (rec.is_global && rec.child_component != 0 && rec.visible) {
-                            if (rec.is_niagara) backend_->SetNiagaraVisible(rec.child_component, false);
-                            else backend_->SetAttachmentVisible(rec.child_component, false);
-                            rec.visible = false;
+                    // Destroy & erase orphaned global attachments when all global attachment mods were removed on F10!
+                    auto& recs = ait->second;
+                    for (auto rit = recs.begin(); rit != recs.end(); ) {
+                        if (rit->is_global) {
+                            if (rit->child_component != 0) {
+                                global_niagara_param_cache_.erase(rit->child_component);
+                                if (rit->is_niagara) backend_->DestroyNiagara(rit->child_component);
+                                else backend_->DestroyAttachment(rit->child_component);
+                            }
+                            rit = recs.erase(rit);
+                        } else {
+                            ++rit;
                         }
                     }
+                    if (recs.empty()) attachments_.erase(ait);
                 }
             }
-            if (!reg.is_poseable_mesh && (cfg_.sync_ui_preview_with_world || reg.source != EntitySource::Ui)) {
-                ExprEvalContext ctx = env_ctx;
-                reg.PopulateTargetContext(ctx);
-                const auto rules = EvaluateMergedPhysicsRulesForComponent(store, ctx, reg);
-                for (const auto& r : rules) {
-                    if (r.unlock_excluded) any_unlock_active = true;
+            cit = components_.find(comp);
+            if (cit == components_.end()) continue;
+            auto& phys_reg = cit->second;
+            if (!synced_native_phys && !phys_reg.is_poseable_mesh &&
+                (cfg_.sync_ui_preview_with_world || phys_reg.source != EntitySource::Ui)) {
+                if (!cutscene_only || phys_reg.source == EntitySource::Cutscene || !phys_reg.matched_mod_ids.empty() ||
+                    store.HasGlobalPhysicsRules()) {
+                    ExprEvalContext ctx = env_ctx;
+                    phys_reg.PopulateTargetContext(ctx);
+                    const auto rules = EvaluateMergedPhysicsRulesForComponent(store, ctx, phys_reg);
+                    for (const auto& r : rules) {
+                        if (r.unlock_excluded) any_unlock_active = true;
+                    }
+                    anim_chain_.SyncNativePhysicsRules(phys_reg, rules, force_comp_apply);
                 }
-                anim_chain_.SyncNativePhysicsRules(reg, rules, true);
             }
         }
     }
     for (auto comp : expired) OnComponentUnregistered(comp);
     RecountActiveGroundTraces();
-    if (store.IsGlobalPaused() || !any_unlock_active) {
+    if (store.IsGlobalPaused() || (!cutscene_only && !any_unlock_active && !anim_chain_.HasAnyLiveUnlockRule())) {
         const auto unlocked_comps = anim_chain_.ConsumeCdoUnlockedComponents();
         backend_->RestoreUnlockedExcludedPhysicsBones();
         for (UeComponentHandle uc : unlocked_comps) {
@@ -3307,11 +3425,16 @@ void SpfUeRuntime::ApplyComponentState(
                         tr.edge_color, tr.reverse_direction);
                     backend_->SetMaterialSectionVisible(reg.component, 0, sec_idx, ts.effective_visible);
                     comp_sec_vis[sec_idx] = ts.effective_visible;
-                    if (!tr.dissolve_parent_path.empty() && !ts.reversed_in_flight) {
-                        backend_->BeginMaterialSlotDissolve(
-                            reg.component, sec_idx, tr.dissolve_parent_path, tr.progress_param,
-                            static_cast<float>(ts.param_value), tr.has_edge_color, tr.edge_color_param,
-                            tr.edge_color, tr.reverse_direction);
+                    if (!tr.dissolve_parent_path.empty() && !transitions_.HasClonedDissolveMid(reg.component, sec_idx)) {
+                        if (backend_->BeginMaterialSlotDissolve(
+                                reg.component, sec_idx, tr.dissolve_parent_path, tr.progress_param,
+                                static_cast<float>(ts.param_value), tr.has_edge_color, tr.edge_color_param,
+                                tr.edge_color, tr.reverse_direction)) {
+                            transitions_.MarkClonedDissolveMid(reg.component, sec_idx);
+                        } else if (!tr.progress_param.empty()) {
+                            backend_->SetMaterialScalarParam(
+                                reg.component, sec_idx, tr.progress_param, static_cast<float>(ts.param_value));
+                        }
                     } else if (!tr.progress_param.empty()) {
                         backend_->SetMaterialScalarParam(
                             reg.component, sec_idx, tr.progress_param, static_cast<float>(ts.param_value));
@@ -3337,12 +3460,14 @@ void SpfUeRuntime::ApplyComponentState(
         // Reconcile any section previously managed by this mod that is no longer in app.section_visible
         for (const auto& [old_sec, _old_v] : prev_sections) {
             if (state.section_visible.count(old_sec) > 0) continue;
+            bool had_dissolve = false;
+            if (transitions_.CancelSection(reg.component, old_sec, &had_dissolve) && had_dissolve) {
+                RecompositeMaterialSlot(reg, old_sec);
+            }
             bool remaining_vis = true;
             if (ComputeCompositedSectionVisibility(reg, old_sec, remaining_vis)) {
-                if (!transitions_.HasActiveFor(reg.component, old_sec)) {
-                    backend_->SetMaterialSectionVisible(reg.component, 0, old_sec, remaining_vis);
-                    comp_sec_vis[old_sec] = remaining_vis;
-                }
+                backend_->SetMaterialSectionVisible(reg.component, 0, old_sec, remaining_vis);
+                comp_sec_vis[old_sec] = remaining_vis;
             } else {
                 comp_sec_vis.erase(old_sec);
                 backend_->SetMaterialSectionVisible(reg.component, 0, old_sec, true);
@@ -3375,6 +3500,9 @@ void SpfUeRuntime::ApplyComponentState(
             if (state.morph_values.size() != app.morph_values.size()) {
                 for (auto it = state.morph_values.begin(); it != state.morph_values.end(); ) {
                     if (app.morph_values.find(it->first) == app.morph_values.end()) {
+                        if (std::fabs(it->second) > 1e-4) {
+                            backend_->SetMorphTargetWeight(reg.component, it->first, 0.0f);
+                        }
                         it = state.morph_values.erase(it);
                     } else {
                         ++it;
@@ -3405,6 +3533,11 @@ void SpfUeRuntime::ApplyComponentState(
                     backend_->SetMorphTargetWeight(reg.component, mname, static_cast<float>(composite_morph(mname)));
                 }
             }
+            for (const auto& [mname, old_w] : prev_morphs) {
+                if (state.morph_values.find(mname) == state.morph_values.end() && std::fabs(old_w) > 1e-4) {
+                    backend_->SetMorphTargetWeight(reg.component, mname, static_cast<float>(composite_morph(mname)));
+                }
+            }
         }
     }
 
@@ -3413,6 +3546,8 @@ void SpfUeRuntime::ApplyComponentState(
         ScopedUsAccum anim_var_timer(tick_perf_.anim_var_us);
         anim_scalar_batch_scratch_.clear();
         anim_vec_batch_scratch_.clear();
+        std::vector<std::string> dropped_av_names;
+        std::vector<std::string> dropped_avv_names;
         const bool multi_mod = reg.matched_mod_ids.size() > 1;
         if (!multi_mod) {
             for (const auto& [pname, val] : app.anim_vars) {
@@ -3426,10 +3561,14 @@ void SpfUeRuntime::ApplyComponentState(
             if (state.anim_vars.size() != app.anim_vars.size()) {
                 for (auto it = state.anim_vars.begin(); it != state.anim_vars.end(); ) {
                     if (app.anim_vars.find(it->first) == app.anim_vars.end()) {
+                        if (std::fabs(it->second) > 1e-4) dropped_av_names.push_back(it->first);
                         it = state.anim_vars.erase(it);
                     } else {
                         ++it;
                     }
+                }
+                for (const auto& dn : dropped_av_names) {
+                    anim_scalar_batch_scratch_.push_back({&dn, 0.0});
                 }
             }
             for (const auto& [pname, v3] : app.anim_vec_vars) {
@@ -3446,10 +3585,17 @@ void SpfUeRuntime::ApplyComponentState(
             if (state.anim_vec_vars.size() != app.anim_vec_vars.size()) {
                 for (auto it = state.anim_vec_vars.begin(); it != state.anim_vec_vars.end(); ) {
                     if (app.anim_vec_vars.find(it->first) == app.anim_vec_vars.end()) {
+                        if (std::fabs(it->second[0]) > 1e-4f || std::fabs(it->second[1]) > 1e-4f ||
+                            std::fabs(it->second[2]) > 1e-4f) {
+                            dropped_avv_names.push_back(it->first);
+                        }
                         it = state.anim_vec_vars.erase(it);
                     } else {
                         ++it;
                     }
+                }
+                for (const auto& dn : dropped_avv_names) {
+                    anim_vec_batch_scratch_.push_back({&dn, {0.0f, 0.0f, 0.0f}});
                 }
             }
             if (!anim_scalar_batch_scratch_.empty() || !anim_vec_batch_scratch_.empty()) {
@@ -3461,6 +3607,36 @@ void SpfUeRuntime::ApplyComponentState(
             const auto prev_avv = std::move(state.anim_vec_vars);
             state.anim_vars = std::move(app.anim_vars);
             state.anim_vec_vars = std::move(app.anim_vec_vars);
+            auto composite_av = [&](const std::string& pname) -> double {
+                double best = 0.0;
+                for (const auto& mid : reg.matched_mod_ids) {
+                    const auto mit = mod_map.find(mid);
+                    if (mit == mod_map.end()) continue;
+                    const auto av = mit->second.anim_vars.find(pname);
+                    if (av != mit->second.anim_vars.end() && std::fabs(av->second) >= std::fabs(best)) {
+                        best = av->second;
+                    }
+                }
+                return best;
+            };
+            auto composite_avv = [&](const std::string& pname) -> std::array<float, 3> {
+                std::array<float, 3> best{0.0f, 0.0f, 0.0f};
+                float best_n2 = -1.0f;
+                for (const auto& mid : reg.matched_mod_ids) {
+                    const auto mit = mod_map.find(mid);
+                    if (mit == mod_map.end()) continue;
+                    const auto av = mit->second.anim_vec_vars.find(pname);
+                    if (av != mit->second.anim_vec_vars.end()) {
+                        const auto& c = av->second;
+                        const float n2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+                        if (n2 >= best_n2) {
+                            best_n2 = n2;
+                            best = c;
+                        }
+                    }
+                }
+                return best;
+            };
             for (const auto& [pname, val] : state.anim_vars) {
                 bool changed = !has_prev || refresh_vars;
                 if (has_prev && !refresh_vars) {
@@ -3468,16 +3644,12 @@ void SpfUeRuntime::ApplyComponentState(
                     changed = (pa == prev_av.end() || std::fabs(pa->second - val) > 1e-4);
                 }
                 if (changed) {
-                    double best = 0.0;
-                    for (const auto& mid : reg.matched_mod_ids) {
-                        const auto mit = mod_map.find(mid);
-                        if (mit == mod_map.end()) continue;
-                        const auto av = mit->second.anim_vars.find(pname);
-                        if (av != mit->second.anim_vars.end() && std::fabs(av->second) >= std::fabs(best)) {
-                            best = av->second;
-                        }
-                    }
-                    anim_scalar_batch_scratch_.push_back({&pname, best});
+                    anim_scalar_batch_scratch_.push_back({&pname, composite_av(pname)});
+                }
+            }
+            for (const auto& [pname, old_v] : prev_av) {
+                if (state.anim_vars.find(pname) == state.anim_vars.end() && std::fabs(old_v) > 1e-4) {
+                    anim_scalar_batch_scratch_.push_back({&pname, composite_av(pname)});
                 }
             }
             for (const auto& [pname, v3] : state.anim_vec_vars) {
@@ -3490,22 +3662,13 @@ void SpfUeRuntime::ApplyComponentState(
                                std::fabs(pv->second[2] - v3[2]) > 1e-4f);
                 }
                 if (changed) {
-                    std::array<float, 3> best{0.0f, 0.0f, 0.0f};
-                    float best_n2 = -1.0f;
-                    for (const auto& mid : reg.matched_mod_ids) {
-                        const auto mit = mod_map.find(mid);
-                        if (mit == mod_map.end()) continue;
-                        const auto av = mit->second.anim_vec_vars.find(pname);
-                        if (av != mit->second.anim_vec_vars.end()) {
-                            const auto& c = av->second;
-                            const float n2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
-                            if (n2 >= best_n2) {
-                                best_n2 = n2;
-                                best = c;
-                            }
-                        }
-                    }
-                    anim_vec_batch_scratch_.push_back({&pname, best});
+                    anim_vec_batch_scratch_.push_back({&pname, composite_avv(pname)});
+                }
+            }
+            for (const auto& [pname, old_v] : prev_avv) {
+                if (state.anim_vec_vars.find(pname) == state.anim_vec_vars.end() &&
+                    (std::fabs(old_v[0]) > 1e-4f || std::fabs(old_v[1]) > 1e-4f || std::fabs(old_v[2]) > 1e-4f)) {
+                    anim_vec_batch_scratch_.push_back({&pname, composite_avv(pname)});
                 }
             }
             if (!anim_scalar_batch_scratch_.empty() || !anim_vec_batch_scratch_.empty()) {
@@ -3664,6 +3827,7 @@ void SpfUeRuntime::ApplyComponentState(
                 if (!kept) dropped_slots.insert(pvc.slot_index);
             }
         }
+        std::unordered_set<int> replaced_slots;
         // O(M) indexed diff for large material lists (> 8 items); tiny linear scan otherwise (zero alloc!)
         if (!app.mat_assets.empty()) {
             std::unordered_map<int, std::string_view> prev_idx;
@@ -3688,7 +3852,10 @@ void SpfUeRuntime::ApplyComponentState(
                         }
                     }
                 }
-                if (changed) backend_->SetMaterialAsset(reg.component, ma.slot_index, ma.material_ue_path);
+                if (changed) {
+                    backend_->SetMaterialAsset(reg.component, ma.slot_index, ma.material_ue_path);
+                    replaced_slots.insert(ma.slot_index);
+                }
             }
         }
         if (!app.mat_opacities.empty()) {
@@ -3699,13 +3866,15 @@ void SpfUeRuntime::ApplyComponentState(
             }
             for (const auto& op : app.mat_opacities) {
                 if (op.slot_index < 0 || dropped_slots.count(op.slot_index) > 0) continue;
-                bool changed = !has_prev;
-                if (has_prev) {
+                bool changed = !has_prev || (replaced_slots.count(op.slot_index) > 0);
+                bool mode_swapped = false;
+                if (!changed && has_prev) {
                     if (!prev_idx.empty()) {
                         const auto it = prev_idx.find(op.slot_index);
                         changed = (it == prev_idx.end() ||
                                    std::fabs(it->second->opacity - op.opacity) > 1e-4f ||
                                    it->second->translucent_mode != op.translucent_mode);
+                        mode_swapped = (it == prev_idx.end() || it->second->translucent_mode != op.translucent_mode);
                     } else {
                         changed = true;
                         for (const auto& pop : state.mat_opacities) {
@@ -3715,6 +3884,9 @@ void SpfUeRuntime::ApplyComponentState(
                                 changed = false;
                                 break;
                             }
+                            if (pop.slot_index == op.slot_index && pop.translucent_mode != op.translucent_mode) {
+                                mode_swapped = true;
+                            }
                         }
                     }
                 }
@@ -3722,6 +3894,7 @@ void SpfUeRuntime::ApplyComponentState(
                     backend_->SetMaterialSlotOpacity(
                         reg.component, op.slot_index, op.opacity, op.translucent_mode,
                         op.translucent_parent_path, op.opacity_param_name);
+                    if (mode_swapped || op.translucent_mode) replaced_slots.insert(op.slot_index);
                 }
             }
         }
@@ -3739,8 +3912,8 @@ void SpfUeRuntime::ApplyComponentState(
             for (size_t i = 0; i < app.mat_textures.size(); ++i) {
                 const auto& tx = app.mat_textures[i];
                 if (dropped_slots.count(tx.slot_index) > 0) continue;
-                bool changed = !has_prev;
-                if (has_prev) {
+                bool changed = !has_prev || (replaced_slots.count(tx.slot_index) > 0);
+                if (!changed && has_prev) {
                     if (i < state.mat_textures.size() &&
                         state.mat_textures[i].slot_index == tx.slot_index &&
                         state.mat_textures[i].param_name == tx.param_name) {
@@ -3775,8 +3948,8 @@ void SpfUeRuntime::ApplyComponentState(
             for (size_t i = 0; i < app.mat_scalars.size(); ++i) {
                 const auto& sc = app.mat_scalars[i];
                 if (dropped_slots.count(sc.slot_index) > 0) continue;
-                bool changed = !has_prev;
-                if (has_prev) {
+                bool changed = !has_prev || (replaced_slots.count(sc.slot_index) > 0);
+                if (!changed && has_prev) {
                     if (i < state.mat_scalars.size() &&
                         state.mat_scalars[i].slot_index == sc.slot_index &&
                         state.mat_scalars[i].param_name == sc.param_name) {
@@ -3810,8 +3983,8 @@ void SpfUeRuntime::ApplyComponentState(
             for (size_t i = 0; i < app.mat_vectors.size(); ++i) {
                 const auto& vc = app.mat_vectors[i];
                 if (dropped_slots.count(vc.slot_index) > 0) continue;
-                bool changed = !has_prev;
-                if (has_prev) {
+                bool changed = !has_prev || (replaced_slots.count(vc.slot_index) > 0);
+                if (!changed && has_prev) {
                     if (i < state.mat_vectors.size() &&
                         state.mat_vectors[i].slot_index == vc.slot_index &&
                         state.mat_vectors[i].param_name == vc.param_name) {
@@ -3884,7 +4057,12 @@ void SpfUeRuntime::SyncAttachments(
     const SectionAppearanceState& app_state,
     const SectionAppearanceState* prev_state) {
     if (!backend_) return;
-    auto& recs = attachments_[reg.component];
+    const bool has_local_decls = std::any_of(
+        prog.attachments.begin(), prog.attachments.end(),
+        [](const AttachmentDecl& d) { return d.scope != RuleScope::Global; });
+    auto ait = attachments_.find(reg.component);
+    if (!has_local_decls && ait == attachments_.end()) return;
+    auto& recs = (ait != attachments_.end()) ? ait->second : attachments_[reg.component];
 
     // Prune orphaned attachments for this mod removed/renamed across F10 hot-reload!
     bool pruned_orphan = false;
@@ -3919,6 +4097,11 @@ void SpfUeRuntime::SyncAttachments(
         auto found = std::find_if(recs.begin(), recs.end(), [&](const UeAttachmentRuntimeRecord& r) {
             return r.mod_id == prog.mod_id && r.attachment_id == decl.id;
         });
+        if (found != recs.end() && found->child_component != 0 && !backend_->IsComponentAlive(found->child_component)) {
+            global_niagara_param_cache_.erase(found->child_component);
+            recs.erase(found);
+            found = recs.end();
+        }
 
         auto apply_niagara_params = [&](UeComponentHandle ncomp, bool force_all) {
             const auto npit = app_state.attachment_niagara_params.find(decl.id);
@@ -4075,6 +4258,7 @@ void SpfUeRuntime::SyncAttachments(
             }
         }
     }
+    if (recs.empty()) attachments_.erase(reg.component);
     RecountActiveGroundTraces();
 }
 
@@ -4082,7 +4266,9 @@ void SpfUeRuntime::SyncGlobalAttachmentsForComponent(
     const UeRegisteredComponent& reg,
     const std::vector<GlobalAttachmentEvaluation>& evals) {
     if (!backend_) return;
-    auto& recs = attachments_[reg.component];
+    auto ait = attachments_.find(reg.component);
+    if (evals.empty() && ait == attachments_.end()) return;
+    auto& recs = (ait != attachments_.end()) ? ait->second : attachments_[reg.component];
     const std::vector<std::string_view> mesh_cands = {reg.mesh_ue_path, reg.mesh_short_name};
 
     std::unordered_set<std::string> touched_keys;
@@ -4149,6 +4335,11 @@ void SpfUeRuntime::SyncGlobalAttachmentsForComponent(
         auto found = std::find_if(recs.begin(), recs.end(), [&](const UeAttachmentRuntimeRecord& r) {
             return r.is_global && r.mod_id == ev.mod_id && r.attachment_id == decl.id;
         });
+        if (found != recs.end() && found->child_component != 0 && !backend_->IsComponentAlive(found->child_component)) {
+            global_niagara_param_cache_.erase(found->child_component);
+            recs.erase(found);
+            found = recs.end();
+        }
 
         const bool parent_hidden = backend_->IsComponentHiddenFast(reg.component);
         if (found == recs.end()) {
@@ -4260,6 +4451,7 @@ void SpfUeRuntime::SyncGlobalAttachmentsForComponent(
             rec.ground_trace_initialized = false;
         }
     }
+    if (recs.empty()) attachments_.erase(reg.component);
     RecountActiveGroundTraces();
 }
 
@@ -4381,16 +4573,19 @@ bool SpfUeRuntime::HasBoundPointerConsumer(const SpfStateStore& store) const {
 bool SpfUeRuntime::AllBoundPointersRequireCursor(const SpfStateStore& store) const {
     if (!active_drag_mod_.empty()) return false;
     if (store.IsGlobalPaused() || components_.empty() || !store.AnyPointerConsumer()) return true;
+    const auto& bound_mods = BoundModIdsFast();
     for (const auto& prog : store.Programs()) {
         if (!prog.uses_pointer_or_interact) continue;
         if (!store.IsModInteractEnabled(prog.mod_id)) continue;
-        // If any bound mod reads raw mouse.* in expressions without [Interact*], cannot gate on cursor!
-        if (prog.interacts.empty()) {
-            for (const auto& [_, reg] : components_) {
-                if (reg.HasMod(prog.mod_id)) return false;
+        const bool is_bound = (bound_mods.count(prog.mod_id) > 0);
+        if (!is_bound) {
+            // Even when a LogicMod / unbound mod has no matched mesh, Global [Interact*] zones still bind!
+            for (const auto& decl : prog.interacts) {
+                if (decl.scope == RuleScope::Global && !decl.require_cursor) return false;
             }
             continue;
         }
+        if (prog.interacts.empty()) return false;
         for (const auto& decl : prog.interacts) {
             if (!decl.require_cursor) return false;
         }

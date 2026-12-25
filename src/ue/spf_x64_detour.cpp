@@ -14,6 +14,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #endif
 
 namespace spf {
@@ -263,6 +264,79 @@ bool DecodeModRMAndSib(
 }
 
 #ifdef _WIN32
+bool IsRangeCommittedAndReadable(const uint8_t* addr, size_t len) {
+    if (!addr || len == 0) return false;
+    uintptr_t cur = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t end = cur + len;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT) return false;
+        const DWORD p = mbi.Protect & 0xFFu;
+        if (p == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD) != 0) return false;
+        const uintptr_t reg_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (reg_end <= cur) return false;
+        cur = reg_end;
+    }
+    return true;
+}
+
+// Suspends sibling threads in this process while patching [patch_start, patch_end), retrying briefly if any
+// thread's RIP is mid-window so 5-byte/14-byte inline code writes can NEVER cause torn instruction execution!
+class ScopedSiblingThreadFreeze {
+public:
+    void FreezeOutsideRange(uintptr_t range_start, uintptr_t range_end) {
+        const DWORD self_pid = GetCurrentProcessId();
+        const DWORD self_tid = GetCurrentThreadId();
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (snap == INVALID_HANDLE_VALUE) return;
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            bool any_inside = false;
+            if (Thread32First(snap, &te)) {
+                do {
+                    if (te.th32OwnerProcessID != self_pid || te.th32ThreadID == self_tid) continue;
+                    HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
+                    if (!th) continue;
+                    if (SuspendThread(th) != static_cast<DWORD>(-1)) {
+                        suspended_.push_back(th);
+                        CONTEXT ctx{};
+                        ctx.ContextFlags = CONTEXT_CONTROL;
+                        if (GetThreadContext(th, &ctx)) {
+                            const uintptr_t rip = static_cast<uintptr_t>(ctx.Rip);
+                            if (rip >= range_start && rip < range_end) {
+                                any_inside = true;
+                            }
+                        }
+                    } else {
+                        CloseHandle(th);
+                    }
+                } while (Thread32Next(snap, &te));
+            }
+            CloseHandle(snap);
+            if (!any_inside) return;
+            ResumeAll();
+            Sleep(1);
+        }
+    }
+
+    void ResumeAll() {
+        for (HANDLE th : suspended_) {
+            ResumeThread(th);
+            CloseHandle(th);
+        }
+        suspended_.clear();
+    }
+
+    ~ScopedSiblingThreadFreeze() { ResumeAll(); }
+
+private:
+    std::vector<HANDLE> suspended_;
+};
+
 void* AllocNearExecutableMemory(void* target, size_t size) {
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
@@ -408,7 +482,7 @@ X64InsnInfo DecodeX64Insn(const uint8_t* code, size_t max_bytes, uintptr_t rip_a
             pos += 3; // C4 + 2 bytes
         } else { // EVEX 62
             if (pos + 5 > max_bytes) return info;
-            map_sel = code[pos + 1] & 0x03u;
+            map_sel = code[pos + 1] & 0x07u;
             pos += 4; // 62 + 3 bytes
         }
         const uint8_t op = code[pos++];
@@ -486,7 +560,7 @@ X64InsnInfo DecodeX64Insn(const uint8_t* code, size_t max_bytes, uintptr_t rip_a
             pos += 2;
             break;
         case kF_ImmZ: {
-            const size_t sz = has_66 ? 2u : 4u;
+            const size_t sz = (!rex_w && has_66) ? 2u : 4u;
             if (pos + sz > max_bytes) return {};
             pos += sz;
             break;
@@ -518,7 +592,7 @@ X64InsnInfo DecodeX64Insn(const uint8_t* code, size_t max_bytes, uintptr_t rip_a
         case kF_Grp3V: {
             const uint8_t reg = (modrm >> 3) & 7u;
             if (reg == 0u || reg == 1u) { // TEST r/m, immZ
-                const size_t sz = has_66 ? 2u : 4u;
+                const size_t sz = (!rex_w && has_66) ? 2u : 4u;
                 if (pos + sz > max_bytes) return {};
                 pos += sz;
             }
@@ -581,13 +655,8 @@ bool X64Detour::Install(void* target, void* detour, void** out_trampoline, std::
     return fail("X64Detour only supported on Win64");
 #else
     auto* tgt = static_cast<uint8_t*>(target);
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(tgt, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
-        return fail("Target page not committed");
-    }
-    const DWORD p = mbi.Protect & 0xFFu;
-    if (p == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD) != 0) {
-        return fail("Target page not readable");
+    if (!IsRangeCommittedAndReadable(tgt, 32u)) {
+        return fail("Target 32-byte window not committed/readable");
     }
 
     // Allocate near RWX slot (relay + trampoline) from shared 4 KiB slab pool (0 extra VirtualQuery/VirtualAlloc!)
@@ -721,32 +790,36 @@ bool X64Detour::Install(void* target, void* detour, void** out_trampoline, std::
         return fail("VirtualProtect(RWX) failed on target");
     }
 
-    if (use_near_jmp) {
-        // Always write tgt[0..7] via a single atomic 8-byte exchange (even when src_pos > 8):
-        // CPU enters at tgt[0] -> jumps immediately to relay -> trampoline executes stolen [0..src_pos-1]
-        // and resumes at tgt+src_pos, so tgt[8..src_pos-1] never needs to be overwritten or torn!
-        uint8_t patch[8]{};
-        std::memcpy(patch, tgt, 8u);
-        patch[0] = 0xE9;
-        const int32_t rel = static_cast<int32_t>(
-            static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay)) -
-            static_cast<int64_t>(reinterpret_cast<uintptr_t>(tgt) + 5u));
-        WriteI32Le(patch + 1, rel);
-        for (size_t i = 5; i < src_pos && i < 8u; ++i) patch[i] = 0x90;
-        uint64_t new_q = 0;
-        std::memcpy(&new_q, patch, sizeof(new_q));
-        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(tgt), static_cast<LONG64>(new_q));
-    } else {
-        tgt[0] = 0xFF;
-        tgt[1] = 0x25;
-        WriteI32Le(tgt + 2, 0);
-        WriteU64Le(tgt + 6, reinterpret_cast<uintptr_t>(detour));
-        for (size_t i = 14; i < src_pos; ++i) tgt[i] = 0x90;
+    {
+        ScopedSiblingThreadFreeze freezer;
+        freezer.FreezeOutsideRange(reinterpret_cast<uintptr_t>(tgt), reinterpret_cast<uintptr_t>(tgt) + src_pos);
+        if (use_near_jmp) {
+            // Always write tgt[0..7] via a single atomic 8-byte exchange (even when src_pos > 8):
+            // CPU enters at tgt[0] -> jumps immediately to relay -> trampoline executes stolen [0..src_pos-1]
+            // and resumes at tgt+src_pos, so tgt[8..src_pos-1] never needs to be overwritten or torn!
+            uint8_t patch[8]{};
+            std::memcpy(patch, tgt, 8u);
+            patch[0] = 0xE9;
+            const int32_t rel = static_cast<int32_t>(
+                static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay)) -
+                static_cast<int64_t>(reinterpret_cast<uintptr_t>(tgt) + 5u));
+            WriteI32Le(patch + 1, rel);
+            for (size_t i = 5; i < src_pos && i < 8u; ++i) patch[i] = 0x90;
+            uint64_t new_q = 0;
+            std::memcpy(&new_q, patch, sizeof(new_q));
+            InterlockedExchange64(reinterpret_cast<volatile LONG64*>(tgt), static_cast<LONG64>(new_q));
+        } else {
+            tgt[0] = 0xFF;
+            tgt[1] = 0x25;
+            WriteI32Le(tgt + 2, 0);
+            WriteU64Le(tgt + 6, reinterpret_cast<uintptr_t>(detour));
+            for (size_t i = 14; i < src_pos; ++i) tgt[i] = 0x90;
+        }
+        FlushInstructionCache(GetCurrentProcess(), tgt, prot_len);
     }
 
     DWORD dummy = 0;
     VirtualProtect(tgt, prot_len, old_prot, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), tgt, prot_len);
 
     target_ = target;
     trampoline_ = tramp;
@@ -767,20 +840,26 @@ void X64Detour::UnpatchTarget() {
         const size_t prot_len = used_near_jmp_ ? 8u : stolen_len_;
         DWORD old_prot = 0;
         if (VirtualProtect(target_, prot_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
-            if (used_near_jmp_) {
-                uint8_t cur[8]{};
-                std::memcpy(cur, target_, 8u);
-                const size_t restore_len = std::min<size_t>(stolen_len_, 8u);
-                std::memcpy(cur, orig_bytes_, restore_len);
-                uint64_t q = 0;
-                std::memcpy(&q, cur, sizeof(q));
-                InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target_), static_cast<LONG64>(q));
-            } else {
-                std::memcpy(target_, orig_bytes_, stolen_len_);
+            {
+                ScopedSiblingThreadFreeze freezer;
+                freezer.FreezeOutsideRange(
+                    reinterpret_cast<uintptr_t>(target_),
+                    reinterpret_cast<uintptr_t>(target_) + stolen_len_);
+                if (used_near_jmp_) {
+                    uint8_t cur[8]{};
+                    std::memcpy(cur, target_, 8u);
+                    const size_t restore_len = std::min<size_t>(stolen_len_, 8u);
+                    std::memcpy(cur, orig_bytes_, restore_len);
+                    uint64_t q = 0;
+                    std::memcpy(&q, cur, sizeof(q));
+                    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target_), static_cast<LONG64>(q));
+                } else {
+                    std::memcpy(target_, orig_bytes_, stolen_len_);
+                }
+                FlushInstructionCache(GetCurrentProcess(), target_, prot_len);
             }
             DWORD dummy = 0;
             VirtualProtect(target_, prot_len, old_prot, &dummy);
-            FlushInstructionCache(GetCurrentProcess(), target_, prot_len);
         }
     }
 #endif
@@ -801,14 +880,24 @@ void X64Detour::ReleaseTrampoline() {
     alloc_block_ = nullptr;
 }
 
+void X64Detour::DetachAndLeak() {
+    patched_ = false;
+    installed_ = false;
+    target_ = nullptr;
+    trampoline_ = nullptr;
+    alloc_block_ = nullptr;
+    stolen_len_ = 0;
+    used_near_jmp_ = false;
+}
+
 void X64Detour::Uninstall() {
     if (!installed_ && !patched_ && !alloc_block_) return;
     const bool had_patch = patched_;
     UnpatchTarget();
 #ifdef _WIN32
     if (had_patch && alloc_block_) {
-        // Brief grace period so any thread currently exiting the relay/trampoline finishes before releasing slot.
-        Sleep(1);
+        // Grace period so any thread currently exiting the relay/trampoline finishes before releasing slot.
+        Sleep(10);
     }
 #endif
     ReleaseTrampoline();

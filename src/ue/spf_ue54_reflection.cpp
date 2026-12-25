@@ -61,7 +61,8 @@ bool TryParseI32(std::string_view sv, int32_t& out) {
 
 bool TryParseI32Dec(std::string_view sv, int32_t& out) {
     const std::string s = TrimCopy(sv);
-    if (s.empty()) return false;
+    if (s.empty() || s.size() > 10u) return false;
+    if (s.size() > 1u && s[0] == '0') return false;
     for (unsigned char c : s) {
         if (c < '0' || c > '9') return false;
     }
@@ -593,13 +594,15 @@ std::string Ue54ReflectionReader::ResolveFName(UeFName name) const {
 
     const auto* blocks = reinterpret_cast<uint8_t* const*>(static_cast<const uint8_t*>(symbols_.gnames) + 0x10);
     const uint8_t* block = blocks[block_idx];
-    if (!block) return {};
+    if (!IsFastUserPtr(block) || stride_off + 2u > 0x20000u) return {};
 
     const uint8_t* entry = block + stride_off;
     const uint16_t header = ReadAt<uint16_t>(entry, 0);
     const bool is_wide = (header & 1u) != 0;
     const uint16_t len = static_cast<uint16_t>(header >> 6);
     if (len == 0 || len > 1024) return {};
+    const uint32_t payload = static_cast<uint32_t>(len) * (is_wide ? 2u : 1u);
+    if (stride_off + 2u + payload > 0x20000u) return {};
 
     std::string out;
     if (is_wide) {
@@ -629,8 +632,7 @@ bool Ue54ReflectionReader::ReadFNameAsciiLowerZeroAlloc(
 
     const auto* blocks = reinterpret_cast<uint8_t* const*>(static_cast<const uint8_t*>(symbols_.gnames) + 0x10);
     const uint8_t* block = blocks[block_idx];
-    if (!block || reinterpret_cast<uintptr_t>(block) < 0x10000ULL ||
-        reinterpret_cast<uintptr_t>(block) > 0x00007FFFFFFEFFFFULL) {
+    if (!IsFastUserPtr(block) || stride_off + 2u > 0x20000u) {
         return false;
     }
     const uint8_t* entry = block + stride_off;
@@ -638,6 +640,8 @@ bool Ue54ReflectionReader::ReadFNameAsciiLowerZeroAlloc(
     const bool is_wide = (header & 1u) != 0;
     const uint16_t len = static_cast<uint16_t>(header >> 6);
     if (len == 0 || len > 1024u) return false;
+    const uint32_t payload = static_cast<uint32_t>(len) * (is_wide ? 2u : 1u);
+    if (stride_off + 2u + payload > 0x20000u) return false;
 
     uint64_t h = 14695981039346656037ULL;
     auto push_byte = [&](uint8_t c) {
@@ -785,31 +789,55 @@ bool Ue54ReflectionReader::ResolveOrScanFNameBase(std::string_view low_name, int
     {
         std::lock_guard<std::mutex> lk(fname_cache_mu_);
         if (auto it = reverse_fname_cache_.find(key); it != reverse_fname_cache_.end()) {
-            out_comp_idx = it->second;
+            it->second.last_use = ++fname_lru_seq_;
+            out_comp_idx = it->second.idx;
             return true;
         }
         if (auto nit = reverse_fname_neg_cache_.find(key); nit != reverse_fname_neg_cache_.end()) {
-            if (nit->second >= cur_pos) {
+            nit->second.last_use = ++fname_lru_seq_;
+            if (nit->second.pool_pos >= cur_pos) {
                 return false; // FNamePool hasn't grown since we confirmed this name wasn't present!
             }
-            start_block = static_cast<uint32_t>(nit->second >> 32);
-            start_cursor = static_cast<uint32_t>(nit->second & 0xFFFFFFFFu);
+            start_block = static_cast<uint32_t>(nit->second.pool_pos >> 32);
+            start_cursor = static_cast<uint32_t>(nit->second.pool_pos & 0xFFFFFFFFu);
         }
     }
+
+    auto evict_oldest_half_lru = [](auto& m) {
+        if (m.size() < 2u) {
+            m.clear();
+            return;
+        }
+        std::vector<uint64_t> stamps;
+        stamps.reserve(m.size());
+        for (const auto& kv : m) stamps.push_back(kv.second.last_use);
+        const size_t mid = stamps.size() / 2u;
+        std::nth_element(stamps.begin(), stamps.begin() + mid, stamps.end());
+        const uint64_t cutoff = stamps[mid];
+        size_t removed = 0;
+        for (auto it = m.begin(); it != m.end() && removed < mid; ) {
+            if (it->second.last_use <= cutoff) {
+                it = m.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+    };
 
     int32_t found_idx = 0;
     if (FindFNameInPoolZeroAlloc(low_name, start_block, start_cursor, cur_block, cur_cursor, found_idx)) {
         std::lock_guard<std::mutex> lk(fname_cache_mu_);
-        if (reverse_fname_cache_.size() >= 8192u) EvictHalfMap(reverse_fname_cache_);
-        reverse_fname_cache_.emplace(key, found_idx);
+        if (reverse_fname_cache_.size() >= 8192u) evict_oldest_half_lru(reverse_fname_cache_);
+        reverse_fname_cache_[key] = {found_idx, ++fname_lru_seq_};
         reverse_fname_neg_cache_.erase(key);
         out_comp_idx = found_idx;
         return true;
     }
 
     std::lock_guard<std::mutex> lk(fname_cache_mu_);
-    if (reverse_fname_neg_cache_.size() >= 4096u) EvictHalfMap(reverse_fname_neg_cache_);
-    reverse_fname_neg_cache_[key] = cur_pos;
+    if (reverse_fname_neg_cache_.size() >= 4096u) evict_oldest_half_lru(reverse_fname_neg_cache_);
+    reverse_fname_neg_cache_[key] = {cur_pos, ++fname_lru_seq_};
     return false;
 }
 
@@ -820,16 +848,38 @@ void Ue54ReflectionReader::RememberFName(std::string_view resolved_name, UeFName
     const std::string low_full = ToLowerAscii(TrimCopy(resolved_name));
     if (low_full.empty()) return;
 
+    auto evict_oldest_half_lru = [](auto& m) {
+        if (m.size() < 2u) {
+            m.clear();
+            return;
+        }
+        std::vector<uint64_t> stamps;
+        stamps.reserve(m.size());
+        for (const auto& kv : m) stamps.push_back(kv.second.last_use);
+        const size_t mid = stamps.size() / 2u;
+        std::nth_element(stamps.begin(), stamps.begin() + mid, stamps.end());
+        const uint64_t cutoff = stamps[mid];
+        size_t removed = 0;
+        for (auto it = m.begin(); it != m.end() && removed < mid; ) {
+            if (it->second.last_use <= cutoff) {
+                it = m.erase(it);
+                ++removed;
+            } else {
+                ++it;
+            }
+        }
+    };
+
     std::lock_guard<std::mutex> lk(fname_cache_mu_);
     if (name.number == 0) {
-        if (reverse_fname_cache_.size() >= 8192u) EvictHalfMap(reverse_fname_cache_);
-        reverse_fname_cache_[low_full] = name.comparison_index;
+        if (reverse_fname_cache_.size() >= 8192u) evict_oldest_half_lru(reverse_fname_cache_);
+        reverse_fname_cache_[low_full] = {name.comparison_index, ++fname_lru_seq_};
         reverse_fname_neg_cache_.erase(low_full);
         return;
     }
 
-    if (reverse_numbered_fname_cache_.size() >= 4096u) EvictHalfMap(reverse_numbered_fname_cache_);
-    reverse_numbered_fname_cache_[low_full] = name;
+    if (reverse_numbered_fname_cache_.size() >= 4096u) evict_oldest_half_lru(reverse_numbered_fname_cache_);
+    reverse_numbered_fname_cache_[low_full] = {name, ++fname_lru_seq_};
     reverse_fname_neg_cache_.erase(low_full);
 
     const size_t us = low_full.rfind('_');
@@ -838,8 +888,8 @@ void Ue54ReflectionReader::RememberFName(std::string_view resolved_name, UeFName
         if (TryParseI32Dec(std::string_view(low_full).substr(us + 1), suffix_num) &&
             suffix_num == (name.number - 1)) {
             const std::string low_base = low_full.substr(0, us);
-            if (reverse_fname_cache_.size() >= 8192u) EvictHalfMap(reverse_fname_cache_);
-            reverse_fname_cache_[low_base] = name.comparison_index;
+            if (reverse_fname_cache_.size() >= 8192u) evict_oldest_half_lru(reverse_fname_cache_);
+            reverse_fname_cache_[low_base] = {name.comparison_index, ++fname_lru_seq_};
             reverse_fname_neg_cache_.erase(low_base);
         }
     }
@@ -858,10 +908,12 @@ UeFName Ue54ReflectionReader::MakeFName(std::string_view name) const {
     {
         std::lock_guard<std::mutex> lk(fname_cache_mu_);
         if (auto it = reverse_fname_cache_.find(low); it != reverse_fname_cache_.end()) {
-            return UeFName{it->second, 0};
+            it->second.last_use = ++fname_lru_seq_;
+            return UeFName{it->second.idx, 0};
         }
         if (auto nit = reverse_numbered_fname_cache_.find(low); nit != reverse_numbered_fname_cache_.end()) {
-            return nit->second;
+            nit->second.last_use = ++fname_lru_seq_;
+            return nit->second.name;
         }
     }
 
@@ -870,17 +922,31 @@ UeFName Ue54ReflectionReader::MakeFName(std::string_view name) const {
         return UeFName{comp_idx, 0};
     }
 
-    // Support UE numbered FName syntax e.g. "Param_0" -> base="Param", number=1 (strictly base-10, never octal!)
+    // Support UE numbered FName syntax e.g. "Param_0" -> base="Param", number=1 (strictly base-10, no leading zeros, no int32 overflow!)
     const size_t us = low.rfind('_');
     if (us != std::string::npos && us > 0 && us + 1 < low.size()) {
         int32_t suffix_num = -1;
-        if (TryParseI32Dec(std::string_view(low).substr(us + 1), suffix_num) && suffix_num >= 0) {
+        if (TryParseI32Dec(std::string_view(low).substr(us + 1), suffix_num) &&
+            suffix_num >= 0 && suffix_num < INT32_MAX) {
             int32_t base_idx = 0;
             if (ResolveOrScanFNameBase(std::string_view(low).substr(0, us), base_idx)) {
                 const UeFName res{base_idx, suffix_num + 1};
                 std::lock_guard<std::mutex> lk(fname_cache_mu_);
-                if (reverse_numbered_fname_cache_.size() >= 4096u) EvictHalfMap(reverse_numbered_fname_cache_);
-                reverse_numbered_fname_cache_[low] = res;
+                if (reverse_numbered_fname_cache_.size() >= 4096u) {
+                    std::vector<uint64_t> stamps;
+                    stamps.reserve(reverse_numbered_fname_cache_.size());
+                    for (const auto& kv : reverse_numbered_fname_cache_) stamps.push_back(kv.second.last_use);
+                    const size_t mid = stamps.size() / 2u;
+                    std::nth_element(stamps.begin(), stamps.begin() + mid, stamps.end());
+                    const uint64_t cutoff = stamps[mid];
+                    size_t removed = 0;
+                    for (auto it = reverse_numbered_fname_cache_.begin();
+                         it != reverse_numbered_fname_cache_.end() && removed < mid; ) {
+                        if (it->second.last_use <= cutoff) { it = reverse_numbered_fname_cache_.erase(it); ++removed; }
+                        else ++it;
+                    }
+                }
+                reverse_numbered_fname_cache_[low] = {res, ++fname_lru_seq_};
                 return res;
             }
         }
@@ -1091,14 +1157,19 @@ void* Ue54ReflectionReader::FindLoadedObjectByPathOrName(std::string_view ue_pat
     if (num_elems <= 0 || !chunks) return nullptr;
 
     // Zero-allocation fast pre-filter via FName ComparisonIndex!
-    // If GNames is live and target_short (and optional _C class suffix) isn't in GNames yet, exit in O(1)!
-    UeFName target_fn = MakeFName(target_short);
-    if (target_fn.IsNone() && require_class &&
-        (target_short.size() < 2 || target_short.substr(target_short.size() - 2) != "_C")) {
-        target_short += "_C";
-        target_fn = MakeFName(target_short);
+    // When require_class==true, match BOTH target_short AND target_short+"_C" because a UPackage/UBlueprint
+    // may already own the bare FName while the UClass* is named "<Name>_C"!
+    const UeFName target_fn = MakeFName(target_short);
+    std::string target_short_c;
+    UeFName target_fn_c{};
+    const bool want_c_variant =
+        require_class &&
+        (target_short.size() < 2u || !EqualsIgnoreCase(std::string_view(target_short).substr(target_short.size() - 2u), "_C"));
+    if (want_c_variant) {
+        target_short_c = target_short + "_C";
+        target_fn_c = MakeFName(target_short_c);
     }
-    const bool use_fname_fast = !target_fn.IsNone();
+    const bool use_fname_fast = (!target_fn.IsNone() || !target_fn_c.IsNone());
     if (!use_fname_fast && symbols_.gnames != nullptr && !symbols_.custom_find_name) {
         return nullptr;
     }
@@ -1106,52 +1177,65 @@ void* Ue54ReflectionReader::FindLoadedObjectByPathOrName(std::string_view ue_pat
     const int32_t limit = std::min<int32_t>(num_elems, 2'000'000);
     int32_t num_chunks = 0;
     SafeReadInt32Raw(static_cast<const uint8_t*>(symbols_.gobjects) + profile_.gobjects_num_chunks, num_chunks);
+    void* exact_match = nullptr;
     void* short_fallback = nullptr;
-    for (int32_t i = 0; i < limit; ++i) {
-        const uint32_t cidx = static_cast<uint32_t>(i) / profile_.gobjects_chunk_size;
-        const uint32_t widx = static_cast<uint32_t>(i) % profile_.gobjects_chunk_size;
-        if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) break;
-        void* chunk_raw = nullptr;
-        if (!SafeReadPtrRaw(&chunks[cidx], chunk_raw) || !IsFastUserPtr(chunk_raw)) continue;
-        const uint8_t* item = static_cast<const uint8_t*>(chunk_raw) + static_cast<size_t>(widx) * profile_.fuobject_item_size;
-        void* obj = nullptr;
-        int32_t flags_i = 0;
-        if (!SafeReadPtrRaw(item + profile_.fuobject_item_object, obj) ||
-            !SafeReadInt32Raw(item + profile_.fuobject_item_flags, flags_i)) {
-            continue;
-        }
-        if (!IsFastUserPtr(obj) || (static_cast<uint32_t>(flags_i) & profile_.garbage_flags_mask) != 0) continue;
-        int32_t obj_flags = 0;
-        if (!SafeReadInt32Raw(static_cast<const uint8_t*>(obj) + profile_.uobj_flags, obj_flags) ||
-            (static_cast<uint32_t>(obj_flags) & kUObjDeadFlagsMask) != 0) {
-            continue;
-        }
+    InvokeWithSeh([&]() {
+        for (int32_t i = 0; i < limit; ++i) {
+            const uint32_t cidx = static_cast<uint32_t>(i) / profile_.gobjects_chunk_size;
+            const uint32_t widx = static_cast<uint32_t>(i) % profile_.gobjects_chunk_size;
+            if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) break;
+            void* chunk_raw = nullptr;
+            if (!SafeReadPtrRaw(&chunks[cidx], chunk_raw) || !IsFastUserPtr(chunk_raw)) continue;
+            const uint8_t* item = static_cast<const uint8_t*>(chunk_raw) + static_cast<size_t>(widx) * profile_.fuobject_item_size;
+            void* obj = nullptr;
+            int32_t flags_i = 0;
+            if (!SafeReadPtrRaw(item + profile_.fuobject_item_object, obj) ||
+                !SafeReadInt32Raw(item + profile_.fuobject_item_flags, flags_i)) {
+                continue;
+            }
+            if (!IsFastUserPtr(obj) || (static_cast<uint32_t>(flags_i) & profile_.garbage_flags_mask) != 0) continue;
+            int32_t obj_flags = 0;
+            if (!SafeReadInt32Raw(static_cast<const uint8_t*>(obj) + profile_.uobj_flags, obj_flags) ||
+                (static_cast<uint32_t>(obj_flags) & kUObjDeadFlagsMask) != 0) {
+                continue;
+            }
 
-        if (use_fname_fast) {
-            const UeFName obj_fn = GetObjectFName(obj);
-            if (obj_fn.comparison_index != target_fn.comparison_index || obj_fn.number != target_fn.number) {
-                continue;
+            if (use_fname_fast) {
+                const UeFName obj_fn = GetObjectFName(obj);
+                const bool match_a = !target_fn.IsNone() &&
+                                     obj_fn.comparison_index == target_fn.comparison_index &&
+                                     obj_fn.number == target_fn.number;
+                const bool match_b = !target_fn_c.IsNone() &&
+                                     obj_fn.comparison_index == target_fn_c.comparison_index &&
+                                     obj_fn.number == target_fn_c.number;
+                if (!match_a && !match_b) {
+                    continue;
+                }
+            } else {
+                const std::string obj_name = GetObjectName(obj);
+                if (!EqualsIgnoreCase(obj_name, target_short) &&
+                    (target_short_c.empty() || !EqualsIgnoreCase(obj_name, target_short_c))) {
+                    continue;
+                }
             }
-        } else {
-            const std::string obj_name = GetObjectName(obj);
-            if (!EqualsIgnoreCase(obj_name, target_short)) continue;
-        }
-        if (require_class) {
-            const std::string cls = GetClassName(obj);
-            if (!EqualsIgnoreCase(cls, "Class") &&
-                !EqualsIgnoreCase(cls, "BlueprintGeneratedClass") &&
-                !EqualsIgnoreCase(cls, "AnimBlueprintGeneratedClass") &&
-                !EqualsIgnoreCase(cls, "WidgetBlueprintGeneratedClass")) {
-                continue;
+            if (require_class) {
+                const std::string cls = GetClassName(obj);
+                if (!EqualsIgnoreCase(cls, "Class") &&
+                    !EqualsIgnoreCase(cls, "BlueprintGeneratedClass") &&
+                    !EqualsIgnoreCase(cls, "AnimBlueprintGeneratedClass") &&
+                    !EqualsIgnoreCase(cls, "WidgetBlueprintGeneratedClass")) {
+                    continue;
+                }
             }
+            const std::string full_norm = NormalizeUePath(GetFullObjectPath(obj));
+            if (EqualsIgnoreCase(full_norm, target_norm)) {
+                exact_match = obj;
+                return;
+            }
+            if (!short_fallback) short_fallback = obj;
         }
-        const std::string full_norm = NormalizeUePath(GetFullObjectPath(obj));
-        if (EqualsIgnoreCase(full_norm, target_norm)) {
-            return obj;
-        }
-        if (!short_fallback) short_fallback = obj;
-    }
-    return short_fallback;
+    });
+    return exact_match ? exact_match : short_fallback;
 }
 
 std::vector<ReflectedParamInfo> Ue54ReflectionReader::EnumerateFunctionParams(const void* ufunc) const {

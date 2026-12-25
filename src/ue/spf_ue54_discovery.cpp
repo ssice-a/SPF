@@ -63,6 +63,7 @@ bool SpfUe54ClassVTableHooker::AutoDiscoverSymbolsInImage(
     uint32_t pe_timestamp = 0;
     uint32_t pe_size_of_image = 0;
     uint32_t pe_entry_point = 0;
+    const IMAGE_NT_HEADERS* parsed_nt = nullptr;
     if (image_size >= sizeof(IMAGE_DOS_HEADER) && IsReadable(raw_base, sizeof(IMAGE_DOS_HEADER))) {
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(raw_base);
         if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 &&
@@ -71,51 +72,58 @@ bool SpfUe54ClassVTableHooker::AutoDiscoverSymbolsInImage(
             const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(raw_base + dos->e_lfanew);
             if (nt->Signature == IMAGE_NT_SIGNATURE) {
                 parsed_pe = true;
+                parsed_nt = nt;
                 pe_timestamp = nt->FileHeader.TimeDateStamp;
                 pe_size_of_image = nt->OptionalHeader.SizeOfImage;
                 pe_entry_point = nt->OptionalHeader.AddressOfEntryPoint;
-                auto append_readable_spans = [](const uint8_t* start, size_t total_sz, std::vector<MemRange>& dst) {
-                    const uintptr_t end_addr = reinterpret_cast<uintptr_t>(start) + total_sz;
-                    uintptr_t cur = reinterpret_cast<uintptr_t>(start);
-                    while (cur < end_addr) {
-                        MEMORY_BASIC_INFORMATION mbi{};
-                        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0) {
-                            break;
-                        }
-                        const uintptr_t reg_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-                        const uintptr_t next = (reg_end > cur) ? std::min(reg_end, end_addr) : end_addr;
-                        const DWORD p = mbi.Protect & 0xFFu;
-                        const bool readable = (mbi.State == MEM_COMMIT) &&
-                                              ((mbi.Protect & PAGE_GUARD) == 0u) &&
-                                              (p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
-                                               p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY);
-                        if (readable && next > cur) {
-                            dst.push_back({reinterpret_cast<const uint8_t*>(cur), static_cast<size_t>(next - cur)});
-                        }
-                        cur = next;
-                    }
-                };
-                const auto* sec = IMAGE_FIRST_SECTION(nt);
-                for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
-                    const size_t va = sec[i].VirtualAddress;
-                    const size_t vsz = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
-                    if (va == 0 || vsz == 0 || va + vsz > image_size) continue;
-                    const uint8_t* sptr = raw_base + va;
-                    const DWORD ch = sec[i].Characteristics;
-                    if (ch & IMAGE_SCN_MEM_EXECUTE) {
-                        append_readable_spans(sptr, vsz, exec_ranges);
-                    }
-                    if ((ch & IMAGE_SCN_MEM_READ) && (ch & IMAGE_SCN_MEM_WRITE)) {
-                        append_readable_spans(sptr, vsz, data_ranges);
-                    }
-                }
             }
         }
     }
-    if (!parsed_pe) {
-        exec_ranges.push_back({raw_base, image_size});
-        data_ranges.push_back({raw_base, image_size});
-    }
+    bool ranges_populated = false;
+    auto ensure_pe_ranges_populated = [&]() {
+        if (ranges_populated) return;
+        ranges_populated = true;
+        if (parsed_pe && parsed_nt) {
+            auto append_readable_spans = [](const uint8_t* start, size_t total_sz, std::vector<MemRange>& dst) {
+                const uintptr_t end_addr = reinterpret_cast<uintptr_t>(start) + total_sz;
+                uintptr_t cur = reinterpret_cast<uintptr_t>(start);
+                while (cur < end_addr) {
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0) {
+                        break;
+                    }
+                    const uintptr_t reg_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                    const uintptr_t next = (reg_end > cur) ? std::min(reg_end, end_addr) : end_addr;
+                    const DWORD p = mbi.Protect & 0xFFu;
+                    const bool readable = (mbi.State == MEM_COMMIT) &&
+                                          ((mbi.Protect & PAGE_GUARD) == 0u) &&
+                                          (p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
+                                           p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY);
+                    if (readable && next > cur) {
+                        dst.push_back({reinterpret_cast<const uint8_t*>(cur), static_cast<size_t>(next - cur)});
+                    }
+                    cur = next;
+                }
+            };
+            const auto* sec = IMAGE_FIRST_SECTION(parsed_nt);
+            for (WORD i = 0; i < parsed_nt->FileHeader.NumberOfSections; ++i) {
+                const size_t va = sec[i].VirtualAddress;
+                const size_t vsz = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+                if (va == 0 || vsz == 0 || va + vsz > image_size) continue;
+                const uint8_t* sptr = raw_base + va;
+                const DWORD ch = sec[i].Characteristics;
+                if (ch & IMAGE_SCN_MEM_EXECUTE) {
+                    append_readable_spans(sptr, vsz, exec_ranges);
+                }
+                if ((ch & IMAGE_SCN_MEM_READ) && (ch & IMAGE_SCN_MEM_WRITE)) {
+                    append_readable_spans(sptr, vsz, data_ranges);
+                }
+            }
+        } else {
+            exec_ranges.push_back({raw_base, image_size});
+            data_ranges.push_back({raw_base, image_size});
+        }
+    };
 
     auto is_canonical_heap_ptr = [&](uintptr_t p) -> bool {
         if (p < 0x10000ULL || p > 0x00007FFFFFFFFFFFULL || (p & 7u) != 0) return false;
@@ -129,70 +137,81 @@ bool SpfUe54ClassVTableHooker::AutoDiscoverSymbolsInImage(
     // Strict FNamePool validator: checks CurrentBlock, CurrentByteCursor, Blocks[0], AND
     // exact UE 5.4 entry 0 = "None" (len 4, ANSI) immediately followed at +6 by entry 1 = "ByteProperty" (len 12, ANSI)!
     auto is_valid_fname_pool = [&](uintptr_t cand_addr, bool cand_known_readable) -> bool {
-        const void* cand = reinterpret_cast<const void*>(cand_addr);
-        if (!cand_known_readable && !IsReadable(cand, 0x20)) return false;
-        const uint32_t cur_block = ReadField<uint32_t>(cand, 0x08);
-        const uint32_t cur_cursor = ReadField<uint32_t>(cand, 0x0C);
-        if (cur_block >= 8192u || cur_cursor < 20u || cur_cursor > 0x20000u) return false;
-        const uint8_t* b0 = ReadField<const uint8_t*>(cand, 0x10);
-        const uintptr_t b0_addr = reinterpret_cast<uintptr_t>(b0);
-        if (b0_addr < 0x10000ULL || b0_addr > 0x00007FFFFFFFFFFFULL || (b0_addr & 1u) != 0) return false;
-        if (cand_known_readable) {
-            if (!is_canonical_heap_ptr(b0_addr)) return false;
-            const uintptr_t b1_addr = reinterpret_cast<uintptr_t>(ReadField<const uint8_t*>(cand, 0x18));
-            if (cur_block == 0u) {
-                if (b1_addr != 0u) return false;
-            } else if (!is_canonical_heap_ptr(b1_addr)) {
-                return false;
+        bool ok = false;
+        ue54_internal::InvokeWithSeh([&]() {
+            const void* cand = reinterpret_cast<const void*>(cand_addr);
+            if (!cand_known_readable && !IsReadable(cand, 0x20)) return;
+            const uint32_t cur_block = ReadField<uint32_t>(cand, 0x08);
+            const uint32_t cur_cursor = ReadField<uint32_t>(cand, 0x0C);
+            // When CurrentBlock > 0, CurrentByteCursor resets to 0 on a fresh block allocation!
+            if (cur_block >= 8192u || (cur_block == 0u && cur_cursor < 20u) || cur_cursor > 0x20000u) return;
+            const uint8_t* b0 = ReadField<const uint8_t*>(cand, 0x10);
+            const uintptr_t b0_addr = reinterpret_cast<uintptr_t>(b0);
+            if (b0_addr < 0x10000ULL || b0_addr > 0x00007FFFFFFFFFFFULL || (b0_addr & 1u) != 0) return;
+            if (cand_known_readable) {
+                if (!is_canonical_heap_ptr(b0_addr)) return;
+                const uintptr_t b1_addr = reinterpret_cast<uintptr_t>(ReadField<const uint8_t*>(cand, 0x18));
+                if (cur_block == 0u) {
+                    if (b1_addr != 0u) return;
+                } else if (!is_canonical_heap_ptr(b1_addr)) {
+                    return;
+                }
             }
-        }
-        if (!IsReadable(b0, 24)) return false;
-        const uint16_t h0 = ReadField<uint16_t>(b0, 0);
-        if ((h0 & 1u) != 0 || (h0 >> 6) != 4u || std::memcmp(b0 + 2, "None", 4) != 0) return false;
-        const uint16_t h1 = ReadField<uint16_t>(b0, 6);
-        if ((h1 & 1u) != 0 || (h1 >> 6) != 12u || std::memcmp(b0 + 8, "ByteProperty", 12) != 0) return false;
-        return true;
+            if (!IsReadable(b0, 24)) return;
+            const uint16_t h0 = ReadField<uint16_t>(b0, 0);
+            if ((h0 & 1u) != 0 || (h0 >> 6) != 4u || std::memcmp(b0 + 2, "None", 4) != 0) return;
+            const uint16_t h1 = ReadField<uint16_t>(b0, 6);
+            if ((h1 & 1u) != 0 || (h1 >> 6) != 12u || std::memcmp(b0 + 8, "ByteProperty", 12) != 0) return;
+            ok = true;
+        });
+        return ok;
     };
 
     // Strict FUObjectArray validator (requires verified GNames so we cross-check real UObject names!)
     auto is_valid_guobject_array = [&](uintptr_t cand_addr, bool cand_known_readable) -> bool {
         if (!syms.gnames || prof.gobjects_chunk_size == 0 || prof.fuobject_item_size == 0) return false;
-        const void* cand = reinterpret_cast<const void*>(cand_addr);
-        if (!cand_known_readable && !IsReadable(cand, prof.gobjects_num_elements + 12)) return false;
+        bool ok = false;
+        ue54_internal::InvokeWithSeh([&]() {
+            const void* cand = reinterpret_cast<const void*>(cand_addr);
+            if (!cand_known_readable && !IsReadable(cand, prof.gobjects_num_elements + 12)) return;
 
-        const uint32_t chunk_sz = prof.gobjects_chunk_size;
-        const int32_t max_elems = ReadField<int32_t>(cand, prof.gobjects_num_elements - 4);
-        const int32_t num_elems = ReadField<int32_t>(cand, prof.gobjects_num_elements);
-        const int32_t max_chunks = ReadField<int32_t>(cand, prof.gobjects_num_elements + 4);
-        const int32_t num_chunks = ReadField<int32_t>(cand, prof.gobjects_num_elements + 8);
-        if (max_elems <= 0 || max_elems > 33'554'432 || (static_cast<uint32_t>(max_elems) % chunk_sz) != 0) return false;
-        if (num_elems <= 0 || num_elems > max_elems) return false;
-        if (max_chunks != static_cast<int32_t>(static_cast<uint32_t>(max_elems) / chunk_sz)) return false;
-        const int32_t expected_chunks =
-            static_cast<int32_t>((static_cast<uint32_t>(num_elems) + chunk_sz - 1u) / chunk_sz);
-        if (num_chunks != expected_chunks || num_chunks > max_chunks) return false;
+            const uint32_t chunk_sz = prof.gobjects_chunk_size;
+            const int32_t max_elems = ReadField<int32_t>(cand, prof.gobjects_num_elements - 4);
+            const int32_t num_elems = ReadField<int32_t>(cand, prof.gobjects_num_elements);
+            const int32_t max_chunks = ReadField<int32_t>(cand, prof.gobjects_num_elements + 4);
+            const int32_t num_chunks = ReadField<int32_t>(cand, prof.gobjects_num_elements + 8);
+            if (max_elems <= 0 || max_elems > 33'554'432 || (static_cast<uint32_t>(max_elems) % chunk_sz) != 0) return;
+            if (num_elems <= 0 || num_elems > max_elems) return;
+            if (max_chunks != static_cast<int32_t>(static_cast<uint32_t>(max_elems) / chunk_sz)) return;
+            const int32_t expected_chunks =
+                static_cast<int32_t>((static_cast<uint32_t>(num_elems) + chunk_sz - 1u) / chunk_sz);
+            if (num_chunks < expected_chunks || num_chunks > max_chunks) return;
 
-        const auto* chunks = ReadField<const uint8_t* const*>(cand, prof.gobjects_objects_ptr);
-        const uintptr_t chunks_addr = reinterpret_cast<uintptr_t>(chunks);
-        if (cand_known_readable && !is_canonical_heap_ptr(chunks_addr)) return false;
-        if (!chunks || (chunks_addr & 7u) != 0 ||
-            !IsReadable(chunks, static_cast<size_t>(num_chunks) * sizeof(void*))) {
-            return false;
-        }
-        const uint8_t* c0 = chunks[0];
-        const int32_t sample_cnt = std::min<int32_t>(num_elems, 32);
-        if (!c0 || !IsReadable(c0, static_cast<size_t>(sample_cnt) * prof.fuobject_item_size)) return false;
+            const auto* chunks = ReadField<const uint8_t* const*>(cand, prof.gobjects_objects_ptr);
+            const uintptr_t chunks_addr = reinterpret_cast<uintptr_t>(chunks);
+            if (cand_known_readable && !is_canonical_heap_ptr(chunks_addr)) return;
+            if (!chunks || (chunks_addr & 7u) != 0 ||
+                !IsReadable(chunks, static_cast<size_t>(num_chunks) * sizeof(void*))) {
+                return;
+            }
+            const uint8_t* c0 = chunks[0];
+            const int32_t sample_cnt = std::min<int32_t>(num_elems, 32);
+            if (!c0 || !IsReadable(c0, static_cast<size_t>(sample_cnt) * prof.fuobject_item_size)) return;
 
-        int valid_objs = 0;
-        for (int32_t i = 0; i < sample_cnt; ++i) {
-            const uint8_t* item = c0 + static_cast<size_t>(i) * prof.fuobject_item_size;
-            const void* obj = ReadField<const void*>(item, prof.fuobject_item_object);
-            if (!obj || !IsReadable(obj, prof.uobj_outer + 8)) continue;
-            if (ReadField<int32_t>(obj, prof.uobj_internal_index) != i) return false;
-            const std::string nm = refl.GetObjectName(obj);
-            if (!nm.empty() && nm != "None") ++valid_objs;
-        }
-        return valid_objs >= 1;
+            int valid_objs = 0;
+            for (int32_t i = 0; i < sample_cnt; ++i) {
+                const uint8_t* item = c0 + static_cast<size_t>(i) * prof.fuobject_item_size;
+                const uint32_t iflags = ReadField<uint32_t>(item, prof.fuobject_item_flags);
+                if ((iflags & prof.garbage_flags_mask) != 0) continue;
+                const void* obj = ReadField<const void*>(item, prof.fuobject_item_object);
+                if (!obj || !IsReadable(obj, prof.uobj_outer + 8)) continue;
+                if (ReadField<int32_t>(obj, prof.uobj_internal_index) != i) return;
+                const std::string nm = refl.GetObjectName(obj);
+                if (!nm.empty() && nm != "None") ++valid_objs;
+            }
+            ok = (valid_objs >= 1);
+        });
+        return ok;
     };
 
     // Tier 2.5: PE-Keyed Disk RVA Cache (UE4SS-style UseCache + TimeDateStamp/SizeOfImage validation).
@@ -259,6 +278,7 @@ bool SpfUe54ClassVTableHooker::AutoDiscoverSymbolsInImage(
     //    - Explicit user AOB first if configured;
     //    - Otherwise Tier 3 .data/.bss Structural Scan BEFORE built-in .text AOB so we NEVER page-in ~150MB of cold .text!
     if (!syms.gnames) {
+        ensure_pe_ranges_populated();
         if (!prof.pat_gnames.IsEmpty()) {
             for (const auto& r : exec_ranges) {
                 const uintptr_t hit = ScanReadOnlyAobPatternVerified(
@@ -279,28 +299,30 @@ bool SpfUe54ClassVTableHooker::AutoDiscoverSymbolsInImage(
             for (const auto& r : data_ranges) {
                 if (syms.gnames || r.size < 0x20) break;
                 const size_t lim = r.size - 0x20;
-                for (size_t off = 0; off <= lim; off += 8) {
-                    const uint8_t* ptr = r.base + off;
-                    const uint32_t cur_block = ReadField<uint32_t>(ptr, 0x08);
-                    const uint32_t cur_cursor = ReadField<uint32_t>(ptr, 0x0C);
-                    if (cur_block >= 8192u || cur_cursor < 20u || cur_cursor > 0x20000u) continue;
-                    const uintptr_t b0_addr = reinterpret_cast<uintptr_t>(ReadField<const uint8_t*>(ptr, 0x10));
-                    if (!is_canonical_heap_ptr(b0_addr)) continue;
-                    const uintptr_t b1_addr = reinterpret_cast<uintptr_t>(ReadField<const uint8_t*>(ptr, 0x18));
-                    if (cur_block == 0u ? (b1_addr != 0u) : !is_canonical_heap_ptr(b1_addr)) continue;
-                    const uintptr_t cand = reinterpret_cast<uintptr_t>(ptr);
-                    if (is_valid_fname_pool(cand, true)) {
-                        syms.gnames = reinterpret_cast<void*>(cand);
-                        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - disc_t0).count();
-                        SpfLogger::Instance().Log(
-                            LogLevel::Info, "UE54",
-                            "Auto-discovered GNames via structural .data scan at RVA=0x%llX (%lldus)",
-                            static_cast<unsigned long long>(cand - module_base),
-                            static_cast<long long>(us));
-                        break;
+                ue54_internal::InvokeWithSeh([&]() {
+                    for (size_t off = 0; off <= lim; off += 8) {
+                        const uint8_t* ptr = r.base + off;
+                        const uint32_t cur_block = ReadField<uint32_t>(ptr, 0x08);
+                        const uint32_t cur_cursor = ReadField<uint32_t>(ptr, 0x0C);
+                        if (cur_block >= 8192u || (cur_block == 0u && cur_cursor < 20u) || cur_cursor > 0x20000u) continue;
+                        const uintptr_t b0_addr = reinterpret_cast<uintptr_t>(ReadField<const uint8_t*>(ptr, 0x10));
+                        if (!is_canonical_heap_ptr(b0_addr)) continue;
+                        const uintptr_t b1_addr = reinterpret_cast<uintptr_t>(ReadField<const uint8_t*>(ptr, 0x18));
+                        if (cur_block == 0u ? (b1_addr != 0u) : !is_canonical_heap_ptr(b1_addr)) continue;
+                        const uintptr_t cand = reinterpret_cast<uintptr_t>(ptr);
+                        if (is_valid_fname_pool(cand, true)) {
+                            syms.gnames = reinterpret_cast<void*>(cand);
+                            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - disc_t0).count();
+                            SpfLogger::Instance().Log(
+                                LogLevel::Info, "UE54",
+                                "Auto-discovered GNames via structural .data scan at RVA=0x%llX (%lldus)",
+                                static_cast<unsigned long long>(cand - module_base),
+                                static_cast<long long>(us));
+                            break;
+                        }
                     }
-                }
+                });
             }
         }
 
@@ -333,6 +355,7 @@ bool SpfUe54ClassVTableHooker::AutoDiscoverSymbolsInImage(
     //    - Explicit user AOB first if configured;
     //    - Otherwise Tier 3 .data/.bss Structural Scan BEFORE built-in .text AOB (1 VirtualQuery, ~1-2ms!)
     if (!syms.gobjects && syms.gnames) {
+        ensure_pe_ranges_populated();
         auto try_gobj_aob = [&](const AobPatternSpec& pat, const char* tag) -> bool {
             for (const auto& r : exec_ranges) {
                 uintptr_t confirmed = 0;
@@ -371,34 +394,36 @@ bool SpfUe54ClassVTableHooker::AutoDiscoverSymbolsInImage(
             for (const auto& r : data_ranges) {
                 if (syms.gobjects || r.size < need) break;
                 const size_t lim = r.size - need;
-                for (size_t off = 0; off <= lim; off += 8) {
-                    const uint8_t* ptr = r.base + off;
-                    const int32_t max_elems = ReadField<int32_t>(ptr, prof.gobjects_num_elements - 4);
-                    const int32_t num_elems = ReadField<int32_t>(ptr, prof.gobjects_num_elements);
-                    if (max_elems <= 0 || max_elems > 33'554'432 || num_elems <= 0 || num_elems > max_elems) continue;
-                    if ((static_cast<uint32_t>(max_elems) % chunk_sz) != 0) continue;
-                    const int32_t max_chunks = ReadField<int32_t>(ptr, prof.gobjects_num_elements + 4);
-                    if (max_chunks != static_cast<int32_t>(static_cast<uint32_t>(max_elems) / chunk_sz)) continue;
-                    const int32_t num_chunks = ReadField<int32_t>(ptr, prof.gobjects_num_elements + 8);
-                    const int32_t expected_chunks =
-                        static_cast<int32_t>((static_cast<uint32_t>(num_elems) + chunk_sz - 1u) / chunk_sz);
-                    if (num_chunks != expected_chunks || num_chunks > max_chunks) continue;
-                    const uintptr_t chunks_addr = reinterpret_cast<uintptr_t>(ReadField<const void*>(ptr, prof.gobjects_objects_ptr));
-                    if (!is_canonical_heap_ptr(chunks_addr)) continue;
+                ue54_internal::InvokeWithSeh([&]() {
+                    for (size_t off = 0; off <= lim; off += 8) {
+                        const uint8_t* ptr = r.base + off;
+                        const int32_t max_elems = ReadField<int32_t>(ptr, prof.gobjects_num_elements - 4);
+                        const int32_t num_elems = ReadField<int32_t>(ptr, prof.gobjects_num_elements);
+                        if (max_elems <= 0 || max_elems > 33'554'432 || num_elems <= 0 || num_elems > max_elems) continue;
+                        if ((static_cast<uint32_t>(max_elems) % chunk_sz) != 0) continue;
+                        const int32_t max_chunks = ReadField<int32_t>(ptr, prof.gobjects_num_elements + 4);
+                        if (max_chunks != static_cast<int32_t>(static_cast<uint32_t>(max_elems) / chunk_sz)) continue;
+                        const int32_t num_chunks = ReadField<int32_t>(ptr, prof.gobjects_num_elements + 8);
+                        const int32_t expected_chunks =
+                            static_cast<int32_t>((static_cast<uint32_t>(num_elems) + chunk_sz - 1u) / chunk_sz);
+                        if (num_chunks < expected_chunks || num_chunks > max_chunks) continue;
+                        const uintptr_t chunks_addr = reinterpret_cast<uintptr_t>(ReadField<const void*>(ptr, prof.gobjects_objects_ptr));
+                        if (!is_canonical_heap_ptr(chunks_addr)) continue;
 
-                    const uintptr_t cand = reinterpret_cast<uintptr_t>(ptr);
-                    if (is_valid_guobject_array(cand, true)) {
-                        syms.gobjects = reinterpret_cast<void*>(cand);
-                        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - disc_t0).count();
-                        SpfLogger::Instance().Log(
-                            LogLevel::Info, "UE54",
-                            "Auto-discovered GUObjectArray via structural .data scan at RVA=0x%llX (%lldus)",
-                            static_cast<unsigned long long>(cand - module_base),
-                            static_cast<long long>(us));
-                        break;
+                        const uintptr_t cand = reinterpret_cast<uintptr_t>(ptr);
+                        if (is_valid_guobject_array(cand, true)) {
+                            syms.gobjects = reinterpret_cast<void*>(cand);
+                            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - disc_t0).count();
+                            SpfLogger::Instance().Log(
+                                LogLevel::Info, "UE54",
+                                "Auto-discovered GUObjectArray via structural .data scan at RVA=0x%llX (%lldus)",
+                                static_cast<unsigned long long>(cand - module_base),
+                                static_cast<long long>(us));
+                            break;
+                        }
                     }
-                }
+                });
             }
         }
 
@@ -571,41 +596,8 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
         }
         });
 
-        // Pointer-only (<0.2ms, zero string allocations) capture of the persistent live UGameEngine singleton
-        // while GUObjectArray is tiny at startup -> eliminates 488k-object PlayerController scans on EVERY map load!
-        if (out_cdos.game_engine_cdo) {
-            const void* ge_base_cls = refl.GetObjectClass(out_cdos.game_engine_cdo);
-            if (ge_base_cls) {
-                constexpr uint32_t kSkipArchetype = 0x00000010u | 0x00000020u | kDeadObjFlags; // CDO | Archetype | Dead
-                ue54_internal::InvokeWithSeh([&]() {
-                for (int32_t i = 0; i < limit; ++i) {
-                    const uint32_t cidx = static_cast<uint32_t>(i) / prof.gobjects_chunk_size;
-                    if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) break;
-                    const uint8_t* chunk = chunks[cidx];
-                    if (!chunk) continue;
-                    const uint8_t* item = chunk + static_cast<size_t>(static_cast<uint32_t>(i) % prof.gobjects_chunk_size) * prof.fuobject_item_size;
-                    void* obj = ReadField<void*>(item, prof.fuobject_item_object);
-                    const uint32_t flags = ReadField<uint32_t>(item, prof.fuobject_item_flags);
-                    if (!obj || (flags & prof.garbage_flags_mask) != 0) continue;
-                    if (!IsFastHotPtr(obj, prof.uobj_outer + 8)) continue;
-                    if ((ReadField<uint32_t>(obj, prof.uobj_flags) & kSkipArchetype) != 0) continue;
-                    const void* cur = refl.GetObjectClass(obj);
-                    for (int depth = 0; cur && depth < 12 && IsFastHotPtr(cur, prof.ustruct_super + sizeof(void*)); ++depth) {
-                        if (cur == ge_base_cls) {
-                            out_cdos.live_game_engine = obj;
-                            break;
-                        }
-                        cur = ReadField<const void*>(cur, prof.ustruct_super);
-                    }
-                    if (out_cdos.live_game_engine) break;
-                }
-                });
-            }
-        }
-
-        // 3a-0) Auto-calibrate UStruct::SuperStruct / Children / ChildProperties from known CoreUObject
-        //       inheritance chain (USkeletalMeshComponent -> USkinnedMeshComponent -> ... -> UObject).
-        //       Protects against future UE 5.5/5.6+ UStruct layout shifts with ZERO manual INI edits!
+        // 3a-0) Auto-calibrate UStruct::SuperStruct / Children / ChildProperties BEFORE live_game_engine
+        //       inheritance walk so future UE 5.5/5.6+ UStruct layout shifts never break UGameEngine discovery!
         auto& mprof = refl.MutableProfile();
         if (out_cdos.skeletal_mesh_cdo && out_cdos.skinned_mesh_cdo) {
             const void* cls_skel = refl.GetObjectClass(out_cdos.skeletal_mesh_cdo);
@@ -666,6 +658,38 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
                         "Calibrated UStruct ABI (shifted 0x%X -> 0x%X): SuperStruct=0x%X Children=0x%X ChildProperties=0x%X",
                         old_super, cal_super, mprof.ustruct_super, mprof.ustruct_children, mprof.ustruct_child_properties);
                 }
+            }
+        }
+
+        // Pointer-only (<0.2ms, zero string allocations) capture of the persistent live UGameEngine singleton
+        // while GUObjectArray is tiny at startup -> eliminates 488k-object PlayerController scans on EVERY map load!
+        if (out_cdos.game_engine_cdo) {
+            const void* ge_base_cls = refl.GetObjectClass(out_cdos.game_engine_cdo);
+            if (ge_base_cls) {
+                constexpr uint32_t kSkipArchetype = 0x00000010u | 0x00000020u | kDeadObjFlags; // CDO | Archetype | Dead
+                ue54_internal::InvokeWithSeh([&]() {
+                for (int32_t i = 0; i < limit; ++i) {
+                    const uint32_t cidx = static_cast<uint32_t>(i) / prof.gobjects_chunk_size;
+                    if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) break;
+                    const uint8_t* chunk = chunks[cidx];
+                    if (!chunk) continue;
+                    const uint8_t* item = chunk + static_cast<size_t>(static_cast<uint32_t>(i) % prof.gobjects_chunk_size) * prof.fuobject_item_size;
+                    void* obj = ReadField<void*>(item, prof.fuobject_item_object);
+                    const uint32_t flags = ReadField<uint32_t>(item, prof.fuobject_item_flags);
+                    if (!obj || (flags & prof.garbage_flags_mask) != 0) continue;
+                    if (!IsFastHotPtr(obj, prof.uobj_outer + 8)) continue;
+                    if ((ReadField<uint32_t>(obj, prof.uobj_flags) & kSkipArchetype) != 0) continue;
+                    const void* cur = refl.GetObjectClass(obj);
+                    for (int depth = 0; cur && depth < 12 && IsFastHotPtr(cur, mprof.ustruct_super + sizeof(void*)); ++depth) {
+                        if (cur == ge_base_cls) {
+                            out_cdos.live_game_engine = obj;
+                            break;
+                        }
+                        cur = ReadField<const void*>(cur, mprof.ustruct_super);
+                    }
+                    if (out_cdos.live_game_engine) break;
+                }
+                });
             }
         }
 
@@ -1085,13 +1109,9 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
                 }
                 out_cdos.vtable_set_skinned_asset_and_update = s_idx;
 
-                uint32_t sk_idx = decode_vcall_from_ufunc(
-                    out_cdos.skeletal_mesh_cdo, "SetSkeletalMesh", 60u, 520u, valid_set_skinned);
-                if (sk_idx == UINT32_MAX && s_idx != UINT32_MAX && s_idx > 60u && valid_set_skinned(s_idx - 1u)) {
-                    // UE 5.4 SkinnedMeshComponent.h declares virtual SetSkeletalMesh immediately before SetSkinnedAssetAndUpdate!
-                    sk_idx = s_idx - 1u;
-                }
-                if (sk_idx != s_idx) {
+                const uint32_t sk_idx = DecodeSetSkeletalMeshSlot(
+                    refl, out_cdos.skeletal_mesh_cdo, vt_skinned, vt_skeletal, s_idx, valid_set_skinned, read_cb);
+                if (sk_idx != UINT32_MAX && sk_idx != s_idx) {
                     out_cdos.vtable_set_skeletal_mesh = sk_idx;
                 }
             }

@@ -102,7 +102,9 @@ public:
     virtual void UnmountWorldSpaceWidget(UeWidgetHandle /*widget*/) {}
 
     virtual void SetWidgetVisible(UeWidgetHandle widget, bool visible) = 0;
-    virtual void SetCursorAndInputMode(UiInputMode effective_mode) = 0;
+    // Returns true if the input/cursor mode change was applied (or no-op); returns false when
+    // PlayerController is temporarily unavailable (e.g. map transition) so orchestrator retries later.
+    virtual bool SetCursorAndInputMode(UiInputMode effective_mode) = 0;
 
     // Active Shell contract (implemented by WBP_ModHub or any author mode=shell replacement skin)
     virtual void CallShellSetVisible(UeWidgetHandle shell, bool visible) = 0;
@@ -258,6 +260,7 @@ private:
         int z_order = 99990;
         bool visible = false;
         bool user_toggled_open = false;
+        bool has_user_toggle = false;
         bool mounted_to_viewport = false;
         UeWidgetHandle handle = 0;
         std::vector<double> last_pushed_effective;

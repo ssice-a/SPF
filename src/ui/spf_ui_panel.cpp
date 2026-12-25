@@ -647,19 +647,26 @@ void SpfModHubPanel::Render(
             ImDrawFlags_RoundCornersBottom);
     }
 
-    // Ensure valid default selection for each top-level tab
-    if (selected_mod_id_.empty() || !store.FindProgram(selected_mod_id_)) {
-        selected_mod_id_.clear();
-        for (const auto& p : store.Programs()) {
-            if (p.kind == ModKind::CharacterMod) { selected_mod_id_ = p.mod_id; break; }
+    // Ensure valid default selection for each top-level tab (validate ModKind too!)
+    {
+        const ModProgram* cur_char = selected_mod_id_.empty() ? nullptr : store.FindProgram(selected_mod_id_);
+        if (!cur_char || cur_char->kind != ModKind::CharacterMod) {
+            selected_mod_id_.clear();
+            selected_live_mesh_comp_ = 0;
+            for (const auto& p : store.Programs()) {
+                if (p.kind == ModKind::CharacterMod) { selected_mod_id_ = p.mod_id; break; }
+            }
         }
     }
-    if (selected_physics_mod_id_.empty() || !store.FindProgram(selected_physics_mod_id_)) {
-        selected_physics_mod_id_.clear();
-        for (const auto& p : store.Programs()) {
-            if (p.kind == ModKind::LogicMod) {
-                selected_physics_mod_id_ = p.mod_id;
-                break;
+    {
+        const ModProgram* cur_logic = selected_physics_mod_id_.empty() ? nullptr : store.FindProgram(selected_physics_mod_id_);
+        if (!cur_logic || cur_logic->kind != ModKind::LogicMod) {
+            selected_physics_mod_id_.clear();
+            for (const auto& p : store.Programs()) {
+                if (p.kind == ModKind::LogicMod) {
+                    selected_physics_mod_id_ = p.mod_id;
+                    break;
+                }
             }
         }
     }
@@ -1424,7 +1431,7 @@ void SpfModHubPanel::RenderSidebar(
         ev.kind = UiPanelEvent::Kind::RefreshMaterialInspector;
         ev.mod_id = selected_mod_id_;
         ev.sub_index = 1;
-        ev.comp_handle = selected_live_mesh_comp_;
+        ev.comp_handle = 0; // Let host match active component for selected_mod_id_ instead of stale previous handle!
         out_events.push_back(std::move(ev));
     }
     ImGui::SetCursorScreenPos(ImVec2(hdr_p0.x + avail_w - rfw - 4.0f * s - flt_w, hdr_p0.y - 2.0f * s));
@@ -1481,6 +1488,7 @@ void SpfModHubPanel::RenderSidebar(
     }
 
     if (selected_mod_id_ != prev_sel) {
+        selected_live_mesh_comp_ = 0;
         out_events.push_back({UiPanelEvent::Kind::SavePanelMemory, {}, -1, 0, 0.0, {}, {}});
     }
     ImGui::EndChild();
@@ -2179,7 +2187,12 @@ void SpfModHubPanel::RenderMorphSliders(
 
     const float avail_w = ImGui::GetContentRegionAvail().x;
     const float row_h = 50.0f * s;
-    const ResolvedIconInfo* reset_icon = resources.AcquireIcon("reset", prog.mod_dir, active_store_gen_);
+    ResolvedIconInfo reset_icon_copy;
+    const ResolvedIconInfo* reset_icon = nullptr;
+    if (const auto* ri = resources.AcquireIcon("reset", prog.mod_dir, active_store_gen_)) {
+        reset_icon_copy = *ri;
+        reset_icon = &reset_icon_copy;
+    }
 
     for (size_t mi = 0; mi < prog.morph_bindings.size(); ++mi) {
         const auto& m = prog.morph_bindings[mi];
@@ -2413,7 +2426,12 @@ void SpfModHubPanel::RenderPhysicsAndControls(
     // 1) Declarative public presets/actions (horizontal pill row) + public parameters
     if (has_public_params || has_public_actions) {
         RenderSectionHeader(L("参数与预设", "Parameters & Presets"), "fx", resources, s);
-        const ResolvedIconInfo* reset_icon = resources.AcquireIcon("reset", prog.mod_dir, active_store_gen_);
+        ResolvedIconInfo reset_icon_copy;
+        const ResolvedIconInfo* reset_icon = nullptr;
+        if (const auto* ri = resources.AcquireIcon("reset", prog.mod_dir, active_store_gen_)) {
+            reset_icon_copy = *ri;
+            reset_icon = &reset_icon_copy;
+        }
 
         if (has_public_actions) {
             float cur_x = 0.0f;
@@ -2828,17 +2846,21 @@ void SpfModHubPanel::RenderLiveMaterialEditorView(
         return;
     }
 
-    // Reset per-component editor scratch buffers when switching meshes
-    if (live_mat_batch_comp_ != snap.inspected_component) {
+    // Reset per-component editor scratch buffers when switching meshes OR after full snapshot refresh/restore/preset apply
+    if (live_mat_batch_comp_ != snap.inspected_component || live_mat_batch_inspect_seq_ != snap.inspect_seq) {
+        const bool comp_changed = (live_mat_batch_comp_ != snap.inspected_component);
         live_mat_batch_comp_ = snap.inspected_component;
-        live_mat_slot_expanded_.clear();
+        live_mat_batch_inspect_seq_ = snap.inspect_seq;
+        if (comp_changed) {
+            live_mat_slot_expanded_.clear();
+            live_mat_slot_selected_.clear();
+            live_mat_batch_opacity_ = 1.0f;
+        }
         live_mat_slot_translucent_.clear();
-        live_mat_slot_selected_.clear();
         live_mat_dyn_scalars_.clear();
         live_mat_dyn_scalar_unit_range_.clear();
         live_mat_dyn_vectors_.clear();
         optimistic_slot_opacities_.clear();
-        live_mat_batch_opacity_ = 1.0f;
     }
 
     // 1) Compact Top Header: Character Name + 3 Clean Actions (Save Preset / Save INI / Reset)
@@ -3025,7 +3047,8 @@ void SpfModHubPanel::RenderLiveMaterialEditorView(
         bool& expanded = live_mat_slot_expanded_[sl.slot_index];
         auto trans_it = live_mat_slot_translucent_.find(sl.slot_index);
         if (trans_it == live_mat_slot_translucent_.end()) {
-            live_mat_slot_translucent_[sl.slot_index] = !EqualsIgnoreCase(sl.blend_mode, "Translucent");
+            live_mat_slot_translucent_[sl.slot_index] =
+                sl.translucent_swapped || !EqualsIgnoreCase(sl.blend_mode, "Translucent");
             trans_it = live_mat_slot_translucent_.find(sl.slot_index);
         }
         bool& use_translucent = trans_it->second;
@@ -3504,14 +3527,20 @@ void SpfModHubPanel::RenderHotkeysOverview(
     const float avail_w = ImGui::GetContentRegionAvail().x;
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
-    const auto conflicts = input_router.FindConflicts(store);
-    std::unordered_map<std::string, std::string> conflict_by_key;
-    for (const auto& c : conflicts) {
-        const std::string ckey = ToLowerAscii(c.mod_id + "|" + c.binding_id);
-        if (conflict_by_key.find(ckey) == conflict_by_key.end()) {
-            conflict_by_key[ckey] = c.conflicts_with;
+    if (cached_conflicts_rev_ != snapshot_revision_ || cached_conflicts_gen_ != store.Generation()) {
+        cached_conflicts_ = input_router.FindConflicts(store);
+        cached_conflict_by_key_.clear();
+        for (const auto& c : cached_conflicts_) {
+            const std::string ckey = ToLowerAscii(c.mod_id + "|" + c.binding_id);
+            if (cached_conflict_by_key_.find(ckey) == cached_conflict_by_key_.end()) {
+                cached_conflict_by_key_[ckey] = c.conflicts_with;
+            }
         }
+        cached_conflicts_rev_ = snapshot_revision_;
+        cached_conflicts_gen_ = store.Generation();
     }
+    const auto& conflicts = cached_conflicts_;
+    const auto& conflict_by_key = cached_conflict_by_key_;
     if (!conflicts.empty()) {
         ImGui::TextColored(
             palette_.warn_amber,
@@ -3831,17 +3860,29 @@ void SpfModHubPanel::RenderSettingsTab(
         const float pct_w = 46.0f * s;
         const float sw = std::max(80.0f * s, (p1.x - 14.0f * s - rst_w - 8.0f * s - pct_w - 8.0f * s) - sx);
         ImGui::SetCursorScreenPos(ImVec2(sx, cy - 15.0f * s));
+        // Buffer ui_scale while dragging so the slider track doesn't rescale & oscillate under the cursor!
+        float edit_scale = prev_dragging_scale_slider_ && pending_ui_scale_ > 0.0f
+                               ? pending_ui_scale_
+                               : config.ui_scale;
         bool scale_active = false;
-        if (DrawModHubSlider("##SetScale", &config.ui_scale, 0.75f, 1.50f, sw, 30.0f * s, s, &scale_active, 0.05f)) {
+        DrawModHubSlider("##SetScale", &edit_scale, 0.75f, 1.50f, sw, 30.0f * s, s, &scale_active, 0.05f);
+        if (scale_active) {
+            pending_ui_scale_ = edit_scale;
+        } else if (prev_dragging_scale_slider_) {
+            config.ui_scale = (pending_ui_scale_ > 0.0f) ? pending_ui_scale_ : edit_scale;
+            pending_ui_scale_ = 0.0f;
             theme_dirty_ = true;
-        }
-        if (prev_dragging_scale_slider_ && !scale_active) {
+            out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+        } else if (std::fabs(edit_scale - config.ui_scale) > 1e-4f) {
+            // Single click on slider track without dragging
+            config.ui_scale = edit_scale;
+            theme_dirty_ = true;
             out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
         }
         prev_dragging_scale_slider_ = scale_active;
 
         char sbuf[16];
-        std::snprintf(sbuf, sizeof(sbuf), "%d%%", static_cast<int>(std::round(config.ui_scale * 100.0f)));
+        std::snprintf(sbuf, sizeof(sbuf), "%d%%", static_cast<int>(std::round(edit_scale * 100.0f)));
         const ImVec2 sts = ImGui::CalcTextSize(sbuf);
         const float pct_x = p1.x - 14.0f * s - rst_w - 8.0f * s - sts.x;
         dl->AddText(ImVec2(pct_x, cy - sts.y * 0.5f), ToCol32(palette_.text_secondary), sbuf);
@@ -3852,6 +3893,8 @@ void SpfModHubPanel::RenderSettingsTab(
                 ToCol32(palette_.pill_dark_bg), ToCol32(palette_.tab_hover_bg), ToCol32(palette_.tab_selected_bg),
                 ToCol32(palette_.pill_outline), ToCol32(palette_.text_secondary))) {
             config.ui_scale = 1.0f;
+            pending_ui_scale_ = 0.0f;
+            prev_dragging_scale_slider_ = false;
             theme_dirty_ = true;
             out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
         }
@@ -4125,9 +4168,30 @@ void SpfModHubPanel::RenderSettingsTab(
     ImGui::Dummy(ImVec2(0.0f, 10.0f * s));
     RenderSectionHeader(L("扩展工具与诊断", "Tools & Diagnostics"), "clothes", res_mut, s);
 
-    if (third_party_paks && third_party_paks->scanned &&
-        (!third_party_paks->paks.empty() || !third_party_paks->status_msg.empty())) {
-        show_third_party_import_ = true;
+    if (third_party_paks) {
+        const bool scan_updated =
+            third_party_paks->scanned &&
+            (!prev_pak_scanned_ || third_party_paks->paks.size() != prev_pak_count_ ||
+             third_party_paks->status_msg != prev_pak_status_);
+        if (scan_updated) {
+            if (!third_party_paks->paks.empty() || !third_party_paks->status_msg.empty()) {
+                show_third_party_import_ = true;
+            }
+            // Prune stale entries from import_unlock_ppabp_ so removed/imported Paks never accumulate!
+            if (!import_unlock_ppabp_.empty()) {
+                std::unordered_set<std::string> live_keys;
+                for (const auto& pk : third_party_paks->paks) {
+                    live_keys.insert(!pk.mod_dir.empty() ? pk.mod_dir : pk.utoc_path);
+                }
+                for (auto it = import_unlock_ppabp_.begin(); it != import_unlock_ppabp_.end(); ) {
+                    if (live_keys.count(it->first) == 0) it = import_unlock_ppabp_.erase(it);
+                    else ++it;
+                }
+            }
+        }
+        prev_pak_scanned_ = third_party_paks->scanned;
+        prev_pak_count_ = third_party_paks->paks.size();
+        prev_pak_status_ = third_party_paks->status_msg;
     }
 
     const char* pak_drawer_lbl = show_third_party_import_

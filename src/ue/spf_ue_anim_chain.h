@@ -94,8 +94,16 @@ public:
         return !pending_physics_retry_.empty() || !pending_cdo_reinit_comps_.empty() ||
                !pending_force_ppabp_comps_.empty() || !pending_author_layer_retry_.empty();
     }
+    void ClearPendingPhysicsRetries(UeComponentHandle comp) {
+        pending_physics_retry_.erase(comp);
+        pending_cdo_reinit_comps_.erase(comp);
+        pending_force_ppabp_comps_.erase(comp);
+        physics_retry_counts_.erase(comp);
+        if (backend_) last_ppabp_ptr_[comp] = backend_->GetPostProcessAnimInstancePtr(comp);
+    }
     bool NeedsLatePhysicsResync(UeComponentHandle comp) const;
     std::vector<UeComponentHandle> ConsumeCdoUnlockedComponents();
+    bool HasAnyLiveUnlockRule() const { return !live_unlock_comps_.empty(); }
     size_t TrackedComponentCount() const { return chains_.size(); }
     size_t TrackedNativePhysicsCount() const { return native_physics_.size(); }
 
@@ -131,6 +139,7 @@ private:
     std::unordered_map<UeComponentHandle, int> physics_retry_counts_;
     std::unordered_map<UeComponentHandle, int> author_layer_retry_counts_;
     std::unordered_set<UeComponentHandle> cdo_unlocked_comps_;
+    std::unordered_set<UeComponentHandle> live_unlock_comps_;
     std::unordered_set<UeComponentHandle> logged_physics_comps_;
 };
 

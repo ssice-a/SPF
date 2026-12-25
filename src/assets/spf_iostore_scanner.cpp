@@ -491,8 +491,12 @@ bool InspectIoStoreUtocArchive(
     }
 
     std::vector<std::pair<std::string, uint32_t>> archive_files;
+    archive_files.reserve(std::min<uint32_t>(nfiles, 4096u));
+    std::vector<uint8_t> visited_dirs(ndirs, 0);
+    std::vector<uint8_t> visited_files(nfiles, 0);
     auto walk_dir = [&](auto&& self, uint32_t didx, const std::string& prefix, int depth) -> void {
-        if (didx >= ndirs || depth > 32) return;
+        if (didx >= ndirs || depth > 64 || visited_dirs[didx]) return;
+        visited_dirs[didx] = 1;
         const auto& de = dirs[didx];
         std::string cur = prefix;
         if (de.name != 0xFFFFFFFFu && de.name < nstrs) {
@@ -500,7 +504,8 @@ bool InspectIoStoreUtocArchive(
             cur.push_back('/');
         }
         uint32_t fi = de.first_file;
-        for (int fguard = 0; fi != 0xFFFFFFFFu && fi < nfiles && fguard < 4096; ++fguard) {
+        while (fi != 0xFFFFFFFFu && fi < nfiles && !visited_files[fi] && archive_files.size() < nfiles) {
+            visited_files[fi] = 1;
             const auto& fe = files[fi];
             if (fe.name < nstrs) {
                 archive_files.emplace_back(mount_point + cur + strs[fe.name], fe.user_data);
@@ -508,9 +513,14 @@ bool InspectIoStoreUtocArchive(
             fi = fe.next_file;
         }
         uint32_t ci = de.first_child;
-        for (int cguard = 0; ci != 0xFFFFFFFFu && ci < ndirs && cguard < 4096; ++cguard) {
-            self(self, ci, cur, depth + 1);
-            ci = dirs[ci].next_sibling;
+        for (uint32_t cguard = 0; ci != 0xFFFFFFFFu && ci < ndirs && cguard < ndirs; ++cguard) {
+            const uint32_t next_sib = dirs[ci].next_sibling;
+            if (!visited_dirs[ci]) {
+                self(self, ci, cur, depth + 1);
+            } else {
+                break;
+            }
+            ci = next_sib;
         }
     };
     walk_dir(walk_dir, 0, {}, 0);
@@ -999,7 +1009,7 @@ std::string GenerateSpfModIniFromArchive(
     out += "author=" + opts.author + "\n";
     out += "version=1.0.0\n";
     out += std::string("type=") + (is_effect_only ? "effect" : "mod") + "\n";
-    out += std::string("icon=") + (is_effect_only ? "effect" : "clothes") + "\n\n";
+    out += std::string("icon=") + (is_effect_only ? "fx" : "clothes") + "\n\n";
 
     if (!info.skeletal_mesh_paths.empty()) {
         out += "[TargetMain]\n";

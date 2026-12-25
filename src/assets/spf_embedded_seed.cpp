@@ -119,7 +119,10 @@ uint32_t ReadDiskModVersion(const std::filesystem::path& p) {
             }
         }
         if (any_digit) {
-            return ((parts[0] & 0xFFu) << 16) | ((parts[1] & 0xFFu) << 8) | (parts[2] & 0xFFu);
+            const uint32_t p0 = parts[0] > 255u ? 255u : parts[0];
+            const uint32_t p1 = parts[1] > 255u ? 255u : parts[1];
+            const uint32_t p2 = parts[2] > 255u ? 255u : parts[2];
+            return (p0 << 16) | (p1 << 8) | p2;
         }
     }
     return 0x00010000u; // Exists but unversioned legacy file
@@ -262,7 +265,13 @@ bool EnsureEmbeddedSeedPack(const std::string& data_root_dir, EmbeddedSeedReport
         return false;
     }
 
-    const std::filesystem::path root(Utf8ToWide(data_root_dir));
+    const std::wstring wroot = Utf8ToWide(data_root_dir);
+    if (wroot.empty()) {
+        rep.error = "Invalid UTF-8 data_root_dir";
+        if (out_report) *out_report = rep;
+        return false;
+    }
+    const std::filesystem::path root(wroot);
     std::error_code ec;
     std::filesystem::create_directories(root, ec);
 

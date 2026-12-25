@@ -149,6 +149,11 @@ bool DetectPointerUsage(const ModProgram& prog) {
                 if (ExprUsesPointerOrInteract(ce)) return true;
             }
         }
+        if (at.niagara_ground_trace.enabled && at.niagara_ground_trace.has_offset_expr) {
+            for (const auto& oe : at.niagara_ground_trace.offset_exprs) {
+                if (ExprUsesPointerOrInteract(oe)) return true;
+            }
+        }
     }
     for (const auto& tr : prog.transitions) {
         if (ExprUsesPointerOrInteract(tr.seconds_expr)) return true;
@@ -210,6 +215,7 @@ bool CompileActionBlock(
 
     struct IfFrame {
         int last_cond_jmp = -1;
+        bool seen_else = false;
         std::vector<int> exit_jmps;
     };
     std::vector<IfFrame> if_stack;
@@ -230,13 +236,17 @@ bool CompileActionBlock(
             out_action.exprs.push_back(std::move(ce));
             const int jpc = static_cast<int>(out_action.code.size());
             out_action.code.push_back({ActionOpCode::JumpIfFalse, 0, eidx, -1});
-            if_stack.push_back({jpc, {}});
+            if_stack.push_back({jpc, false, {}});
         } else if (StartsWithIgnoreCase(line, "elseif ")) {
             if (if_stack.empty()) {
                 diags.push_back({cur_line, sec_name, "Unexpected elseif without matching if"});
                 return false;
             }
             auto& top = if_stack.back();
+            if (top.seen_else) {
+                diags.push_back({cur_line, sec_name, "Unexpected elseif after else"});
+                return false;
+            }
             top.exit_jmps.push_back(static_cast<int>(out_action.code.size()));
             out_action.code.push_back({ActionOpCode::Jump, 0, 0, -1});
             if (top.last_cond_jmp >= 0) {
@@ -258,6 +268,11 @@ bool CompileActionBlock(
                 return false;
             }
             auto& top = if_stack.back();
+            if (top.seen_else) {
+                diags.push_back({cur_line, sec_name, "Duplicate else in if block"});
+                return false;
+            }
+            top.seen_else = true;
             top.exit_jmps.push_back(static_cast<int>(out_action.code.size()));
             out_action.code.push_back({ActionOpCode::Jump, 0, 0, -1});
             if (top.last_cond_jmp >= 0) {
@@ -670,7 +685,7 @@ bool CompileModProgramFromIni(
     if (kind_str == "logic" || kind_str == "effect") {
         out_program.kind = ModKind::LogicMod;
         if (kind_str == "effect" && !mod_sec->FindFirst("icon")) {
-            out_program.mod_icon = "effect";
+            out_program.mod_icon = "fx";
         }
     } else if (kind_str == "ui_shell" || kind_str == "ui" || kind_str == "shell") {
         out_program.kind = ModKind::UiShellMod;
@@ -779,19 +794,29 @@ bool CompileModProgramFromIni(
                 if (TryParseInt(s, idx) && idx >= 0) g.managed_sections.push_back(idx);
             }
 
-            // Collect state.N.* definitions
+            // Collect state.N.* definitions (strictly bounded to [0, 63] to prevent OOM / INT_MAX overflow!)
+            constexpr int kMaxToggleStates = 64;
             int max_state_idx = -1;
+            bool state_idx_bad = false;
             for (const auto& e : sec.entries) {
                 if (StartsWithIgnoreCase(e.key, "state.")) {
                     const size_t dot2 = e.key.find('.', 6);
                     if (dot2 != std::string::npos) {
                         int sidx = -1;
-                        if (TryParseInt(std::string_view(e.key).substr(6, dot2 - 6), sidx) && sidx >= 0) {
-                            max_state_idx = std::max(max_state_idx, sidx);
+                        if (TryParseInt(std::string_view(e.key).substr(6, dot2 - 6), sidx)) {
+                            if (sidx < 0 || sidx >= kMaxToggleStates) {
+                                out_program.diagnostics.push_back({
+                                    e.line, sec.name,
+                                    "ToggleGroup state index out of range [0..63]: " + e.key});
+                                state_idx_bad = true;
+                            } else {
+                                max_state_idx = std::max(max_state_idx, sidx);
+                            }
                         }
                     }
                 }
             }
+            if (state_idx_bad) continue;
             if (max_state_idx < 0) max_state_idx = 1; // Minimum 2 states fallback
             g.states.resize(static_cast<size_t>(max_state_idx + 1));
             for (int si = 0; si <= max_state_idx; ++si) {
@@ -972,9 +997,19 @@ bool CompileModProgramFromIni(
                 }
                 m.param_index = pidx;
             }
-            morph_sec_to_idx[ToLowerAscii(sec.name)] = out_program.morph_bindings.size();
+            const std::string low_sec = ToLowerAscii(sec.name);
+            if (morph_sec_to_idx.count(low_sec) > 0) {
+                out_program.diagnostics.push_back({sec.line, sec.name, "Duplicate section name: [" + sec.name + "]"});
+                continue;
+            }
+            morph_sec_to_idx[low_sec] = out_program.morph_bindings.size();
             out_program.morph_bindings.push_back(std::move(m));
         } else if (StartsWithIgnoreCase(sec.name, "PhysicsProfile")) {
+            const std::string low_sec = ToLowerAscii(sec.name);
+            if (out_program.physics_profile_to_index.count(low_sec) > 0) {
+                out_program.diagnostics.push_back({sec.line, sec.name, "Duplicate section name: [" + sec.name + "]"});
+                continue;
+            }
             PhysicsProfileDecl pp;
             pp.section_id = sec.name;
             pp.id = StripPrefixIgnoreCase(sec.name, "PhysicsProfile");
@@ -985,9 +1020,14 @@ bool CompileModProgramFromIni(
             pp.reset_on_teleport = sec.GetBool("reset_on_teleport", true);
             const int pidx = static_cast<int>(out_program.physics_profiles.size());
             out_program.physics_profile_to_index[ToLowerAscii(pp.id)] = pidx;
-            out_program.physics_profile_to_index[ToLowerAscii(pp.section_id)] = pidx;
+            out_program.physics_profile_to_index[low_sec] = pidx;
             out_program.physics_profiles.push_back(std::move(pp));
         } else if (StartsWithIgnoreCase(sec.name, "Interact")) {
+            const std::string low_sec = ToLowerAscii(sec.name);
+            if (out_program.interact_to_index.count(low_sec) > 0) {
+                out_program.diagnostics.push_back({sec.line, sec.name, "Duplicate section name: [" + sec.name + "]"});
+                continue;
+            }
             InteractDecl idc;
             idc.section_id = sec.name;
             idc.id = StripPrefixIgnoreCase(sec.name, "Interact");
@@ -1014,6 +1054,11 @@ bool CompileModProgramFromIni(
             out_program.interacts.push_back(std::move(idc));
             out_program.uses_pointer_or_interact = true;
         } else if (StartsWithIgnoreCase(sec.name, "Spring")) {
+            const std::string low_sec = ToLowerAscii(sec.name);
+            if (spring_sec_to_idx.count(low_sec) > 0) {
+                out_program.diagnostics.push_back({sec.line, sec.name, "Duplicate section name: [" + sec.name + "]"});
+                continue;
+            }
             SpringDecl sp;
             sp.section_id = sec.name;
             sp.stiffness = sec.GetDouble("stiffness", 120.0);
@@ -1049,6 +1094,11 @@ bool CompileModProgramFromIni(
             out_program.spring_to_index[ToLowerAscii(var_name)] = sidx;
             out_program.springs.push_back(std::move(sp));
         } else if (StartsWithIgnoreCase(sec.name, "StampBuffer")) {
+            const std::string low_sec = ToLowerAscii(sec.name);
+            if (out_program.stamp_buffer_to_index.count(low_sec) > 0) {
+                out_program.diagnostics.push_back({sec.line, sec.name, "Duplicate section name: [" + sec.name + "]"});
+                continue;
+            }
             StampBufferDecl sb;
             sb.section_id = sec.name;
             sb.id = StripPrefixIgnoreCase(sec.name, "StampBuffer");
@@ -1078,6 +1128,11 @@ bool CompileModProgramFromIni(
             out_program.stamp_buffer_to_index[ToLowerAscii(sb.section_id)] = bidx;
             out_program.stamp_buffers.push_back(std::move(sb));
         } else if (StartsWithIgnoreCase(sec.name, "Animation")) {
+            const std::string low_sec = ToLowerAscii(sec.name);
+            if (out_program.anim_to_index.count(low_sec) > 0) {
+                out_program.diagnostics.push_back({sec.line, sec.name, "Duplicate section name: [" + sec.name + "]"});
+                continue;
+            }
             AnimationDecl a;
             a.section_id = sec.name;
             a.id = StripPrefixIgnoreCase(sec.name, "Animation");
@@ -1129,6 +1184,11 @@ bool CompileModProgramFromIni(
                 out_program.key_bindings.push_back(std::move(kb));
             }
         } else if (StartsWithIgnoreCase(sec.name, "Transition")) {
+            const std::string low_sec = ToLowerAscii(sec.name);
+            if (out_program.transition_to_index.count(low_sec) > 0) {
+                out_program.diagnostics.push_back({sec.line, sec.name, "Duplicate section name: [" + sec.name + "]"});
+                continue;
+            }
             TransitionDecl tr;
             tr.section_id = sec.name;
             tr.id = StripPrefixIgnoreCase(sec.name, "Transition");
@@ -1194,6 +1254,11 @@ bool CompileModProgramFromIni(
             out_program.transition_to_index[ToLowerAscii(tr.section_id)] = tidx;
             out_program.transitions.push_back(std::move(tr));
         } else if (StartsWithIgnoreCase(sec.name, "Action")) {
+            const std::string low_sec = ToLowerAscii(sec.name);
+            if (out_program.action_to_index.count(low_sec) > 0) {
+                out_program.diagnostics.push_back({sec.line, sec.name, "Duplicate section name: [" + sec.name + "]"});
+                continue;
+            }
             ActionDecl act;
             act.section_id = sec.name;
             act.id = StripPrefixIgnoreCase(sec.name, "Action");
@@ -2063,9 +2128,22 @@ bool CompileModProgramFromIni(
             }
             for (const auto& e : sec.entries) {
                 if (!e.key.empty() && e.key[0] == '$') {
+                    if (kb.param_index >= 0) {
+                        out_program.diagnostics.push_back({
+                            e.line, sec.name,
+                            "Key section supports only one '$var=' binding (use [Action*] for multiple assignments)"});
+                        kb_ok = false;
+                        continue;
+                    }
                     const int pidx = out_program.FindVar(e.key);
                     if (pidx < 0) {
                         out_program.diagnostics.push_back({e.line, sec.name, "Unknown variable in key section: " + e.key});
+                        kb_ok = false;
+                        continue;
+                    }
+                    if (out_program.parameters[static_cast<size_t>(pidx)].is_derived) {
+                        out_program.diagnostics.push_back({
+                            e.line, sec.name, "Cannot bind key cycle to derived readonly variable: " + e.key});
                         kb_ok = false;
                         continue;
                     }
@@ -2594,39 +2672,35 @@ bool CompileModProgramFromIni(
             }
         }
 
-        for (size_t v = 0; v < nvars; ++v) {
-            for (int dep : out_program.var_to_derived_deps[v]) {
-                if (dep >= 0 && static_cast<size_t>(dep) < nvars) {
-                    out_program.var_to_dirty_domains[v] |= out_program.var_to_dirty_domains[static_cast<size_t>(dep)];
+        bool dom_prop = true;
+        while (dom_prop) {
+            dom_prop = false;
+            for (size_t v = 0; v < nvars; ++v) {
+                for (int dep : out_program.var_to_derived_deps[v]) {
+                    if (dep >= 0 && static_cast<size_t>(dep) < nvars) {
+                        const uint32_t ddom = out_program.var_to_dirty_domains[static_cast<size_t>(dep)];
+                        if ((out_program.var_to_dirty_domains[v] & ddom) != ddom) {
+                            out_program.var_to_dirty_domains[v] |= ddom;
+                            dom_prop = true;
+                        }
+                    }
                 }
             }
-        }
-        bool spring_prop = true;
-        while (spring_prop) {
-            spring_prop = false;
             for (const auto& sp : out_program.springs) {
                 if (sp.param_index < 0 || static_cast<size_t>(sp.param_index) >= nvars) continue;
                 const uint32_t sp_dom = out_program.var_to_dirty_domains[static_cast<size_t>(sp.param_index)];
                 if (sp_dom == 0u) continue;
                 if (sp.uses_interaction && (out_program.interact_dirty_domains & sp_dom) != sp_dom) {
                     out_program.interact_dirty_domains |= sp_dom;
-                    spring_prop = true;
+                    dom_prop = true;
                 }
                 for (uint16_t rv : sp.input_expr.referenced_vars) {
                     if (rv < nvars && (out_program.var_to_dirty_domains[rv] & sp_dom) != sp_dom) {
                         out_program.var_to_dirty_domains[rv] |= sp_dom;
-                        spring_prop = true;
+                        dom_prop = true;
                     }
                 }
                 record_expr_anim(sp.input_expr, sp_dom);
-            }
-        }
-        // Re-propagate derived params after springs so multi-hop chains (anim -> derived -> spring -> domain) inherit sp_dom!
-        for (size_t v = 0; v < nvars; ++v) {
-            for (int dep : out_program.var_to_derived_deps[v]) {
-                if (dep >= 0 && static_cast<size_t>(dep) < nvars) {
-                    out_program.var_to_dirty_domains[v] |= out_program.var_to_dirty_domains[static_cast<size_t>(dep)];
-                }
             }
         }
         for (int dep : out_program.derived_eval_order) {

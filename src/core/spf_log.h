@@ -60,10 +60,14 @@ public:
             file_open_.store(false, std::memory_order_release);
             return;
         }
-        std::error_code ec;
-        const auto p = std::filesystem::u8path(log_path_utf8);
-        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
-        ofs_.open(p, std::ios::binary | std::ios::trunc);
+        try {
+            std::error_code ec;
+            const auto p = std::filesystem::u8path(log_path_utf8);
+            if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+            ofs_.open(p, std::ios::binary | std::ios::trunc);
+        } catch (...) {
+            ofs_.close();
+        }
         file_open_.store(ofs_.is_open(), std::memory_order_release);
     }
 
@@ -194,7 +198,10 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             const bool was_empty = pending_buf_.empty();
             if (pending_buf_.size() < 262144u) { // Cap in-memory buffer at 256 KB
-                if (hlen > 0) pending_buf_.append(header, static_cast<size_t>(hlen));
+                if (hlen > 0) {
+                    const size_t safe_hlen = std::min<size_t>(static_cast<size_t>(hlen), sizeof(header) - 1u);
+                    pending_buf_.append(header, safe_hlen);
+                }
                 pending_buf_.append(msg);
                 pending_buf_.push_back('\n');
             } else {
@@ -228,14 +235,18 @@ private:
             ofs_.flush();
             ofs_.close();
         }
-        std::error_code ec;
-        const auto cur_path = std::filesystem::u8path(log_path_utf8_);
-        auto prev_path = cur_path;
-        prev_path.replace_extension(".previous.log");
-        std::filesystem::remove(prev_path, ec);
-        ec.clear();
-        std::filesystem::rename(cur_path, prev_path, ec);
-        ofs_.open(cur_path, std::ios::binary | std::ios::trunc);
+        try {
+            std::error_code ec;
+            const auto cur_path = std::filesystem::u8path(log_path_utf8_);
+            auto prev_path = cur_path;
+            prev_path.replace_extension(".previous.log");
+            std::filesystem::remove(prev_path, ec);
+            ec.clear();
+            std::filesystem::rename(cur_path, prev_path, ec);
+            ofs_.open(cur_path, std::ios::binary | std::ios::trunc);
+        } catch (...) {
+            ofs_.close();
+        }
         bytes_written_ = 0;
         file_open_.store(ofs_.is_open(), std::memory_order_release);
     }

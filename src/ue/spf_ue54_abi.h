@@ -375,10 +375,23 @@ private:
 
     Ue54OffsetsProfile profile_ = Ue54OffsetsProfile::Defaults();
     Ue54SymbolTable symbols_{};
+    struct CachedFNameIdx {
+        int32_t idx = 0;
+        uint64_t last_use = 0;
+    };
+    struct CachedNumberedFName {
+        UeFName name{};
+        uint64_t last_use = 0;
+    };
+    struct CachedNegFName {
+        uint64_t pool_pos = 0;
+        uint64_t last_use = 0;
+    };
     mutable std::mutex fname_cache_mu_;
-    mutable std::unordered_map<std::string, int32_t> reverse_fname_cache_;
-    mutable std::unordered_map<std::string, UeFName> reverse_numbered_fname_cache_;
-    mutable std::unordered_map<std::string, uint64_t> reverse_fname_neg_cache_; // low_name -> (block<<32)|cursor
+    mutable uint64_t fname_lru_seq_ = 0;
+    mutable std::unordered_map<std::string, CachedFNameIdx> reverse_fname_cache_;
+    mutable std::unordered_map<std::string, CachedNumberedFName> reverse_numbered_fname_cache_;
+    mutable std::unordered_map<std::string, CachedNegFName> reverse_fname_neg_cache_; // low_name -> (block<<32)|cursor
 };
 
 } // namespace spf

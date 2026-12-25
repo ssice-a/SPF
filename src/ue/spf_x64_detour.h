@@ -46,8 +46,10 @@ public:
     //   1) UnpatchTarget() atomically restores original prologue bytes while keeping the trampoline executable
     //      for any concurrent in-flight hook callers.
     //   2) ReleaseTrampoline() frees the trampoline slab ONLY after the caller confirms in-flight drain == 0.
+    //   3) DetachAndLeak() abandons ownership of the trampoline slab without VirtualFree when drain timed out.
     void UnpatchTarget();
     void ReleaseTrampoline();
+    void DetachAndLeak();
     void Uninstall();
 
     bool IsInstalled() const { return installed_; }

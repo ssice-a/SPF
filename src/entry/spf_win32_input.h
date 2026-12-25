@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 
@@ -65,6 +66,8 @@ private:
     std::atomic<bool> pointer_requires_cursor_{true};
     std::atomic<bool> pointer_dragging_{false};
     std::atomic<uint8_t> pointer_capture_mask_{0};
+    std::atomic<uint8_t> swallowed_button_down_mask_{0};
+    std::array<std::atomic<uint8_t>, 256> swallowed_vk_down_{};
     std::atomic<int> wheel_accum_{0};
     bool has_prev_mouse_ = false;
     double prev_mouse_x_ = 0.0;

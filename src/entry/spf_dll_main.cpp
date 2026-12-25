@@ -664,6 +664,8 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
     std::unordered_map<std::string, std::string>& io_dir_to_mod_id,
     const GameProfileConfig* game_profile) const {
     std::vector<ModProgram> candidates;
+    // Pre-scan _SPF\i18n once per reload batch so ApplyExternalModTranslations is O(M + F) instead of O(M * F)!
+    const ExternalModI18nIndex ext_mod_i18n_idx = BuildExternalModTranslationIndex(data_root_dir_);
 
     auto scan_dir = [&](const std::string& dir_utf8) {
         if (dir_utf8.empty()) return;
@@ -740,7 +742,7 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
             const std::string ini_utf8 = WideToUtf8(ini_p.wstring());
             if (ParseIniFile(ini_utf8, doc)) {
                 if (CompileModProgramFromIni(doc, dir_str, prog, game_profile)) {
-                    ApplyExternalModTranslations(prog, data_root_dir_);
+                    ApplyExternalModTranslations(prog, data_root_dir_, &ext_mod_i18n_idx);
                 }
             } else {
                 prog.mod_dir = dir_str;
@@ -791,6 +793,17 @@ ReloadReport SpfRuntimeHost::CommitCompiledCandidatesLocked(
     const std::unordered_map<std::string, std::string>* updated_dir_map) {
     if (updated_dir_map) {
         dir_to_mod_id_ = *updated_dir_map;
+    }
+    // Prune stale deleted directories from dir_to_mod_id_ so long sessions / mod removals never leak map entries
+    if (dir_to_mod_id_.size() > 64u) {
+        std::unordered_set<std::string> live_dirs;
+        for (const auto& c : candidates) {
+            if (!c.mod_dir.empty()) live_dirs.insert(ToLowerAscii(c.mod_dir));
+        }
+        for (auto it = dir_to_mod_id_.begin(); it != dir_to_mod_id_.end(); ) {
+            if (live_dirs.count(it->first) == 0) it = dir_to_mod_id_.erase(it);
+            else ++it;
+        }
     }
     ReloadReport report = store_.PublishGeneration(std::move(candidates));
     RebuildWatchedVkTable();
@@ -886,7 +899,9 @@ ReloadReport SpfRuntimeHost::CommitStagedReloadOnGameThreadLocked() {
         input_router_.SetGlobalConfig(config_);
         ue_runtime_.SetGlobalConfig(config_);
     }
-    game_profile_ = batch->game_profile;
+    if (batch->has_game_profile) {
+        game_profile_ = batch->game_profile;
+    }
     const std::string primary_trans =
         !game_profile_.translucent_parents.empty() ? game_profile_.translucent_parents.front() : std::string{};
     store_.SetMaterialDefaults(primary_trans, game_profile_.opacity_param);
@@ -1157,6 +1172,12 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
         }
     };
 
+    worker_loop_active_.store(true, std::memory_order_release);
+    struct ScopedWorkerActiveGuard {
+        std::atomic<bool>& flag;
+        ~ScopedWorkerActiveGuard() noexcept { flag.store(false, std::memory_order_release); }
+    } worker_active_guard{worker_loop_active_};
+
     const std::string user_prof_ini_path = ComputeUserGameProfilePath(game_profile_ini_path_);
     const std::string user_prof_rel_lower =
         ToLowerAscii(WideToUtf8(std::filesystem::path(Utf8ToWideLocal(user_prof_ini_path)).filename().wstring()));
@@ -1165,20 +1186,70 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
     auto last_user_prof_stamp = read_file_stamp(user_prof_ini_path);
     const GlobalConfig init_cfg = GetConfigSnapshot();
     auto_hot_reload_cached_.store(init_cfg.auto_hot_reload, std::memory_order_release);
-    if (init_cfg.auto_hot_reload) {
-        const std::string mods_dir = !init_cfg.mods_dir.empty()
-                                         ? ResolvePluginPath(init_cfg.mods_dir)
-                                         : AutoDetectAuroraModsDir();
-        add_watch(mods_dir, true, WatchKind::ModsSubtree);
-        add_watch(ResolveDataPath("custom"), true, WatchKind::DataSubtree);
-        add_watch(ResolveDataPath("logic"), true, WatchKind::DataSubtree);
+    const std::string initial_mods_dir = !init_cfg.mods_dir.empty()
+                                             ? ResolvePluginPath(init_cfg.mods_dir)
+                                             : AutoDetectAuroraModsDir();
+    auto close_all_watches = [&]() {
+        for (auto& w : watches) {
+            if (!w) continue;
+            if (w->dir_handle != INVALID_HANDLE_VALUE && w->dir_handle != nullptr) {
+                CancelIoEx(w->dir_handle, &w->ov);
+                CloseHandle(w->dir_handle);
+            }
+            if (w->event_handle) CloseHandle(w->event_handle);
+        }
+        watches.clear();
+    };
+    auto open_all_watches = [&]() {
+        if (!watches.empty()) return;
+        std::error_code dir_ec;
+        const std::string custom_dir = ResolveDataPath("custom");
+        const std::string logic_dir = ResolveDataPath("logic");
+        if (!custom_dir.empty()) std::filesystem::create_directories(Utf8ToWideLocal(custom_dir), dir_ec);
+        if (!logic_dir.empty()) std::filesystem::create_directories(Utf8ToWideLocal(logic_dir), dir_ec);
+        add_watch(initial_mods_dir, true, WatchKind::ModsSubtree);
+        add_watch(custom_dir, true, WatchKind::DataSubtree);
+        add_watch(logic_dir, true, WatchKind::DataSubtree);
         add_watch(data_root_dir_, false, WatchKind::ConfigDir);
+    };
+    if (init_cfg.auto_hot_reload) {
+        open_all_watches();
     }
 
-    auto should_trigger_from_records = [&](WatchKind kind, const uint8_t* buf, DWORD bytes) -> bool {
+    auto compute_mods_dir_fingerprint = [](const std::string& dir_utf8) -> uint64_t {
+        if (dir_utf8.empty()) return 0;
+        std::error_code ec;
+        const std::filesystem::path root(Utf8ToWideLocal(dir_utf8));
+        if (!std::filesystem::is_directory(root, ec) || ec) return 0;
+        uint64_t h = 14695981039346656037ULL;
+        for (const auto& de : std::filesystem::directory_iterator(root, ec)) {
+            if (ec) break;
+            const std::string nm = WideToUtf8(de.path().filename().wstring());
+            if (nm.empty() || nm[0] == '_' || nm[0] == '.') continue;
+            for (char c : nm) { h ^= static_cast<uint8_t>(c); h *= 1099511628211ULL; }
+            const auto wt = de.last_write_time(ec);
+            if (!ec) {
+                const uint64_t ticks = static_cast<uint64_t>(wt.time_since_epoch().count());
+                h ^= ticks;
+                h *= 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+    uint64_t last_mods_dir_fp = compute_mods_dir_fingerprint(initial_mods_dir);
+
+    auto should_trigger_from_records = [&](WatchKind kind, const std::string& watched_dir, const uint8_t* buf, DWORD bytes) -> bool {
         if (bytes == 0) {
-            // Kernel buffer overflow (rare burst): fall back conservatively for mod roots
-            return kind != WatchKind::ConfigDir;
+            // Kernel 16KB buffer overflow: NEVER blindly trigger a full reload on ModsSubtree (in Aurora mode
+            // _SPF\spf.log bursts inside AuroraMods\_SPF can overflow the buffer!). Verify top-level fingerprint!
+            if (kind == WatchKind::ConfigDir) return false;
+            if (GetTickCount64() <= self_mod_write_suppress_until_ms_.load(std::memory_order_acquire)) return false;
+            const uint64_t cur_fp = compute_mods_dir_fingerprint(watched_dir);
+            if (kind == WatchKind::ModsSubtree) {
+                if (cur_fp == last_mods_dir_fp) return false;
+                last_mods_dir_fp = cur_fp;
+            }
+            return true;
         }
         size_t off = 0;
         while (off + sizeof(FILE_NOTIFY_INFORMATION) <= bytes) {
@@ -1241,10 +1312,23 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
     uint64_t prev_rep_ufunc = 0;
     uint64_t prev_rep_skips = 0;
     int initial_perf_reports_left = 3;
+    std::vector<HANDLE> wait_handles;
+    wait_handles.reserve(8);
 
     while (!g_shutdown_requested.load(std::memory_order_acquire)) {
         const uint64_t now_ms = GetTickCount64();
         SpfLogger::Instance().FlushPendingToDisk(false);
+        FlushPendingAsyncIoTasksOnWorker();
+
+        // Dynamically release/re-arm directory watches when user toggles Auto Hot-Reload in Settings
+        // (eliminates 100% of kernel watcher wakeups from AuroraMods\_SPF\spf.log when disabled!).
+        const bool want_watches = auto_hot_reload_cached_.load(std::memory_order_acquire);
+        if (want_watches && watches.empty()) {
+            open_all_watches();
+        } else if (!want_watches && !watches.empty()) {
+            close_all_watches();
+            watch_reload_due_ms = 0;
+        }
 
         // Report 10s telemetry window in BOTH event-driven AND fallback lifecycle modes!
         if (ue_bridge_.IsReady()) {
@@ -1326,6 +1410,10 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
             trigger_bg_reload = true;
         }
         if (trigger_bg_reload) {
+            // Flush any pending in-memory spf.ini / state.ini edits BEFORE PrepareBackgroundReload reads disk,
+            // so recent UI toggle/setting changes within the 250ms debounce window are never reverted!
+            FlushStateSaveIfDue(now_ms, true);
+            FlushConfigSaveIfDue(now_ms, true);
             PrepareBackgroundReload();
         }
         const uint64_t verify_due = post_bind_verify_due_ms_.load(std::memory_order_acquire);
@@ -1355,6 +1443,10 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
             const uint32_t throttle_iv = (target_iv <= 20u) ? 12u : (target_iv - 4u);
             const uint32_t rem_ms = win32_input_.RequestGameThreadPumpThrottled(throttle_iv);
             wait_ms = rem_ms > 0 ? rem_ms : target_iv;
+            // Never let a slower ground-trace interval (e.g. 250ms while hidden) starve active discovery!
+            if (discovery_ms && discovery_ms < wait_ms) {
+                wait_ms = discovery_ms;
+            }
         } else if (discovery_ms) {
             win32_input_.RequestGameThreadPump();
             wait_ms = discovery_ms;
@@ -1386,8 +1478,7 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
             if (wait_ms == INFINITE || rem < wait_ms) wait_ms = rem;
         }
 
-        std::vector<HANDLE> wait_handles;
-        wait_handles.reserve(2 + watches.size());
+        wait_handles.clear();
         if (shutdown_event_) wait_handles.push_back(shutdown_event_);
         if (worker_wake_event_) wait_handles.push_back(worker_wake_event_);
         const size_t watch_base_idx = wait_handles.size();
@@ -1411,7 +1502,7 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
             const BOOL got_res = GetOverlappedResult(w.dir_handle, &w.ov, &bytes_transferred, FALSE);
             const bool relevant =
                 got_res && auto_hot_reload_cached_.load(std::memory_order_acquire) &&
-                should_trigger_from_records(w.kind, w.buffer.data(), bytes_transferred);
+                should_trigger_from_records(w.kind, w.watched_dir, w.buffer.data(), bytes_transferred);
             w.Arm();
             if (relevant) {
                 if (w.kind == WatchKind::ConfigDir) {
@@ -1439,21 +1530,18 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
                         }
                     }
                 } else {
-                    watch_reload_due_ms = GetTickCount64() + 300u;
+                    // Suppress self-triggered double-reload storm when SPF itself just wrote custom/imported mod.ini!
+                    if (GetTickCount64() > self_mod_write_suppress_until_ms_.load(std::memory_order_acquire)) {
+                        last_mods_dir_fp = compute_mods_dir_fingerprint(initial_mods_dir);
+                        watch_reload_due_ms = GetTickCount64() + 300u;
+                    }
                 }
             }
         }
     }
 
     SpfLogger::Instance().SetAsyncMode(false, {});
-    for (auto& w : watches) {
-        if (!w) continue;
-        if (w->dir_handle != INVALID_HANDLE_VALUE && w->dir_handle != nullptr) {
-            CancelIoEx(w->dir_handle, &w->ov);
-            CloseHandle(w->dir_handle);
-        }
-        if (w->event_handle) CloseHandle(w->event_handle);
-    }
+    close_all_watches();
 }
 
 ReloadReport SpfRuntimeHost::ReloadConfigAndMods() {
@@ -1597,6 +1685,7 @@ void SpfRuntimeHost::RefreshMaterialInspectorSnapshotOnGameThread(
         return TranslateUiText(lang, zh, en, ext_i18n.get());
     };
     cached_materials_snap_.reset();
+    ++mat_inspector_snap_.inspect_seq;
     mat_inspector_snap_.meshes.clear();
     mat_inspector_snap_.allow_section_toggle = true;
     if (!ue_bridge_.IsReady()) {
@@ -1747,10 +1836,15 @@ bool SpfRuntimeHost::SaveLiveMaterialEditsToCustomIni(
         }
     }
 
+    const std::string saved_disp_zh = draft.display_name;
+    const std::string saved_disp_en = draft.display_name_en;
+    const size_t saved_preset_count = draft.presets.size();
+    const size_t saved_group_count = draft.slot_groups.size();
     const std::filesystem::path out_file(Utf8ToWideLocal(ini_path));
     std::error_code ec;
     std::filesystem::create_directories(out_file.parent_path(), ec);
     const std::string serialized = SerializeCustomMeshProfileIni(draft, trans_parent, op_param);
+    self_mod_write_suppress_until_ms_.store(GetTickCount64() + 1500u, std::memory_order_release);
     if (!WriteTextFileAtomic(ini_path, serialized)) {
         mat_inspector_snap_.status_msg = std::string(tr("保存 INI 失败: ", "Failed to save INI: ")) + ini_path;
         return false;
@@ -1759,7 +1853,8 @@ bool SpfRuntimeHost::SaveLiveMaterialEditsToCustomIni(
         LogLevel::Info, "MAT",
         "Saved %s CharacterMod INI: %s (presets=%zu groups=%zu)",
         in_place_imported ? "in-place imported Pak" : "custom slot/preset",
-        ini_path.c_str(), draft.presets.size(), draft.slot_groups.size());
+        ini_path.c_str(), saved_preset_count, saved_group_count);
+    // NOTE: ReloadAllMods() calls live_mesh_drafts_.clear(), invalidating `draft` — use only local copies below!
     ReloadAllMods();
     if (ue_bridge_.IsReady() && initial_bind_pending_.exchange(false, std::memory_order_acq_rel)) {
         ExprEvalContext bind_env;
@@ -1770,7 +1865,7 @@ bool SpfRuntimeHost::SaveLiveMaterialEditsToCustomIni(
     }
     RefreshMaterialInspectorSnapshotOnGameThread(comp_handle);
     const std::string show_disp = TranslateRawModLabel(
-        (lang == "en" && !draft.display_name_en.empty()) ? draft.display_name_en : draft.display_name,
+        (lang == "en" && !saved_disp_en.empty()) ? saved_disp_en : saved_disp_zh,
         lang, ext_i18n.get());
     mat_inspector_snap_.status_msg = in_place_imported
         ? (std::string(tr("已更新导入 Mod 配置: ", "Updated imported mod config: ")) + show_disp)
@@ -1805,6 +1900,7 @@ bool SpfRuntimeHost::DeleteLiveMeshCustomIni(const std::string& asset_path, cons
             }
         }
         const std::string serialized = SerializeCustomMeshProfileIni(clean);
+        self_mod_write_suppress_until_ms_.store(GetTickCount64() + 1500u, std::memory_order_release);
         if (WriteTextFileAtomic(imp->source_path, serialized)) {
             live_mesh_drafts_.erase(ToLowerAscii(NormalizeUePath(asset_path)));
             ReloadAllMods();
@@ -1824,6 +1920,7 @@ bool SpfRuntimeHost::DeleteLiveMeshCustomIni(const std::string& asset_path, cons
         return false;
     }
     const std::filesystem::path out_file(Utf8ToWideLocal(ini_path));
+    self_mod_write_suppress_until_ms_.store(GetTickCount64() + 1500u, std::memory_order_release);
     const bool existed = std::filesystem::remove(out_file, ec);
     std::filesystem::remove(out_file.parent_path(), ec);
     live_mesh_drafts_.erase(ToLowerAscii(NormalizeUePath(asset_path)));
@@ -1845,7 +1942,7 @@ bool SpfRuntimeHost::DeleteLiveMeshCustomIni(const std::string& asset_path, cons
     return false;
 }
 
-void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
+void SpfRuntimeHost::ApplyDiscoveredThirdPartyPaksLocked(const std::vector<DiscoveredPakArchiveInfo>& discovered) {
     const std::string lang = ResolveEffectiveLanguageCode(config_.language);
     const auto ext_i18n = GetExternalI18nSnapshot();
     auto tr = [&](const char* zh, const char* en) -> const char* {
@@ -1853,16 +1950,6 @@ void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
     };
     third_party_pak_snap_.paks.clear();
     third_party_pak_snap_.scanned = true;
-    cached_third_party_snap_.reset();
-    const std::string mods_dir = !config_.mods_dir.empty()
-                                     ? ResolvePluginPath(config_.mods_dir)
-                                     : AutoDetectAuroraModsDir();
-    if (mods_dir.empty()) {
-        third_party_pak_snap_.status_msg = tr("未定位到 AuroraMods 目录", "AuroraMods directory not found");
-        return;
-    }
-
-    const auto discovered = ScanAuroraModsPurePaks(mods_dir);
     auto basename_of = [](std::string_view p) -> std::string {
         const size_t sl = p.find_last_of('/');
         return std::string(sl == std::string_view::npos ? p : p.substr(sl + 1));
@@ -1918,7 +2005,10 @@ void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
         third_party_pak_snap_.paks.push_back(std::move(sum));
     }
 
-    if (third_party_pak_snap_.paks.empty()) {
+    if (!pending_import_status_msg_.empty()) {
+        third_party_pak_snap_.status_msg = std::move(pending_import_status_msg_);
+        pending_import_status_msg_.clear();
+    } else if (third_party_pak_snap_.paks.empty()) {
         third_party_pak_snap_.status_msg = tr(
             "未发现尚未导入的第三方角色 Pak（均已有 mod.ini 或当前目录无纯 Pak）",
             "No unimported third-party character Paks found (all have mod.ini or none present)");
@@ -1930,6 +2020,78 @@ void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
         third_party_pak_snap_.status_msg = sbuf;
     }
     cached_third_party_snap_.reset();
+}
+
+void SpfRuntimeHost::FlushPendingAsyncIoTasksOnWorker() {
+    std::string dump_path;
+    std::string dump_text;
+    std::string scan_dir;
+    bool do_pak_scan = false;
+    {
+        std::lock_guard<std::mutex> lk(bg_io_mu_);
+        if (!pending_diag_dump_path_.empty()) {
+            dump_path = std::move(pending_diag_dump_path_);
+            dump_text = std::move(pending_diag_dump_text_);
+            pending_diag_dump_path_.clear();
+            pending_diag_dump_text_.clear();
+        }
+        if (bg_pak_scan_requested_.exchange(false, std::memory_order_acq_rel)) {
+            scan_dir = bg_pak_scan_mods_dir_;
+            do_pak_scan = true;
+        }
+    }
+    if (!dump_path.empty()) {
+        const bool ok = WriteTextFileAtomic(dump_path, dump_text);
+        SpfLogger::Instance().Log(
+            ok ? LogLevel::Info : LogLevel::Error, "DIAG",
+            "Exported diagnostics snapshot to %s (ok=%d bytes=%zu, async)",
+            dump_path.c_str(), ok ? 1 : 0, dump_text.size());
+        SpfLogger::Instance().FlushPendingToDisk(true);
+    }
+    if (do_pak_scan) {
+        auto discovered = ScanAuroraModsPurePaks(scan_dir);
+        {
+            std::lock_guard<std::mutex> lk(bg_io_mu_);
+            staged_pak_scan_results_ = std::move(discovered);
+        }
+        bg_pak_scan_ready_.store(true, std::memory_order_release);
+        win32_input_.RequestGameThreadPump();
+    }
+}
+
+void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
+    const std::string lang = ResolveEffectiveLanguageCode(config_.language);
+    const auto ext_i18n = GetExternalI18nSnapshot();
+    auto tr = [&](const char* zh, const char* en) -> const char* {
+        return TranslateUiText(lang, zh, en, ext_i18n.get());
+    };
+    const std::string mods_dir = !config_.mods_dir.empty()
+                                     ? ResolvePluginPath(config_.mods_dir)
+                                     : AutoDetectAuroraModsDir();
+    if (mods_dir.empty()) {
+        third_party_pak_snap_.paks.clear();
+        third_party_pak_snap_.scanned = true;
+        third_party_pak_snap_.status_msg = tr("未定位到 AuroraMods 目录", "AuroraMods directory not found");
+        cached_third_party_snap_.reset();
+        return;
+    }
+
+    if (worker_loop_active_.load(std::memory_order_acquire)) {
+        // Offload multi-megabyte .utoc/.ucas archive scans completely OFF GameThread!
+        {
+            std::lock_guard<std::mutex> lk(bg_io_mu_);
+            bg_pak_scan_mods_dir_ = mods_dir;
+        }
+        bg_pak_scan_requested_.store(true, std::memory_order_release);
+        third_party_pak_snap_.scanned = true;
+        third_party_pak_snap_.status_msg = tr("正在后台扫描第三方 Pak...", "Scanning third-party Paks in background...");
+        cached_third_party_snap_.reset();
+        WakeWorker();
+        return;
+    }
+
+    const auto discovered = ScanAuroraModsPurePaks(mods_dir);
+    ApplyDiscoveredThirdPartyPaksLocked(discovered);
 }
 
 bool SpfRuntimeHost::ImportThirdPartyPakLocked(const std::string& target_path, bool enable_ppabp) {
@@ -1986,6 +2148,7 @@ bool SpfRuntimeHost::ImportThirdPartyPakLocked(const std::string& target_path, b
     }
 
     const std::string out_utf8 = WideToUtf8(out_file.wstring());
+    self_mod_write_suppress_until_ms_.store(GetTickCount64() + 1500u, std::memory_order_release);
     if (!WriteTextFileAtomic(out_utf8, ini_text)) {
         third_party_pak_snap_.status_msg = std::string(tr("写入 mod.ini 失败: ", "Failed to write mod.ini: ")) + out_utf8;
         cached_third_party_snap_.reset();
@@ -1999,12 +2162,13 @@ bool SpfRuntimeHost::ImportThirdPartyPakLocked(const std::string& target_path, b
     ReloadAllMods();
     ue_vtable_hooker_.ScheduleCatchUpSweep();
     WakeWorker();
-    ScanThirdPartyPaksLocked();
     char ibuf[320];
     std::snprintf(ibuf, sizeof(ibuf),
                   tr("已导入「%s」并生效，请前往「角色 → 材质槽」配置显隐与快捷键",
                      "Imported '%s' — configure visibility & hotkeys in Characters -> Materials"),
                   info.folder_name.c_str());
+    pending_import_status_msg_ = ibuf;
+    ScanThirdPartyPaksLocked();
     third_party_pak_snap_.status_msg = ibuf;
     cached_third_party_snap_.reset();
     return true;
@@ -2137,6 +2301,17 @@ bool SpfRuntimeHost::ExportDiagnosticsSnapshotLocked() {
     out += buf;
     out += ue_bridge_.BuildUpdateResilienceDiagnostics();
 
+    if (worker_loop_active_.load(std::memory_order_acquire)) {
+        // Offload atomic MoveFileExW(WRITE_THROUGH) + log flush OFF GameThread!
+        {
+            std::lock_guard<std::mutex> lk(bg_io_mu_);
+            pending_diag_dump_path_ = dump_path;
+            pending_diag_dump_text_ = std::move(out);
+        }
+        WakeWorker();
+        return true;
+    }
+
     const bool ok = WriteTextFileAtomic(dump_path, out);
     SpfLogger::Instance().Log(
         ok ? LogLevel::Info : LogLevel::Error, "DIAG",
@@ -2144,6 +2319,20 @@ bool SpfRuntimeHost::ExportDiagnosticsSnapshotLocked() {
         dump_path.c_str(), ok ? 1 : 0, out.size());
     SpfLogger::Instance().Flush();
     return ok;
+}
+
+void SpfRuntimeHost::PublishMaterialsSnapshotOnlyLocked() {
+    if (!cached_materials_snap_) {
+        cached_materials_snap_ = std::make_shared<const LiveMaterialInspectorSnapshot>(mat_inspector_snap_);
+    }
+    const uint64_t rev = UiRevision();
+    std::lock_guard<std::mutex> slk(panel_snapshot_mu_);
+    if (!published_panel_snapshot_) return;
+    published_materials_override_ = cached_materials_snap_;
+    published_materials_override_rev_ = rev;
+    published_materials_override_ack_ = acked_ui_event_seq_;
+    published_panel_revision_ = rev;
+    published_panel_rev_atomic_.store(rev, std::memory_order_release);
 }
 
 void SpfRuntimeHost::PublishPanelSnapshotLocked(bool refresh_physics) {
@@ -2203,7 +2392,10 @@ void SpfRuntimeHost::PublishPanelSnapshotLocked(bool refresh_physics) {
     {
         std::lock_guard<std::mutex> slk(panel_snapshot_mu_);
         published_panel_snapshot_ = std::move(snap);
+        published_materials_override_.reset();
+        published_materials_override_rev_ = 0;
         published_panel_revision_ = rev;
+        published_panel_rev_atomic_.store(rev, std::memory_order_release);
     }
 }
 
@@ -2213,18 +2405,31 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
 
     const uint64_t target_rev = UiRevision();
     std::shared_ptr<const PanelSnapshot> snap;
+    std::shared_ptr<const LiveMaterialInspectorSnapshot> mat_override;
+    uint64_t eff_rev = 0;
+    uint64_t eff_ack = 0;
     {
         std::lock_guard<std::mutex> slk(panel_snapshot_mu_);
         snap = published_panel_snapshot_;
+        eff_rev = published_panel_revision_;
+        if (published_materials_override_ && snap && published_materials_override_rev_ >= snap->revision) {
+            mat_override = published_materials_override_;
+            eff_ack = published_materials_override_ack_;
+        } else if (snap) {
+            eff_ack = snap->acked_ui_event_seq;
+        }
     }
     // Zero-GameThread-stall path: if GameThread already published an immutable snapshot for target_rev,
     // UI thread never touches runtime_mutex_! Only fall back when opened offline or before first GT publish.
-    if (!snap || snap->revision != target_rev) {
+    if (!snap || eff_rev != target_rev) {
         if (!win32_input_.IsAttached() || !snap) {
             std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
             PublishPanelSnapshotLocked();
             std::lock_guard<std::mutex> slk(panel_snapshot_mu_);
             snap = published_panel_snapshot_;
+            eff_rev = published_panel_revision_;
+            mat_override.reset();
+            eff_ack = snap ? snap->acked_ui_event_seq : 0;
         } else {
             // Ask GameThread to publish the fresh immutable snapshot on next pump while rendering latest smoothly.
             win32_input_.RequestGameThreadPump();
@@ -2233,14 +2438,14 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
     if (!snap) return;
 
     auto& view = ui_thread_scratch_snapshot_;
-    if (view.revision != snap->revision) {
+    if (view.revision != eff_rev) {
         const float live_opacity = view.config.background_opacity;
         view.config = snap->config;
-        if (panel_.IsDraggingOpacitySlider()) {
-            view.config.background_opacity = live_opacity;
+        if (panel_.IsDraggingOpacitySlider() || ui_pending_opacity_commit_) {
+            view.config.background_opacity = ui_pending_opacity_commit_ ? ui_pending_opacity_value_ : live_opacity;
         }
         view.perf = snap->perf;
-        view.revision = snap->revision;
+        view.revision = eff_rev;
     } else if (panel_.ActiveNavTab() == SpfNavTab::Settings) {
         // Lock-free atomic telemetry refresh: zero runtime_mutex_ contention while browsing Settings!
         view.perf = BuildPerfSnapshot();
@@ -2263,11 +2468,12 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
     const std::string prev_lang = view.config.language;
     ExprEvalContext env;
     static const std::unordered_map<std::string, EntityCountSummary> kEmptyCounts;
-    panel_.SetSnapshotRevision(snap->revision);
-    panel_.SetAckedEventSequence(snap->acked_ui_event_seq);
+    const LiveMaterialInspectorSnapshot* active_mats = mat_override ? mat_override.get() : snap->materials.get();
+    panel_.SetSnapshotRevision(eff_rev);
+    panel_.SetAckedEventSequence(eff_ack);
     panel_.Render(snap->state, resources_, snap->input_router, view.config,
                   snap->counts ? *snap->counts : kEmptyCounts, env, frame_events,
-                  &view.perf, snap->physics.get(), snap->materials.get(),
+                  &view.perf, snap->physics.get(), active_mats,
                   snap->game_profile.get(), snap->third_party_paks.get());
     const bool dragging_opacity_now = panel_.IsDraggingOpacitySlider();
     const bool stopped_dragging_opacity = was_dragging_opacity && !dragging_opacity_now;
@@ -2278,6 +2484,13 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
         ui_focus_snapshot_.selected_mod_id = panel_.SelectedModId();
     }
     const bool opacity_changed = (opacity != view.config.background_opacity);
+    if (dragging_opacity_now && opacity_changed) {
+        ui_pending_opacity_commit_ = true;
+        ui_pending_opacity_value_ = view.config.background_opacity;
+    }
+    const bool flush_pending_opacity =
+        (!dragging_opacity_now && (opacity_changed || stopped_dragging_opacity || ui_pending_opacity_commit_)) ||
+        (!panel_.IsOpen() && ui_pending_opacity_commit_);
     const bool non_opacity_cfg_changed =
         (scale != view.config.ui_scale) ||
         (prev_fade != view.config.disable_camera_fade) ||
@@ -2291,11 +2504,9 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
         (prev_auto_reload != view.config.auto_hot_reload) ||
         (prev_hk_policy != view.config.hotkey_conflict_policy) ||
         (prev_lang != view.config.language);
-    // While dragging panel opacity slider, defer writing config_.background_opacity until release so
+    // While dragging panel opacity slider, defer writing config_.background_opacity until release or panel close so
     // drag frames NEVER acquire runtime_mutex_ (0 GameThread contention!).
-    const bool sync_cfg_now =
-        non_opacity_cfg_changed ||
-        ((opacity_changed || stopped_dragging_opacity) && !dragging_opacity_now);
+    const bool sync_cfg_now = non_opacity_cfg_changed || flush_pending_opacity;
 
     bool has_save_panel_mem = false;
     for (const auto& ev : frame_events) {
@@ -2322,8 +2533,10 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
             return;
         }
         if (scale != view.config.ui_scale) config_.ui_scale = view.config.ui_scale;
-        if ((opacity_changed || stopped_dragging_opacity) && !dragging_opacity_now) {
+        if (flush_pending_opacity) {
             config_.background_opacity = view.config.background_opacity;
+            ui_pending_opacity_commit_ = false;
+            MarkConfigDirty(250u);
         }
         if (prev_fade != view.config.disable_camera_fade) config_.disable_camera_fade = view.config.disable_camera_fade;
         if (prev_hide_uid != view.config.hide_uid) config_.hide_uid = view.config.hide_uid;
@@ -2367,7 +2580,7 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
 
 void SpfRuntimeHost::SetPanelOpenFromUi(bool open) {
     panel_.SetOpen(open);
-    input_router_.SetPanelOpen(open);
+    input_router_.SetPanelOpen(open || ui_orchestrator_.IsShellOpen());
     BumpUiRevision();
     overlay_window_.Wake();
     SpfLogger::Instance().Log(LogLevel::Info, "UI", "Layered panel visibility set: open=%d", open ? 1 : 0);
@@ -2437,12 +2650,29 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
         else ue_vtable_hooker_.TryLateCalibrateNativeShowHooks(ue_bridge_, &live_bridge_ctx_);
         calibration_us += elapsed_us(started);
     };
+    bool full_panel_dirty = (published_panel_revision_ != UiRevision());
     if (pending_deferred_bridge_activation_) {
         pending_deferred_bridge_activation_ = false;
         ActivateVerifiedBridge(pending_bridge_report_);
+        full_panel_dirty = true;
     }
     if (deferred_reload_ready_.exchange(false, std::memory_order_acq_rel)) {
         CommitStagedReloadOnGameThreadLocked();
+        full_panel_dirty = true;
+    }
+    if (bg_pak_scan_ready_.exchange(false, std::memory_order_acq_rel)) {
+        std::vector<DiscoveredPakArchiveInfo> results;
+        {
+            std::lock_guard<std::mutex> io_lk(bg_io_mu_);
+            results = std::move(staged_pak_scan_results_);
+            staged_pak_scan_results_.clear();
+        }
+        ApplyDiscoveredThirdPartyPaksLocked(results);
+        BumpUiRevision();
+        if (panel_.IsOpen()) {
+            PublishPanelSnapshotLocked(false);
+            overlay_window_.Wake();
+        }
     }
 
     bool did_initial_bind = false;
@@ -2499,7 +2729,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
         } else if (now_ms >= last_periodic_purge_ms_ + 90000u) {
             last_periodic_purge_ms_ = now_ms;
             if (ue_bridge_.TrackedCacheEntryCount() > 512u) {
-                ue_bridge_.PurgeStaleCaches();
+                ue_bridge_.PurgeStaleCaches(false);
             }
         }
 
@@ -2910,7 +3140,11 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 SpfLogger::Instance().Log(LogLevel::Info, "UI", "Panel ResetMod mod=%s", ev.mod_id.c_str());
                 break;
             case UiPanelEvent::Kind::ReloadControls:
-                ReloadAllMods();
+                if (worker_loop_active_.load(std::memory_order_acquire) && overlay_window_.IsRunning()) {
+                    ScheduleDeferredReload(10u);
+                } else {
+                    ReloadAllMods();
+                }
                 break;
             case UiPanelEvent::Kind::ToggleGlobalPause:
                 store_.SetGlobalPaused(!store_.IsGlobalPaused());
@@ -3026,8 +3260,9 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 for (auto& sl : mat_inspector_snap_.slots) {
                     if (sl.slot_index == ev.index) {
                         sl.opacity = static_cast<float>(ev.value);
-                        sl.has_spf_override = true;
                         sl.translucent_swapped = use_trans && (ev.value < 0.999);
+                        const bool has_other = !sl.scalars.empty() || !sl.vectors.empty();
+                        sl.has_spf_override = (ev.value < 0.999) || has_other;
                         break;
                     }
                 }
@@ -3218,14 +3453,16 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                                 tc, sl.slot_index, oit->second.opacity, oit->second.translucent_mode,
                                 trans_parent, op_param);
                         }
-                    } else if (sl.opacity < 0.999f) {
+                    } else if (sl.opacity < 0.999f || sl.translucent_swapped) {
                         sl.opacity = 1.0f;
                         sl.translucent_swapped = false;
+                        sl.has_spf_override = false;
                         for (UeComponentHandle tc : targets) {
                             ue_bridge_.RestoreMaterialSlot(tc, sl.slot_index);
                         }
                     }
                 }
+                ++mat_inspector_snap_.inspect_seq;
                 mat_inspector_mutated = true;
                 const std::string lang = ResolveEffectiveLanguageCode(config_.language);
                 const auto ext_i18n = GetExternalI18nSnapshot();
@@ -3270,10 +3507,22 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 const auto ext_i18n = GetExternalI18nSnapshot();
                 auto& draft = GetOrLoadMeshProfileDraft(ev.binding_id, mat_inspector_snap_.inspected_short_name);
                 CustomSlotGroupEntry grp;
-                grp.id = "slotgrp_" + std::to_string(draft.slot_groups.size());
+                size_t next_gid = 0;
+                for (;;) {
+                    const std::string cand_id = "slotgrp_" + std::to_string(next_gid);
+                    bool used = false;
+                    for (const auto& ex : draft.slot_groups) {
+                        if (EqualsIgnoreCase(ex.id, cand_id)) { used = true; break; }
+                    }
+                    if (!used) {
+                        grp.id = cand_id;
+                        break;
+                    }
+                    ++next_gid;
+                }
                 grp.label = TrimCopy(ev.mod_id);
                 if (grp.label.empty()) {
-                    grp.label = "槽位组 " + std::to_string(draft.slot_groups.size() + 1);
+                    grp.label = "槽位组 " + std::to_string(next_gid + 1);
                 }
                 grp.slots = ev.slots_payload;
                 std::sort(grp.slots.begin(), grp.slots.end());
@@ -3339,12 +3588,28 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
         cached_materials_snap_.reset();
     }
 
+    bool non_material_ui_changed =
+        full_panel_dirty || state_changed || need_physics_diag_refresh || !cmds.empty() ||
+        (published_panel_revision_ != UiRevision());
+    if (!non_material_ui_changed) {
+        for (const auto& ev : events) {
+            if (ev.kind != UiPanelEvent::Kind::SetLiveMaterialSlotOpacity &&
+                ev.kind != UiPanelEvent::Kind::SetLiveMaterialSlotScalar &&
+                ev.kind != UiPanelEvent::Kind::SetLiveMaterialSlotVector &&
+                ev.kind != UiPanelEvent::Kind::SetLiveMaterialSlotVisible) {
+                non_material_ui_changed = true;
+                break;
+            }
+        }
+    }
+
     if (!cmds.empty()) {
         std::vector<RuntimeCommand> apply_cmds = cmds;
         const auto counts = ui_orchestrator_.HasAnyActiveOverlay()
                                 ? ue_runtime_.CollectEntityCounts()
                                 : std::unordered_map<std::string, EntityCountSummary>{};
         bool touched_logic_mod = false;
+        std::unordered_set<std::string> notified_ui_mods;
         for (const auto& cmd : cmds) {
             if (cmd.kind == RuntimeCommand::Kind::PhysicsDirty) need_physics_diag_refresh = true;
             if (const auto* cp = store_.FindProgram(cmd.mod_id); cp && cp->kind == ModKind::LogicMod) {
@@ -3360,7 +3625,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 } else if (cmd.kind == RuntimeCommand::Kind::StopAnim) {
                     store_.SetAnimationPlaying(cmd.mod_id, cmd.target_id, false, true, &apply_cmds, cmd.source);
                 }
-                if (ui_orchestrator_.HasAnyActiveOverlay()) {
+                if (ui_orchestrator_.HasAnyActiveOverlay() && notified_ui_mods.insert(cmd.mod_id).second) {
                     ui_orchestrator_.NotifyStateChanged(cmd.mod_id, store_, counts, live_env);
                 }
             }
@@ -3375,7 +3640,11 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
     BumpUiRevision();
     if (panel_.IsOpen()) {
         last_anim_ui_refresh_ms_ = now_ms;
-        PublishPanelSnapshotLocked(need_physics_diag_refresh);
+        if (mat_inspector_mutated && !non_material_ui_changed && published_panel_rev_atomic_.load(std::memory_order_relaxed) != 0) {
+            PublishMaterialsSnapshotOnlyLocked();
+        } else {
+            PublishPanelSnapshotLocked(need_physics_diag_refresh);
+        }
         overlay_window_.Wake();
     }
     record_perf_sample();
@@ -3384,15 +3653,22 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
 bool SpfRuntimeHost::OnRawKeyEvent(
     uint32_t vk, bool pressed, uint8_t modifiers, const ExprEvalContext& env_ctx, bool allow_unfocused_global) {
     std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
-    // Allow ESC to close the active ASI panel cleanly when not using UMG as main panel and not typing in an input box.
-    if (pressed && vk == VK_ESCAPE && !IsUsingUmgAsMainPanel() &&
-        panel_.IsOpen() && !input_router_.IsTextInputActive()) {
-        panel_.SetOpen(false);
-        input_router_.SetPanelOpen(false);
-        BumpUiRevision();
-        overlay_window_.Wake();
-        SpfLogger::Instance().Log(LogLevel::Info, "UI", "Panel closed via ESC");
-        return true;
+    // Allow ESC to close the active ASI panel (including Force-ASI Ctrl+INS) OR UMG shell cleanly.
+    if (pressed && vk == VK_ESCAPE && !input_router_.IsTextInputActive()) {
+        if (panel_.IsOpen()) {
+            panel_.SetOpen(false);
+            input_router_.SetPanelOpen(ui_orchestrator_.IsShellOpen());
+            BumpUiRevision();
+            overlay_window_.Wake();
+            SpfLogger::Instance().Log(LogLevel::Info, "UI", "Panel closed via ESC");
+            return true;
+        }
+        if (ui_orchestrator_.IsShellOpen()) {
+            ui_orchestrator_.SetShellOpen(false, store_, ue_runtime_.CollectEntityCounts(), env_ctx);
+            input_router_.SetPanelOpen(panel_.IsOpen() || ui_orchestrator_.IsShellOpen());
+            SpfLogger::Instance().Log(LogLevel::Info, "UI", "Native UMG shell closed via ESC");
+            return true;
+        }
     }
 
     const bool character_key =
@@ -3458,7 +3734,7 @@ bool SpfRuntimeHost::OnRawKeyEvent(
         vk, pressed, modifiers, store_, env_ctx, active_filter_ptr, &preferred_world, allow_unfocused_global);
     if (res.force_asi_panel_requested) {
         panel_.ToggleOpen();
-        input_router_.SetPanelOpen(panel_.IsOpen());
+        input_router_.SetPanelOpen(panel_.IsOpen() || ui_orchestrator_.IsShellOpen());
         refresh_mat_inspector_if_active();
         BumpUiRevision();
         if (panel_.IsOpen()) PublishPanelSnapshotLocked();
@@ -3468,12 +3744,12 @@ bool SpfRuntimeHost::OnRawKeyEvent(
     } else if (res.toggle_panel_requested) {
         if (IsUsingUmgAsMainPanel()) {
             ui_orchestrator_.ToggleShellOpen(store_, ue_runtime_.CollectEntityCounts(), env_ctx);
-            input_router_.SetPanelOpen(ui_orchestrator_.IsShellOpen());
+            input_router_.SetPanelOpen(panel_.IsOpen() || ui_orchestrator_.IsShellOpen());
             SpfLogger::Instance().Log(LogLevel::Info, "UI", "Native UMG shell toggled: open=%d",
                                       ui_orchestrator_.IsShellOpen() ? 1 : 0);
         } else {
             panel_.ToggleOpen();
-            input_router_.SetPanelOpen(panel_.IsOpen());
+            input_router_.SetPanelOpen(panel_.IsOpen() || ui_orchestrator_.IsShellOpen());
             refresh_mat_inspector_if_active();
             BumpUiRevision();
             if (panel_.IsOpen()) PublishPanelSnapshotLocked();
@@ -3496,6 +3772,9 @@ bool SpfRuntimeHost::OnRawKeyEvent(
     }
     if (res.toggle_global_pause_requested) {
         store_.SetGlobalPaused(!store_.IsGlobalPaused());
+        if (store_.IsGlobalPaused()) {
+            ue_bridge_.RestoreSavedNeedInitPpabpMemoryOnly();
+        }
         ue_vtable_hooker_.RebuildModTargetWhitelist(store_, ue_runtime_);
         ue_runtime_.ResyncAllComponents(store_, env_ctx);
         last_antifade_reassert_ms_ = 0;
@@ -3535,6 +3814,7 @@ bool SpfRuntimeHost::OnRawKeyEvent(
             on_screen_filtered ? 1 : 0);
         std::vector<RuntimeCommand> apply_cmds = res.commands;
         bool touched_logic_mod = false;
+        std::unordered_set<std::string> notified_ui_mods;
         for (const auto& cmd : res.commands) {
             if (const auto* cp = store_.FindProgram(cmd.mod_id); cp && cp->kind == ModKind::LogicMod) {
                 touched_logic_mod = true;
@@ -3549,7 +3829,8 @@ bool SpfRuntimeHost::OnRawKeyEvent(
                 } else if (cmd.kind == RuntimeCommand::Kind::StopAnim) {
                     store_.SetAnimationPlaying(cmd.mod_id, cmd.target_id, false, true, &apply_cmds, cmd.source);
                 }
-                if (ui_orchestrator_.HasAnyActiveOverlay() || ui_orchestrator_.IsShellOpen()) {
+                if ((ui_orchestrator_.HasAnyActiveOverlay() || ui_orchestrator_.IsShellOpen()) &&
+                    notified_ui_mods.insert(cmd.mod_id).second) {
                     ui_orchestrator_.NotifyStateChanged(cmd.mod_id, store_, counts, env_ctx);
                 }
             }
@@ -3674,15 +3955,20 @@ __declspec(dllexport) void SpfShutdown() {
         if (spf::SpfRuntimeHost* host = spf::g_host.load(std::memory_order_acquire)) {
             host->SignalShutdown();
         }
+        bool bootstrap_joined = true;
         if (spf::g_bootstrap_thread) {
             const DWORD wr = WaitForSingleObject(spf::g_bootstrap_thread, 4000);
             CloseHandle(spf::g_bootstrap_thread);
             spf::g_bootstrap_thread = nullptr;
-            if (wr != WAIT_OBJECT_0) return;
+            bootstrap_joined = (wr == WAIT_OBJECT_0);
         }
+        // Always detach WndProc/UE hooks and stop overlay even if bootstrap timed out so an unloading DLL
+        // never leaves live hooks dangling; only free `host` when the bootstrap thread actually joined!
         if (spf::SpfRuntimeHost* host = spf::g_host.exchange(nullptr, std::memory_order_acq_rel)) {
             host->Shutdown(false);
-            delete host;
+            if (bootstrap_joined) {
+                delete host;
+            }
         }
     } catch (...) {
     }

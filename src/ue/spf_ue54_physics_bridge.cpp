@@ -565,27 +565,58 @@ bool MatchWideSubstringAt(uintptr_t addr, const wchar_t* needle, size_t max_char
     return std::wcsstr(buf, needle) != nullptr;
 }
 
-bool InstructionWritesR9Local(const uint8_t* insn, uint8_t len) {
-    if (!insn || len < 3u) return false;
+void AnalyzeMallocArgShiftLocal(
+    const uint8_t* insn,
+    uint8_t len,
+    bool& saw_rdx_write,
+    bool& saw_r8_write,
+    bool& saw_r9_write,
+    bool& saw_r8_to_r9,
+    bool& saw_rdx_to_r8,
+    bool& saw_rcx_to_rdx,
+    bool& saw_gmalloc_null_test) {
+    if (!insn || len < 2u) return;
     size_t i = 0;
     while (i < len && (insn[i] == 0x66u || insn[i] == 0x67u || insn[i] == 0xF0u ||
                        insn[i] == 0xF2u || insn[i] == 0xF3u)) {
         ++i;
     }
-    if (i + 2u >= len) return false;
-    const uint8_t rex = insn[i];
-    if ((rex & 0xF0u) != 0x40u) return false;
-    const uint8_t op = insn[i + 1u];
-    const uint8_t modrm = insn[i + 2u];
+    if (i + 1u >= len) return;
+    uint8_t rex = 0;
+    if ((insn[i] & 0xF0u) == 0x40u) {
+        rex = insn[i++];
+        if (i + 1u >= len) return;
+    }
+    const uint8_t op = insn[i];
+    const uint8_t modrm = insn[i + 1u];
+    const uint8_t mod = (modrm >> 6u) & 3u;
+    const uint8_t reg = static_cast<uint8_t>(((modrm >> 3u) & 7u) | ((rex & 0x04u) ? 8u : 0u));
+    const uint8_t rm = static_cast<uint8_t>((modrm & 7u) | ((rex & 0x01u) ? 8u : 0u));
+
+    // test reg, reg (85 C0..FF) or cmp qword [rip+disp], 0 (48 83 3D .. 00)
+    if ((op == 0x85u && mod == 3u && reg == rm) ||
+        (op == 0x83u && ((modrm >> 3u) & 7u) == 7u && (modrm & 0xC7u) == 0x05u)) {
+        saw_gmalloc_null_test = true;
+    }
+
+    auto record_dst = [&](uint8_t dst, int src_if_reg) {
+        if (dst == 2u) {
+            saw_rdx_write = true;
+            if (src_if_reg == 1) saw_rcx_to_rdx = true;
+        } else if (dst == 8u) {
+            saw_r8_write = true;
+            if (src_if_reg == 2) saw_rdx_to_r8 = true;
+        } else if (dst == 9u) {
+            saw_r9_write = true;
+            if (src_if_reg == 8) saw_r8_to_r9 = true;
+        }
+    };
+
     if (op == 0x8Bu || op == 0x63u) {
-        // MOV / MOVSXD r, r/m -> dest is reg field with REX.R
-        return ((rex & 0x04u) != 0u) && (((modrm >> 3u) & 7u) == 1u);
+        record_dst(reg, (mod == 3u) ? static_cast<int>(rm) : -1);
+    } else if (op == 0x89u && mod == 3u) {
+        record_dst(rm, static_cast<int>(reg));
     }
-    if (op == 0x89u) {
-        // MOV r/m, r -> dest is rm field (register-direct mod==3) with REX.B
-        return ((rex & 0x01u) != 0u) && ((modrm >> 6u) == 3u) && ((modrm & 7u) == 1u);
-    }
-    return false;
 }
 
 bool InstructionIsIndirectVTableBranch(const uint8_t* insn, uint8_t len, uint32_t& out_disp) {
@@ -811,12 +842,25 @@ bool FindFullyLoadedFieldFromPostLoadCode(
 
 } // namespace
 
+void SpfUe54LiveBridge::RestoreAndUnpinNiagaraTemplateLocked(NiagaraTemplateCacheEntry& e) {
+    if (!e.scheme2_backups.empty()) {
+        for (const auto& b : e.scheme2_backups) {
+            if (void* rp = refl_.ResolveWeak(b.rp_weak)) {
+                InvokeWithSeh([&]() {
+                    WriteAt<UeFName>(rp, b.field_off, b.orig_fname);
+                });
+            }
+        }
+        e.scheme2_backups.clear();
+    }
+    if (e.mid_weak.IsSet() && !e.mid_was_root) refl_.TryUnpinObjectRootSet(e.mid_weak);
+    if (e.sys_weak.IsSet() && !e.sys_was_root) refl_.TryUnpinObjectRootSet(e.sys_weak);
+    if (e.pkg_weak.IsSet() && !e.pkg_was_root) refl_.TryUnpinObjectRootSet(e.pkg_weak);
+}
+
 void SpfUe54LiveBridge::UnpinNiagaraTemplateCacheLocked() {
     for (auto& kv : niagara_template_cache_) {
-        auto& e = kv.second;
-        if (e.mid_weak.IsSet() && !e.mid_was_root) refl_.TryUnpinObjectRootSet(e.mid_weak);
-        if (e.sys_weak.IsSet() && !e.sys_was_root) refl_.TryUnpinObjectRootSet(e.sys_weak);
-        if (e.pkg_weak.IsSet() && !e.pkg_was_root) refl_.TryUnpinObjectRootSet(e.pkg_weak);
+        RestoreAndUnpinNiagaraTemplateLocked(kv.second);
     }
     niagara_template_cache_.clear();
 }
@@ -824,7 +868,7 @@ void SpfUe54LiveBridge::UnpinNiagaraTemplateCacheLocked() {
 void SpfUe54LiveBridge::ClearNiagaraTemplateCache(bool /*allow_ue_calls*/) {
     std::lock_guard<std::mutex> lk(cache_mu_);
     UnpinNiagaraTemplateCacheLocked();
-    niagara_comp_mid_map_.clear();
+    niagara_comp_usage_map_.clear();
     ++niagara_clone_epoch_;
 }
 
@@ -897,6 +941,7 @@ void SpfUe54LiveBridge::TryAutoDiscoverNiagaraCoreSymbols() {
 
         std::unordered_map<uintptr_t, XrefTag> xref_targets;
         std::vector<std::pair<uintptr_t, XrefTag>> raw_str_addrs;
+        InvokeWithSeh([&]() {
         for (const auto& rs : rdata_secs) {
             uintptr_t cur = rs.start;
             const uintptr_t sec_end = rs.start + rs.size;
@@ -1031,6 +1076,7 @@ void SpfUe54LiveBridge::TryAutoDiscoverNiagaraCoreSymbols() {
                 if (found_create_pkg && found_load_pkg && found_static_load_internal) break;
             }
         }
+        });
     }
 
     // ------------------------------------------------------------------------
@@ -1144,7 +1190,13 @@ void SpfUe54LiveBridge::TryAutoDiscoverNiagaraCoreSymbols() {
         finfo.begin = fn_begin;
         finfo.end = fn_begin + scan_limit;
 
+        bool saw_rdx_write = false;
+        bool saw_r8_write = false;
         bool saw_r9_write = false;
+        bool saw_r8_to_r9 = false;
+        bool saw_rdx_to_r8 = false;
+        bool saw_rcx_to_rdx = false;
+        bool saw_gmalloc_null_test = false;
         bool saw_gmalloc_ptr = false;
         void** gmalloc_vtable = nullptr;
         uint32_t vtable_call_disp = 0;
@@ -1226,12 +1278,14 @@ void SpfUe54LiveBridge::TryAutoDiscoverNiagaraCoreSymbols() {
             }
 
             if (!found_realloc && scan_limit <= 220u) {
-                if (!saw_r9_write && InstructionWritesR9Local(code, insn.length)) {
-                    saw_r9_write = true;
-                }
+                AnalyzeMallocArgShiftLocal(
+                    code, insn.length,
+                    saw_rdx_write, saw_r8_write, saw_r9_write,
+                    saw_r8_to_r9, saw_rdx_to_r8, saw_rcx_to_rdx,
+                    saw_gmalloc_null_test);
                 uint32_t disp = 0;
                 if (vtable_call_disp == 0 && InstructionIsIndirectVTableBranch(code, insn.length, disp) &&
-                    disp >= 0x10u && disp <= 0x40u) {
+                    disp >= 0x18u && disp <= 0x38u) {
                     vtable_call_disp = disp;
                 }
             }
@@ -1274,7 +1328,12 @@ void SpfUe54LiveBridge::TryAutoDiscoverNiagaraCoreSymbols() {
         if (!found_static_load_internal && finfo.has_static_load_internal_msg) {
             found_static_load_internal = fn_begin;
         }
-        if (!found_realloc && saw_gmalloc_ptr && saw_r9_write && vtable_call_disp != 0 && gmalloc_vtable) {
+        const bool realloc_shift_ok =
+            (saw_r8_to_r9 && (saw_rdx_to_r8 || saw_rcx_to_rdx)) ||
+            (saw_gmalloc_null_test && saw_r9_write && saw_r8_write && saw_rdx_write);
+        if (!found_realloc && saw_gmalloc_ptr && realloc_shift_ok &&
+            vtable_call_disp >= 0x18u && vtable_call_disp <= 0x38u &&
+            finfo.calls.size() <= 2u && gmalloc_vtable) {
             void* slot_fn = nullptr;
             if (SafeReadPtrRaw(&gmalloc_vtable[vtable_call_disp / 8u], slot_fn) &&
                 IsExecutableInModuleLocal(reinterpret_cast<uintptr_t>(slot_fn), mod_base, mod_end)) {
@@ -1489,14 +1548,13 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
             void* cached_mid = it->second.mid_weak.IsSet() ? refl_.ResolveWeak(it->second.mid_weak) : nullptr;
             const bool mid_ok = !it->second.mid_weak.IsSet() || cached_mid != nullptr;
             if (cached_sys && mid_ok) {
+                it->second.last_use_seq = ++niagara_template_lru_seq_;
                 result.system = cached_sys;
                 result.mid = cached_mid;
                 result.fallback_mat_param = it->second.fallback_mat_param;
                 return result;
             }
-            if (it->second.mid_weak.IsSet() && !it->second.mid_was_root) refl_.TryUnpinObjectRootSet(it->second.mid_weak);
-            if (it->second.sys_weak.IsSet() && !it->second.sys_was_root) refl_.TryUnpinObjectRootSet(it->second.sys_weak);
-            if (it->second.pkg_weak.IsSet() && !it->second.pkg_was_root) refl_.TryUnpinObjectRootSet(it->second.pkg_weak);
+            RestoreAndUnpinNiagaraTemplateLocked(it->second);
             niagara_template_cache_.erase(it);
         }
     }
@@ -1708,41 +1766,73 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
         }, &exc_code);
 
         void* cloned_sys = nullptr;
-        if (load_ok && IsFastUserPtr(loaded_pkg) && refl_.IsObjectAlive(loaded_pkg) && syms.gobjects &&
-            prof.gobjects_chunk_size > 0) {
+        if (load_ok && IsFastUserPtr(loaded_pkg) && refl_.IsObjectAlive(loaded_pkg)) {
             void* orig_cls = refl_.GetObjectClass(orig_sys);
-            const int32_t total = std::min<int32_t>(
-                ReadAt<int32_t>(syms.gobjects, prof.gobjects_num_elements), 2'000'000);
-            const auto* chunks = ReadAt<const uint8_t* const*>(syms.gobjects, prof.gobjects_objects_ptr);
-            const int32_t num_chunks = ReadAt<int32_t>(syms.gobjects, prof.gobjects_num_chunks);
-            auto scan_range = [&](int32_t start_idx, int32_t end_idx) -> void* {
-                if (!IsFastUserPtr(chunks)) return nullptr;
-                for (int32_t idx = start_idx; idx < end_idx; ++idx) {
-                    const uint32_t cidx = static_cast<uint32_t>(idx) / prof.gobjects_chunk_size;
-                    if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) break;
-                    const uint8_t* chunk = chunks[cidx];
-                    if (!IsFastUserPtr(chunk)) continue;
-                    const uint32_t in_c = static_cast<uint32_t>(idx) % prof.gobjects_chunk_size;
-                    const uint8_t* item = chunk + static_cast<size_t>(in_c) * prof.fuobject_item_size;
-                    const uint32_t iflags = ReadAt<uint32_t>(item, prof.fuobject_item_flags);
-                    if ((iflags & prof.garbage_flags_mask) != 0u) continue;
-                    void* cand = ReadAt<void*>(item, prof.fuobject_item_object);
-                    if (!IsFastUserPtr(cand) || cand == orig_sys) continue;
-                    if (refl_.GetObjectOuter(cand) == loaded_pkg && refl_.GetObjectClass(cand) == orig_cls) {
-                        return cand;
+            // Fast O(1) lookup via StaticFindObject(orig_cls, loaded_pkg, orig_name, false) avoids 500k+ GUObjectArray
+            // fallback scans after UE GC free-list slot recycling!
+            if (syms.static_find_object && orig_cls) {
+                const std::string orig_name = refl_.GetObjectName(orig_sys);
+                if (!orig_name.empty()) {
+                    const std::wstring orig_name_w = Utf8ToWideBasic(orig_name);
+                    void* found = nullptr;
+                    InvokeWithSeh([&]() {
+                        found = syms.static_find_object(orig_cls, loaded_pkg, orig_name_w.c_str(), false);
+                    });
+                    if (IsFastUserPtr(found) && found != orig_sys && refl_.IsObjectAlive(found)) {
+                        cloned_sys = found;
                     }
                 }
-                return nullptr;
-            };
-            const int32_t fast_start = std::clamp<int32_t>(gobj_before, 0, total);
-            cloned_sys = scan_range(fast_start, total);
-            if (!cloned_sys && fast_start > 0) {
-                cloned_sys = scan_range(0, fast_start);
+            }
+            if (!cloned_sys && syms.gobjects && prof.gobjects_chunk_size > 0) {
+                const int32_t total = std::min<int32_t>(
+                    ReadAt<int32_t>(syms.gobjects, prof.gobjects_num_elements), 2'000'000);
+                const auto* chunks = ReadAt<const uint8_t* const*>(syms.gobjects, prof.gobjects_objects_ptr);
+                const int32_t num_chunks = ReadAt<int32_t>(syms.gobjects, prof.gobjects_num_chunks);
+                auto scan_range = [&](int32_t start_idx, int32_t end_idx) -> void* {
+                    if (!IsFastUserPtr(chunks)) return nullptr;
+                    for (int32_t idx = start_idx; idx < end_idx; ++idx) {
+                        const uint32_t cidx = static_cast<uint32_t>(idx) / prof.gobjects_chunk_size;
+                        if (num_chunks > 0 && cidx >= static_cast<uint32_t>(num_chunks)) break;
+                        const uint8_t* chunk = chunks[cidx];
+                        if (!IsFastUserPtr(chunk)) continue;
+                        const uint32_t in_c = static_cast<uint32_t>(idx) % prof.gobjects_chunk_size;
+                        const uint8_t* item = chunk + static_cast<size_t>(in_c) * prof.fuobject_item_size;
+                        const uint32_t iflags = ReadAt<uint32_t>(item, prof.fuobject_item_flags);
+                        if ((iflags & prof.garbage_flags_mask) != 0u) continue;
+                        void* cand = ReadAt<void*>(item, prof.fuobject_item_object);
+                        if (!IsFastUserPtr(cand) || cand == orig_sys) continue;
+                        if (refl_.GetObjectOuter(cand) == loaded_pkg && refl_.GetObjectClass(cand) == orig_cls) {
+                            return cand;
+                        }
+                    }
+                    return nullptr;
+                };
+                const int32_t fast_start = std::clamp<int32_t>(gobj_before, 0, total);
+                cloned_sys = scan_range(fast_start, total);
+                if (!cloned_sys && fast_start > 0) {
+                    cloned_sys = scan_range(0, fast_start);
+                }
             }
         }
 
         if (cloned_sys && refl_.IsObjectAlive(cloned_sys)) {
             bool effect_type_cleared = false;
+            int sprite_renderers_patched = 0;
+            int mesh_renderers_added = 0;
+            int curves_scaled = 0;
+            void* created_mid = nullptr;
+            uint32_t off_dump = UINT32_MAX;
+            uint32_t off_req = UINT32_MAX;
+            uint32_t fl_off = UINT32_MAX;
+            uint8_t fl_mask = 0xFFu;
+            const char* fl_src = "none";
+            bool cleared_fully_loaded = false;
+            bool fl_verified_reset = false;
+            int post_loaded_renderers = 0;
+            bool sys_post_loaded = false;
+
+            uint32_t s1_seh_code = 0;
+            const bool s1_ok = InvokeWithSeh([&]() {
             if (ov.clear_effect_type) {
                 uint32_t et_off = 0;
                 if (refl_.FindPropertyOffset(cloned_sys, "EffectType", et_off, nullptr, false)) {
@@ -1753,7 +1843,6 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
 
             const std::vector<EmitterTarget> targets = collect_emitters(cloned_sys);
             void* fallback_mat = extract_fallback_mat_from_targets(targets);
-            void* created_mid = nullptr;
             if (ov.HasMaterialOverride()) {
                 created_mid = CreateAndConfigureNiagaraMid(owner_actor, fallback_mat, decl);
             }
@@ -1767,14 +1856,9 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                 static_mesh_obj = ResolveObjectByPath(ov.mesh_path, false);
                 mesh_renderer_cls = ResolveObjectByPath("/Script/Niagara.NiagaraMeshRendererProperties", true);
                 if (!mesh_renderer_cls) {
-                    mesh_renderer_cls = refl_.FindLoadedObjectByPathOrName("NiagaraMeshRendererProperties", true);
+                    mesh_renderer_cls = ResolveObjectByPath("NiagaraMeshRendererProperties", true);
                 }
-                if (void* gps_cls = ResolveObjectByPath("/Script/Engine.GameplayStatics", true)) {
-                    gps_cdo = ResolveClassDefaultObjectFast(gps_cls);
-                }
-                if (!gps_cdo) {
-                    gps_cdo = refl_.FindLoadedObjectByPathOrName("Default__GameplayStatics", false);
-                }
+                gps_cdo = FindGameplayStaticsCdo();
                 if (static_mesh_obj && mesh_renderer_cls && gps_cdo && syms.fmemory_realloc) {
                     do_mesh_upgrade = true;
                 } else {
@@ -1786,6 +1870,34 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                 }
             }
 
+            // Helper to invalidate FNiagaraUserParameterBinding::Parameter.TypeDefHandle.RegisteredTypeIndex (-1)
+            auto invalidate_user_param_binding = [&](uint8_t* elem_ptr, const void* elem_struct) {
+                if (!elem_ptr || !elem_struct) return;
+                uint32_t upb_off = 0;
+                if (const void* upbf = refl_.FindPropertyField(elem_struct, "UserParamBinding", upb_off, nullptr, true)) {
+                    if (const void* upbs = refl_.GetStructPropertyStruct(upbf)) {
+                        uint32_t par_off = 0;
+                        if (const void* parf = refl_.FindPropertyField(upbs, "Parameter", par_off, nullptr, true)) {
+                            if (const void* pars = refl_.GetStructPropertyStruct(parf)) {
+                                uint32_t tdh_off = 0;
+                                if (const void* tdhf = refl_.FindPropertyField(pars, "TypeDefHandle", tdh_off, nullptr, true)) {
+                                    if (const void* tdhs = refl_.GetStructPropertyStruct(tdhf)) {
+                                        uint32_t rti_off = 0;
+                                        int32_t rti_esz = 0;
+                                        if (refl_.FindPropertyOffset(tdhs, "RegisteredTypeIndex", rti_off, &rti_esz, true) &&
+                                            rti_esz == 4) {
+                                            WriteAt<int32_t>(
+                                                elem_ptr + upb_off + par_off + tdh_off,
+                                                rti_off, -1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
             // Track newly added mesh renderers + their emitter arrays so we can cleanly roll back if PostLoad fails!
             struct AddedMeshRendererRec {
                 UeTArray<void*>* renderer_arr = nullptr;
@@ -1795,8 +1907,6 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
             };
             std::vector<AddedMeshRendererRec> added_mesh_recs;
             std::vector<void*> spawned_mesh_renderers;
-            int sprite_renderers_patched = 0;
-            int mesh_renderers_added = 0;
 
             for (const auto& et : targets) {
                 if (!et.renderer_arr || !IsFastUserPtr(et.renderer_arr->data)) continue;
@@ -1836,7 +1946,7 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                         }
                         write_bool_prop(mesh_r, "bIsEnabled", true);
 
-                        // Configure Meshes[] using UE's FMemory::Realloc, byte-cloning Meshes[0] defaults!
+                        // Configure Meshes[] using UE's FMemory::Realloc with safe zero-init (never shallow-copying TArray VarData!)
                         const std::vector<float> eff_scales =
                             ov.mesh_scales.empty() ? std::vector<float>{1.0f} : ov.mesh_scales;
                         uint32_t meshes_off = 0;
@@ -1853,55 +1963,64 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                                 refl_.FindPropertyOffset(mstruct, "Scale", scale_off, &scale_esz, true)) {
                                 auto* marr = reinterpret_cast<UeTArray<uint8_t>*>(
                                     static_cast<uint8_t*>(mesh_r) + meshes_off);
-                                const int32_t need = static_cast<int32_t>(eff_scales.size());
-                                std::vector<uint8_t> elem0_tpl(static_cast<size_t>(mesz), 0u);
-                                bool has_tpl = false;
-                                if (marr->num > 0 && IsFastUserPtr(marr->data)) {
-                                    std::memcpy(elem0_tpl.data(), marr->data, static_cast<size_t>(mesz));
-                                    has_tpl = true;
-                                } else {
-                                    uint32_t ldf_off = 0;
+                                const bool marr_sane =
+                                    (marr->num >= 0 && marr->num <= marr->max && marr->max <= 64 &&
+                                     (marr->max == 0 || IsFastUserPtr(marr->data)));
+                                const int32_t need = std::clamp<int32_t>(static_cast<int32_t>(eff_scales.size()), 1, 16);
+                                if (marr_sane) {
+                                    uint32_t ldf_off = UINT32_MAX;
                                     int32_t ldf_esz = 0;
                                     if (refl_.FindPropertyOffset(mstruct, "LODDistanceFactor", ldf_off, &ldf_esz, true) &&
-                                        ldf_esz == 4) {
-                                        const float one = 1.0f;
-                                        std::memcpy(elem0_tpl.data() + ldf_off, &one, sizeof(one));
+                                        ldf_esz != 4) {
+                                        ldf_off = UINT32_MAX;
                                     }
-                                }
-                                bool buf_ok = true;
-                                if (need > marr->max) {
-                                    void* nb = nullptr;
-                                    const bool rok = InvokeWithSeh([&]() {
-                                        nb = syms.fmemory_realloc(
-                                            marr->data,
-                                            static_cast<size_t>(need) * static_cast<size_t>(mesz),
-                                            16u);
-                                    });
-                                    if (rok && IsFastUserPtr(nb)) {
-                                        marr->data = static_cast<uint8_t*>(nb);
-                                        marr->max = need;
-                                    } else {
-                                        buf_ok = false;
+                                    float default_ldf = 1.0f;
+                                    if (marr->num > 0 && IsFastUserPtr(marr->data) && ldf_off != UINT32_MAX) {
+                                        const float cur_ldf = ReadAt<float>(marr->data, ldf_off);
+                                        if (std::isfinite(cur_ldf) && cur_ldf > 0.0f) default_ldf = cur_ldf;
                                     }
-                                }
-                                if (buf_ok && IsFastUserPtr(marr->data)) {
-                                    for (int32_t si = 0; si < need; ++si) {
-                                        uint8_t* ep = marr->data + static_cast<size_t>(si) * static_cast<size_t>(mesz);
-                                        if (si >= marr->num || !has_tpl) {
-                                            std::memcpy(ep, elem0_tpl.data(), static_cast<size_t>(mesz));
-                                        }
-                                        WriteAt<void*>(ep, mesh_ptr_off, static_mesh_obj);
-                                        const float s = eff_scales[static_cast<size_t>(si)];
-                                        if (scale_esz >= 24) {
-                                            const double sv[3] = {static_cast<double>(s), static_cast<double>(s), static_cast<double>(s)};
-                                            std::memcpy(ep + scale_off, sv, sizeof(sv));
-                                        } else if (scale_esz >= 12) {
-                                            const float sv[3] = {s, s, s};
-                                            std::memcpy(ep + scale_off, sv, sizeof(sv));
+                                    bool buf_ok = true;
+                                    if (need > marr->max) {
+                                        void* nb = nullptr;
+                                        const bool rok = InvokeWithSeh([&]() {
+                                            nb = syms.fmemory_realloc(
+                                                marr->data,
+                                                static_cast<size_t>(need) * static_cast<size_t>(mesz),
+                                                16u);
+                                        });
+                                        if (rok && IsFastUserPtr(nb)) {
+                                            marr->data = static_cast<uint8_t*>(nb);
+                                            marr->max = need;
+                                        } else {
+                                            buf_ok = false;
                                         }
                                     }
-                                    marr->num = need;
-                                    meshes_configured = true;
+                                    if (buf_ok && IsFastUserPtr(marr->data)) {
+                                        const int32_t prev_num = marr->num;
+                                        for (int32_t si = 0; si < need; ++si) {
+                                            uint8_t* ep = marr->data + static_cast<size_t>(si) * static_cast<size_t>(mesz);
+                                            if (si >= prev_num) {
+                                                // Zero-initialize new elements so embedded TArrays (e.g. VarData) stay empty
+                                                // instead of shallow-copying slot 0's heap pointers (double-free on GC)!
+                                                std::memset(ep, 0, static_cast<size_t>(mesz));
+                                                if (ldf_off != UINT32_MAX) {
+                                                    WriteAt<float>(ep, ldf_off, default_ldf);
+                                                }
+                                                invalidate_user_param_binding(ep, mstruct);
+                                            }
+                                            WriteAt<void*>(ep, mesh_ptr_off, static_mesh_obj);
+                                            const float s = eff_scales[static_cast<size_t>(si)];
+                                            if (scale_esz >= 24) {
+                                                const double sv[3] = {static_cast<double>(s), static_cast<double>(s), static_cast<double>(s)};
+                                                std::memcpy(ep + scale_off, sv, sizeof(sv));
+                                            } else if (scale_esz >= 12) {
+                                                const float sv[3] = {s, s, s};
+                                                std::memcpy(ep + scale_off, sv, sizeof(sv));
+                                            }
+                                        }
+                                        marr->num = need;
+                                        meshes_configured = true;
+                                    }
                                 }
                             }
                         }
@@ -1918,8 +2037,11 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                                     refl_.FindPropertyOffset(ostruct, "ExplicitMat", exp_off, nullptr, true)) {
                                     auto* oarr = reinterpret_cast<UeTArray<uint8_t>*>(
                                         static_cast<uint8_t*>(mesh_r) + om_off);
-                                    bool obuf_ok = true;
-                                    if (oarr->max < 1) {
+                                    const bool oarr_sane =
+                                        (oarr->num >= 0 && oarr->num <= oarr->max && oarr->max <= 64 &&
+                                         (oarr->max == 0 || IsFastUserPtr(oarr->data)));
+                                    bool obuf_ok = oarr_sane;
+                                    if (obuf_ok && oarr->max < 1) {
                                         void* nb = nullptr;
                                         const bool rok = InvokeWithSeh([&]() {
                                             nb = syms.fmemory_realloc(oarr->data, static_cast<size_t>(oesz), 16u);
@@ -1934,30 +2056,7 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                                     if (obuf_ok && IsFastUserPtr(oarr->data)) {
                                         std::memset(oarr->data, 0, static_cast<size_t>(oesz));
                                         WriteAt<void*>(oarr->data, exp_off, created_mid);
-                                        // Explicitly invalidate TypeDefHandle.RegisteredTypeIndex (-1) if reflected
-                                        uint32_t upb_off = 0;
-                                        if (const void* upbf = refl_.FindPropertyField(ostruct, "UserParamBinding", upb_off, nullptr, true)) {
-                                            if (const void* upbs = refl_.GetStructPropertyStruct(upbf)) {
-                                                uint32_t par_off = 0;
-                                                if (const void* parf = refl_.FindPropertyField(upbs, "Parameter", par_off, nullptr, true)) {
-                                                    if (const void* pars = refl_.GetStructPropertyStruct(parf)) {
-                                                        uint32_t tdh_off = 0;
-                                                        if (const void* tdhf = refl_.FindPropertyField(pars, "TypeDefHandle", tdh_off, nullptr, true)) {
-                                                            if (const void* tdhs = refl_.GetStructPropertyStruct(tdhf)) {
-                                                                uint32_t rti_off = 0;
-                                                                int32_t rti_esz = 0;
-                                                                if (refl_.FindPropertyOffset(tdhs, "RegisteredTypeIndex", rti_off, &rti_esz, true) &&
-                                                                    rti_esz == 4) {
-                                                                    WriteAt<int32_t>(
-                                                                        oarr->data + upb_off + par_off + tdh_off,
-                                                                        rti_off, -1);
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        invalidate_user_param_binding(oarr->data, ostruct);
                                         oarr->num = 1;
                                         write_bool_prop(mesh_r, "bOverrideMaterials", true);
                                     }
@@ -2022,7 +2121,16 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
 
             // Apply generic curve LUT scaling (niagara.curve_scale.<Name>=<float>) in-place on cloned
             // UNiagaraDataInterfaceCurveBase::ShaderLUT BEFORE PostLoad() -> CacheFromCompiledData() uploads to GPU!
-            int curves_scaled = 0;
+            // Keep pre-scale backups so if PostLoad() fails to verify bFullyLoaded rebuild we restore cleanly!
+            struct CurveScaleBackup {
+                float* lut_data = nullptr;
+                std::vector<float> orig_lut;
+                uint8_t* keys_data = nullptr;
+                int32_t keys_esz = 0;
+                uint32_t kval_off = 0;
+                std::vector<float> orig_keys;
+            };
+            std::vector<CurveScaleBackup> curve_backups;
             if (!ov.curve_scales.empty()) {
                 std::vector<void*> scripts;
                 std::unordered_set<void*> seen_scripts;
@@ -2138,8 +2246,11 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                         if (!matched_any || !scaled_dis.insert(di).second) continue;
 
                         const auto lut = ReadAt<UeTArray<float>>(di, lut_off);
+                        CurveScaleBackup cbk;
                         int32_t lut_n = 0;
                         if (IsFastUserPtr(lut.data) && lut.num > 0 && lut.num <= 65536 && lut.num <= lut.max) {
+                            cbk.lut_data = lut.data;
+                            cbk.orig_lut.assign(lut.data, lut.data + lut.num);
                             for (int32_t k = 0; k < lut.num; ++k) {
                                 lut.data[k] *= total_mul;
                             }
@@ -2161,14 +2272,23 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                                         kval_esz == 4) {
                                         const auto karr = ReadAt<UeTArray<uint8_t>>(static_cast<uint8_t*>(di) + curve_off, keys_off);
                                         if (IsFastUserPtr(karr.data) && karr.num > 0 && karr.num <= 4096 && karr.num <= karr.max) {
+                                            cbk.keys_data = karr.data;
+                                            cbk.keys_esz = kesz;
+                                            cbk.kval_off = kval_off;
+                                            cbk.orig_keys.reserve(static_cast<size_t>(karr.num));
                                             for (int32_t ki = 0; ki < karr.num; ++ki) {
                                                 uint8_t* kp = karr.data + static_cast<size_t>(ki) * static_cast<size_t>(kesz);
-                                                WriteAt<float>(kp, kval_off, ReadAt<float>(kp, kval_off) * total_mul);
+                                                const float old_v = ReadAt<float>(kp, kval_off);
+                                                cbk.orig_keys.push_back(old_v);
+                                                WriteAt<float>(kp, kval_off, old_v * total_mul);
                                             }
                                         }
                                     }
                                 }
                             }
+                        }
+                        if (!cbk.orig_lut.empty() || !cbk.orig_keys.empty()) {
+                            curve_backups.push_back(std::move(cbk));
                         }
                         ++curves_scaled;
                         SpfLogger::Instance().Log(
@@ -2201,8 +2321,6 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                 WriteAt<int32_t>(cloned_sys, pool_off, 0);
             }
 
-            uint32_t off_dump = UINT32_MAX;
-            uint32_t off_req = UINT32_MAX;
             {
                 uint32_t tmp = 0;
                 if (refl_.FindPropertyOffset(cloned_sys, "bDumpDebugEmitterInfo", tmp, nullptr, false) ||
@@ -2214,10 +2332,6 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                 }
             }
             void* sys_cdo = ResolveClassDefaultObjectFast(refl_.GetObjectClass(cloned_sys));
-
-            uint32_t fl_off = UINT32_MAX;
-            uint8_t fl_mask = 0xFFu;
-            const char* fl_src = "none";
 
             // Method 1 (Primary in live UE): Disassemble UNiagaraSystem::PostLoad() -> UpdateSystemAfterLoad()
             // to read the exact `if (bFullyLoaded) return; bFullyLoaded = true;` offset/bitmask directly!
@@ -2270,7 +2384,6 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                 }
             }
 
-            bool cleared_fully_loaded = false;
             if (fl_off != UINT32_MAX) {
                 const uint8_t prev_b = ReadAt<uint8_t>(cloned_sys, fl_off);
                 const uint8_t next_b = (fl_mask == 0xFFu) ? 0u : static_cast<uint8_t>(prev_b & ~fl_mask);
@@ -2295,19 +2408,31 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                 return InvokeWithSeh([&]() { reinterpret_cast<PostLoadFn>(fn)(uobj); });
             };
 
-            int post_loaded_renderers = 0;
             for (void* mr : spawned_mesh_renderers) {
                 if (invoke_post_load_safe(mr)) ++post_loaded_renderers;
             }
-            const bool sys_post_loaded = invoke_post_load_safe(cloned_sys);
+            sys_post_loaded = invoke_post_load_safe(cloned_sys);
 
             // Live Post-Verification: UpdateSystemAfterLoad() MUST have flipped bFullyLoaded back from 0 -> 1!
             // If it didn't, an uncached UNiagaraMeshRendererProperties has an empty VFVariables_RT (NULL+0x1A crash!),
-            // so roll back the MeshRenderer cleanly and restore SpriteRenderer with our MID + SubImageSize!
-            bool fl_verified_reset = false;
+            // and GPU Curve LUTs were not re-uploaded, so roll back both cleanly!
             if (cleared_fully_loaded && sys_post_loaded && fl_off != UINT32_MAX) {
                 const uint8_t after_b = ReadAt<uint8_t>(cloned_sys, fl_off);
                 fl_verified_reset = (fl_mask == 0xFFu) ? (after_b == 1u) : ((after_b & fl_mask) != 0u);
+            }
+            if (!fl_verified_reset && !curve_backups.empty()) {
+                for (const auto& cbk : curve_backups) {
+                    if (cbk.lut_data && !cbk.orig_lut.empty()) {
+                        std::memcpy(cbk.lut_data, cbk.orig_lut.data(), cbk.orig_lut.size() * sizeof(float));
+                    }
+                    if (cbk.keys_data && cbk.keys_esz > 0 && !cbk.orig_keys.empty()) {
+                        for (size_t ki = 0; ki < cbk.orig_keys.size(); ++ki) {
+                            uint8_t* kp = cbk.keys_data + ki * static_cast<size_t>(cbk.keys_esz);
+                            WriteAt<float>(kp, cbk.kval_off, cbk.orig_keys[ki]);
+                        }
+                    }
+                }
+                curves_scaled = 0;
             }
             if (!fl_verified_reset && !added_mesh_recs.empty()) {
                 for (auto& rec : added_mesh_recs) {
@@ -2334,6 +2459,16 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                     off_dump == UINT32_MAX ? 0u : off_dump, off_req == UINT32_MAX ? 0u : off_req,
                     sys_post_loaded ? 1 : 0);
             }
+            }, &s1_seh_code);
+
+            if (!s1_ok) {
+                SpfLogger::Instance().Log(
+                    LogLevel::Error, "SEH",
+                    "Niagara Scheme1 mutation faulted [%s/%s] (exc=0x%08X); falling back to unmodified system",
+                    mod_id.c_str(), decl.id.c_str(), s1_seh_code);
+                result.system = orig_sys;
+                return result;
+            }
 
             // Pin cloned package + system + MID in RootSet so they survive map transitions until F10 / shutdown!
             NiagaraTemplateCacheEntry entry;
@@ -2348,7 +2483,9 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
 
             {
                 std::lock_guard<std::mutex> lk(cache_mu_);
-                niagara_template_cache_[cache_key] = entry;
+                entry.last_use_seq = ++niagara_template_lru_seq_;
+                niagara_template_cache_[cache_key] = std::move(entry);
+                EvictLruNiagaraTemplatesIfNeededLocked(32u, cache_key);
             }
 
             SpfLogger::Instance().Log(
@@ -2398,6 +2535,8 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
             }
             if (!chosen_fn.IsNone()) {
                 int bound_count = 0;
+                std::vector<Scheme2BindingBackup> s2_backups;
+                InvokeWithSeh([&]() {
                 for (const auto& et : targets) {
                     if (!et.renderer_arr || !IsFastUserPtr(et.renderer_arr->data)) continue;
                     const int32_t n = std::min<int32_t>(et.renderer_arr->num, 64);
@@ -2412,9 +2551,10 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                                     if (const void* pars = refl_.GetStructPropertyStruct(parf)) {
                                         uint32_t name_off = 0;
                                         if (refl_.FindPropertyOffset(pars, "Name", name_off, nullptr, true)) {
-                                            WriteAt<UeFName>(
-                                                static_cast<uint8_t*>(rp) + mupb_off + par_off,
-                                                name_off, chosen_fn);
+                                            const uint32_t full_off = mupb_off + par_off + name_off;
+                                            const UeFName orig_fn = ReadAt<UeFName>(rp, full_off);
+                                            s2_backups.push_back({refl_.MakeWeak(rp), full_off, orig_fn});
+                                            WriteAt<UeFName>(rp, full_off, chosen_fn);
                                             ++bound_count;
                                         }
                                     }
@@ -2423,6 +2563,7 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                         }
                     }
                 }
+                });
                 if (bound_count > 0) {
                     NiagaraTemplateCacheEntry entry;
                     entry.sys_weak = refl_.MakeWeak(orig_sys);
@@ -2431,9 +2572,12 @@ SpfUe54LiveBridge::ResolvedNiagaraTemplate SpfUe54LiveBridge::ResolveOrBuildNiag
                     refl_.TryPinObjectRootSet(created_mid, entry.mid_was_root);
                     entry.used_scheme2_fallback = true;
                     entry.fallback_mat_param = chosen_param;
+                    entry.scheme2_backups = std::move(s2_backups);
                     {
                         std::lock_guard<std::mutex> lk(cache_mu_);
-                        niagara_template_cache_[cache_key] = entry;
+                        entry.last_use_seq = ++niagara_template_lru_seq_;
+                        niagara_template_cache_[cache_key] = std::move(entry);
+                        EvictLruNiagaraTemplatesIfNeededLocked(32u, cache_key);
                     }
                     SpfLogger::Instance().Log(
                         LogLevel::Info, "NIAGARA",
@@ -2588,20 +2732,24 @@ UeComponentHandle SpfUe54LiveBridge::SpawnAndAttachNiagaraEx(
 
     // Do NOT call Activate(bReset=true) here: caller (SyncAttachments / SyncGlobalAttachmentsForComponent)
     // pushes initial User.* params, MID overrides, and initial ground-trace data FIRST, then calls SetNiagaraVisible(true)!
+    // Track EVERY spawned Niagara component (including null-MID Scheme 1 clones!) so LRU eviction never unpins an in-use system!
     const UeComponentHandle child_handle = reinterpret_cast<UeComponentHandle>(child);
-    if (tpl.mid && refl_.IsObjectAlive(tpl.mid)) {
+    {
         std::lock_guard<std::mutex> lk(cache_mu_);
-        if (niagara_comp_mid_map_.size() >= 1024u) {
-            for (auto it = niagara_comp_mid_map_.begin(); it != niagara_comp_mid_map_.end(); ) {
-                if (!refl_.ResolveWeak(it->second.comp_weak) || !refl_.ResolveWeak(it->second.mid_weak)) {
-                    it = niagara_comp_mid_map_.erase(it);
+        if (niagara_comp_usage_map_.size() >= 1024u) {
+            for (auto it = niagara_comp_usage_map_.begin(); it != niagara_comp_usage_map_.end(); ) {
+                if (!refl_.ResolveWeak(it->second.comp_weak)) {
+                    it = niagara_comp_usage_map_.erase(it);
                 } else {
                     ++it;
                 }
             }
-            if (niagara_comp_mid_map_.size() >= 1024u) EvictHalfMap(niagara_comp_mid_map_);
+            if (niagara_comp_usage_map_.size() >= 1024u) EvictHalfMap(niagara_comp_usage_map_);
         }
-        niagara_comp_mid_map_[child_handle] = {refl_.MakeWeak(child), refl_.MakeWeak(tpl.mid)};
+        niagara_comp_usage_map_[child_handle] = {
+            refl_.MakeWeak(child),
+            refl_.MakeWeak(ns_asset),
+            (tpl.mid && refl_.IsObjectAlive(tpl.mid)) ? refl_.MakeWeak(tpl.mid) : UeWeakObjectHandle{}};
     }
     return child_handle;
 }
@@ -2701,11 +2849,13 @@ void SpfUe54LiveBridge::SetNiagaraMidScalarParam(
     void* mid = nullptr;
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
-        if (auto it = niagara_comp_mid_map_.find(niagara_comp); it != niagara_comp_mid_map_.end()) {
-            if (refl_.ResolveWeak(it->second.comp_weak) == reinterpret_cast<void*>(niagara_comp)) {
+        if (auto it = niagara_comp_usage_map_.find(niagara_comp); it != niagara_comp_usage_map_.end()) {
+            if (refl_.ResolveWeak(it->second.comp_weak) != reinterpret_cast<void*>(niagara_comp)) {
+                niagara_comp_usage_map_.erase(it);
+            } else if (it->second.mid_weak.IsSet()) {
                 mid = refl_.ResolveWeak(it->second.mid_weak);
+                if (!mid) it->second.mid_weak = {};
             }
-            if (!mid) niagara_comp_mid_map_.erase(it);
         }
     }
     if (!mid || !refl_.IsObjectAlive(mid)) return;
@@ -2729,11 +2879,13 @@ void SpfUe54LiveBridge::SetNiagaraMidColorParam(
     void* mid = nullptr;
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
-        if (auto it = niagara_comp_mid_map_.find(niagara_comp); it != niagara_comp_mid_map_.end()) {
-            if (refl_.ResolveWeak(it->second.comp_weak) == reinterpret_cast<void*>(niagara_comp)) {
+        if (auto it = niagara_comp_usage_map_.find(niagara_comp); it != niagara_comp_usage_map_.end()) {
+            if (refl_.ResolveWeak(it->second.comp_weak) != reinterpret_cast<void*>(niagara_comp)) {
+                niagara_comp_usage_map_.erase(it);
+            } else if (it->second.mid_weak.IsSet()) {
                 mid = refl_.ResolveWeak(it->second.mid_weak);
+                if (!mid) it->second.mid_weak = {};
             }
-            if (!mid) niagara_comp_mid_map_.erase(it);
         }
     }
     if (!mid || !refl_.IsObjectAlive(mid)) return;
@@ -2754,7 +2906,8 @@ void SpfUe54LiveBridge::SetNiagaraMidColorParam(
 void SpfUe54LiveBridge::DestroyNiagara(UeComponentHandle niagara_comp) {
     if (niagara_comp != 0) {
         std::lock_guard<std::mutex> lk(cache_mu_);
-        niagara_comp_mid_map_.erase(niagara_comp);
+        niagara_comp_usage_map_.erase(niagara_comp);
+        EvictLruNiagaraTemplatesIfNeededLocked(32u);
     }
     DestroyAttachment(niagara_comp);
 }
@@ -2852,8 +3005,27 @@ bool SpfUe54LiveBridge::TraceNiagaraGround(
     const double end_z = start_z - dist;
 
     // 2) Resolve owning character Actor as WorldContextObject so bIgnoreSelf=true ignores the entire character!
+    // Fast-path: USceneComponent's Outer is its owning AActor; avoid a redundant ProcessEvent("GetOwner") when
+    // Outer already reflects RootComponent (an AActor property), falling back to GetOwner only otherwise.
     auto query_owner = [&](void* comp_ptr) -> void* {
         if (!IsFastUserPtr(comp_ptr) || !refl_.IsObjectAlive(comp_ptr)) return nullptr;
+        void* outer = refl_.GetObjectOuter(comp_ptr);
+        if (IsFastUserPtr(outer) && refl_.IsObjectAlive(outer)) {
+            uint32_t root_off = off_actor_root_comp_;
+            if (root_off == UINT32_MAX) {
+                if (refl_.FindPropertyOffset(outer, "RootComponent", root_off, nullptr, false)) {
+                    off_actor_root_comp_ = root_off;
+                }
+            } else {
+                // Verify Outer actually has RootComponent (not a UPackage/ULevel/Component) via cached class check
+                void* root_cand = nullptr;
+                if (SafeReadPtrRaw(static_cast<const uint8_t*>(outer) + root_off, root_cand) &&
+                    IsFastUserPtr(root_cand) && refl_.IsObjectAlive(root_cand) &&
+                    refl_.GetObjectOuter(root_cand) == outer) {
+                    return outer;
+                }
+            }
+        }
         void* owner = nullptr;
         InvokeReflectedFunction(
             comp_ptr, "GetOwner", nullptr,
@@ -3320,8 +3492,15 @@ SpfUe54LiveBridge::AnimInstPair SpfUe54LiveBridge::CollectComponentAnimInstances
     }
     if (rec.has_pp || rec.has_main) {
         std::lock_guard<std::mutex> lk(cache_mu_);
-        rec.diag_logged = (anim_var_diag_logged_comps_.count(comp) > 0);
-        rec.matched_logged = (anim_var_matched_logged_comps_.count(comp) > 0);
+        auto check_weak_logged = [&](std::unordered_map<UeComponentHandle, UeWeakObjectHandle>& m) -> bool {
+            if (auto dit = m.find(comp); dit != m.end()) {
+                if (refl_.ResolveWeak(dit->second) == obj) return true;
+                m.erase(dit);
+            }
+            return false;
+        };
+        rec.diag_logged = check_weak_logged(anim_var_diag_logged_comps_);
+        rec.matched_logged = check_weak_logged(anim_var_matched_logged_comps_);
         out.diag_logged = rec.diag_logged;
         out.matched_logged = rec.matched_logged;
         comp_anim_cache_[comp] = rec;
@@ -3440,13 +3619,28 @@ void SpfUe54LiveBridge::SetAnimInstancePropsBatch(
     if (!instances.diag_logged || (matched > 0 && !instances.matched_logged)) {
         bool log_first = false;
         bool log_matched = false;
+        void* comp_obj = reinterpret_cast<void*>(comp);
         {
             std::lock_guard<std::mutex> lk(cache_mu_);
-            if (anim_var_diag_logged_comps_.size() < 2048u) {
-                log_first = anim_var_diag_logged_comps_.insert(comp).second;
-            }
-            if (matched > 0 && anim_var_matched_logged_comps_.size() < 2048u) {
-                log_matched = anim_var_matched_logged_comps_.insert(comp).second && !log_first;
+            auto insert_weak_logged = [&](std::unordered_map<UeComponentHandle, UeWeakObjectHandle>& m) -> bool {
+                if (m.size() >= 2048u) {
+                    for (auto dit = m.begin(); dit != m.end(); ) {
+                        if (!refl_.ResolveWeak(dit->second)) dit = m.erase(dit);
+                        else ++dit;
+                    }
+                    if (m.size() >= 2048u) EvictHalfMap(m);
+                }
+                auto [dit, inserted] = m.emplace(comp, refl_.MakeWeak(comp_obj));
+                if (inserted) return true;
+                if (refl_.ResolveWeak(dit->second) != comp_obj) {
+                    dit->second = refl_.MakeWeak(comp_obj);
+                    return true;
+                }
+                return false;
+            };
+            log_first = insert_weak_logged(anim_var_diag_logged_comps_);
+            if (matched > 0) {
+                log_matched = insert_weak_logged(anim_var_matched_logged_comps_) && !log_first;
             }
             if (auto it = comp_anim_cache_.find(comp); it != comp_anim_cache_.end()) {
                 it->second.diag_logged = true;
@@ -3838,8 +4032,10 @@ void SpfUe54LiveBridge::DestroySecondaryAnimInstance(UeComponentHandle comp, UeA
     {
         std::lock_guard<std::mutex> lk(cache_mu_);
         if (auto it = saved_disable_ppabp_.find(comp); it != saved_disable_ppabp_.end()) {
-            had_saved = true;
-            orig_disabled = it->second.orig_disabled;
+            if (refl_.ResolveWeak(it->second.comp_weak) == obj) {
+                had_saved = true;
+                orig_disabled = it->second.orig_disabled;
+            }
             saved_disable_ppabp_.erase(it);
         }
         if (auto nit = saved_need_init_pp_.find(comp); nit != saved_need_init_pp_.end()) {
@@ -4254,11 +4450,22 @@ bool SpfUe54LiveBridge::PreHookSyncNeedInitPpabp(
                 auto it = saved_need_init_pp_.find(comp);
                 if (it == saved_need_init_pp_.end() || refl_.ResolveWeak(it->second.comp_weak) != comp_obj) {
                     saved_need_init_pp_[comp] = {refl_.MakeWeak(comp_obj), false};
-                    RebuildSavedNeedInitBloomLocked();
+                    AddSavedNeedInitBloomLocked(comp);
                 }
                 need_init_reinit_attempted_.erase(comp);
-                if (prehook_need_init_logged_.size() < 2048u) {
-                    log_now = prehook_need_init_logged_.insert(comp).second;
+                if (prehook_need_init_logged_.size() >= 2048u) {
+                    for (auto dit = prehook_need_init_logged_.begin(); dit != prehook_need_init_logged_.end(); ) {
+                        if (!refl_.ResolveWeak(dit->second)) dit = prehook_need_init_logged_.erase(dit);
+                        else ++dit;
+                    }
+                    if (prehook_need_init_logged_.size() >= 2048u) EvictHalfMap(prehook_need_init_logged_);
+                }
+                auto [dit, inserted] = prehook_need_init_logged_.emplace(comp, refl_.MakeWeak(comp_obj));
+                if (inserted) {
+                    log_now = true;
+                } else if (refl_.ResolveWeak(dit->second) != comp_obj) {
+                    dit->second = refl_.MakeWeak(comp_obj);
+                    log_now = true;
                 }
             }
             WriteBoolBitSpec(comp_obj, lay.need_init_pp_off, nbs, true);
@@ -4376,7 +4583,7 @@ bool SpfUe54LiveBridge::TryLateUnlockAndInitPpabp(
             auto sit = saved_need_init_pp_.find(comp);
             if (sit == saved_need_init_pp_.end() || refl_.ResolveWeak(sit->second.comp_weak) != obj) {
                 saved_need_init_pp_[comp] = {refl_.MakeWeak(obj), false};
-                RebuildSavedNeedInitBloomLocked();
+                AddSavedNeedInitBloomLocked(comp);
             }
         }
     }
@@ -4483,17 +4690,6 @@ bool SpfUe54LiveBridge::ReinitPostProcessAnimInstance(UeComponentHandle comp) {
     if (refl_.FindPropertyOffset(obj, "OverridePostProcessAnimBP", ov_off, nullptr, false)) {
         cur_override = ReadAt<void*>(obj, ov_off);
     }
-    {
-        std::lock_guard<std::mutex> lk(cache_mu_);
-        if (saved_override_ppabp_.find(comp) == saved_override_ppabp_.end()) {
-            SavedOverridePpabp rec;
-            rec.comp_weak = refl_.MakeWeak(obj);
-            if (cur_override && refl_.IsObjectAlive(cur_override)) {
-                rec.orig_override_cls_weak = refl_.MakeWeak(cur_override);
-            }
-            saved_override_ppabp_[comp] = rec;
-        }
-    }
 
     auto call_set_override = [&](void* cls_ptr, bool reinit) -> bool {
         return InvokeReflectedFunction(obj, "SetOverridePostProcessAnimBP", [&](void* buf, const std::vector<ReflectedParamInfo>& ps) {
@@ -4511,12 +4707,31 @@ bool SpfUe54LiveBridge::ReinitPostProcessAnimInstance(UeComponentHandle comp) {
     if (cur_override == anim_cls) {
         call_set_override(nullptr, false);
     }
-    bool ok = call_set_override(const_cast<void*>(anim_cls), true);
+    const bool used_set_override = call_set_override(const_cast<void*>(anim_cls), true);
+    bool ok = used_set_override;
+    if (used_set_override) {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        if (saved_override_ppabp_.find(comp) == saved_override_ppabp_.end()) {
+            SavedOverridePpabp rec;
+            rec.comp_weak = refl_.MakeWeak(obj);
+            if (cur_override && refl_.IsObjectAlive(cur_override)) {
+                rec.orig_override_cls_weak = refl_.MakeWeak(cur_override);
+            }
+            saved_override_ppabp_[comp] = rec;
+        }
+    }
     if (!ok) {
         // Stock UE 5.4 fallback when SetOverridePostProcessAnimBP is absent:
         // SetAnimationMode(EAnimationMode::AnimationBlueprint, true) calls InitializeAnimScriptInstance(true).
+        // Safety guard: NEVER call SetAnimationMode(0, true) when LinkedInstances is non-empty (would wipe weapon/combat layers!).
+        const CachedCompAnimLayout anim_lay = GetOrBuildCompAnimLayout(obj);
+        bool has_linked = false;
+        if (anim_lay.linked_instances_off != UINT32_MAX) {
+            const int32_t linked_num = ReadAt<int32_t>(obj, anim_lay.linked_instances_off + 8u);
+            has_linked = (linked_num > 0);
+        }
         int32_t cur_mode = -1;
-        const bool got_mode = InvokeReflectedFunction(
+        const bool got_mode = !has_linked && InvokeReflectedFunction(
             obj, "GetAnimationMode", nullptr,
             [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
                 for (const auto& p : ps) {
@@ -5349,10 +5564,11 @@ SpfUe54LiveBridge::GetOrBuildAnimClassPhysicsNodes(
     const auto& prof = refl_.Profile();
     std::vector<CachedAnimPhysicsNodeDesc> built;
     std::vector<uint32_t> linked_target_offs;
+    const bool walked_ok = InvokeWithSeh([&]() {
     const void* cur_struct = anim_cls;
-    for (int depth = 0; cur_struct && depth < 32; ++depth) {
+    for (int depth = 0; cur_struct && depth < 32 && IsFastUserPtr(cur_struct); ++depth) {
         const void* field = ReadAt<const void*>(cur_struct, prof.ustruct_child_properties);
-        for (int guard = 0; field && guard < 1024; ++guard) {
+        for (int guard = 0; field && guard < 1024 && IsFastUserPtr(field); ++guard) {
             const std::string fcls = refl_.GetFieldClassName(field);
             if (EqualsIgnoreCase(fcls, "StructProperty")) {
                 const void* inner_struct = refl_.GetStructPropertyStruct(field);
@@ -5444,6 +5660,8 @@ SpfUe54LiveBridge::GetOrBuildAnimClassPhysicsNodes(
         }
         cur_struct = ReadAt<const void*>(cur_struct, prof.ustruct_super);
     }
+    });
+    if (!walked_ok) return {};
 
     std::lock_guard<std::mutex> lk(cache_mu_);
     if (anim_class_phys_cache_.size() >= 1024u) anim_class_phys_cache_.clear();
@@ -5472,6 +5690,7 @@ std::vector<void*> SpfUe54LiveBridge::CollectPostProcessAndLinkedAnimInstances(U
     push_unique(root_pp);
 
     // BFS across nested FAnimNode_LinkedAnimGraph::TargetInstance (e.g. ABP_<Mod>_PP -> SP_PABP_Rosy!)
+    InvokeWithSeh([&]() {
     for (size_t i = 0; i < out.size() && out.size() < 16u; ++i) {
         void* cur = out[i];
         const void* cls = refl_.GetObjectClass(cur);
@@ -5505,6 +5724,7 @@ std::vector<void*> SpfUe54LiveBridge::CollectPostProcessAndLinkedAnimInstances(U
             }
         }
     }
+    });
     return out;
 }
 
@@ -5773,6 +5993,7 @@ std::vector<UeNativePhysicsNodeHandle> SpfUe54LiveBridge::FindExistingNativePhys
     };
     std::vector<ParentCandidate> parent_cands;
 
+    InvokeWithSeh([&]() {
     for (void* anim_inst : anim_instances) {
         const void* anim_cls = refl_.GetObjectClass(anim_inst);
         if (!anim_cls) continue;
@@ -5845,6 +6066,7 @@ std::vector<UeNativePhysicsNodeHandle> SpfUe54LiveBridge::FindExistingNativePhys
             }
         }
     }
+    });
 
     if (results.empty() && !parent_cands.empty()) {
         for (const auto& pc : parent_cands) {
@@ -5861,6 +6083,7 @@ std::vector<UeNativePhysicsNodeHandle> SpfUe54LiveBridge::FindExistingNativePhys
             if (!pc.excludes_target || pc.excl_off == UINT32_MAX || pc.excl_esz <= 0) continue;
             void* anim_cdo = ResolveClassDefaultObjectFast(pc.anim_cls);
             if (anim_cdo && refl_.IsObjectAlive(anim_cdo)) {
+                InvokeWithSeh([&]() {
                 uint8_t* cdo_node = static_cast<uint8_t*>(anim_cdo) + pc.node_off;
                 auto* data = ReadAt<uint8_t*>(cdo_node, pc.excl_off);
                 const int32_t num = ReadAt<int32_t>(cdo_node, pc.excl_off + 8);
@@ -5902,6 +6125,7 @@ std::vector<UeNativePhysicsNodeHandle> SpfUe54LiveBridge::FindExistingNativePhys
                         }
                     }
                 }
+                });
             }
             results.push_back(register_node_backup(pc.anim_inst, pc.node_ptr, pc.inner_struct));
         }
@@ -5941,6 +6165,7 @@ std::vector<UeNativePhysicsNodeHandle> SpfUe54LiveBridge::FindExistingNativePhys
         return has_pos && pos_hit;
     };
 
+    InvokeWithSeh([&]() {
     for (void* anim_inst : anim_instances) {
         const void* anim_cls = refl_.GetObjectClass(anim_inst);
         if (!anim_cls) continue;
@@ -5958,6 +6183,7 @@ std::vector<UeNativePhysicsNodeHandle> SpfUe54LiveBridge::FindExistingNativePhys
             }
         }
     }
+    });
     return results;
 }
 
@@ -6021,12 +6247,16 @@ void SpfUe54LiveBridge::OverrideNativePhysicsSettings(
     UeNativePhysicsNodeHandle existing_node,
     const UeNativePhysicsSettings& settings) {
     if (existing_node == 0 || physics_tripped_.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lk(cache_mu_);
-    auto it = native_phys_backups_.find(existing_node);
-    if (it == native_phys_backups_.end()) return;
-    auto& rec = it->second;
+    SavedNativePhysicsBackup rec;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        auto it = native_phys_backups_.find(existing_node);
+        if (it == native_phys_backups_.end()) return;
+        rec = it->second;
+    }
     if (!refl_.ResolveWeak(rec.anim_inst_weak) || !rec.node_ptr || !rec.settings_ptr) return;
 
+    const bool was_backed_up = rec.has_backup;
     uint32_t seh_code = 0;
     const bool ok = InvokeWithSeh([&]() {
 
@@ -6100,40 +6330,76 @@ void SpfUe54LiveBridge::OverrideNativePhysicsSettings(
         if (rec.off_alpha_bias != UINT32_MAX) {
             WriteAt<float>(rec.node_ptr, rec.off_alpha_bias, 0.0f);
         }
-    } else if (settings.has_alpha) {
-        if (rec.orig_alpha_input_type == 2u) {
-            // Vanilla Curve-driven node (SP_PABP_* PhysicsBlend* curves):
-            // Preserve Curve input and modulate via AlphaScaleBiasClamp.Scale so game anti-clipping
-            // curves (0.0) remain 0.0 while user sliders scale live curve output natively!
-            if (rec.off_alpha_scale != UINT32_MAX) {
-                WriteAt<float>(rec.node_ptr, rec.off_alpha_scale, rec.orig_alpha_scale * settings.alpha);
+    } else {
+        // Restore input type / bias whenever override_alpha toggles back off!
+        if (rec.off_alpha_input_type != UINT32_MAX) {
+            WriteAt<uint8_t>(rec.node_ptr, rec.off_alpha_input_type, rec.orig_alpha_input_type);
+        }
+        if (rec.off_alpha_bias != UINT32_MAX) {
+            WriteAt<float>(rec.node_ptr, rec.off_alpha_bias, rec.orig_alpha_bias);
+        }
+        if (settings.has_alpha) {
+            if (rec.orig_alpha_input_type == 2u) {
+                // Vanilla Curve-driven node (SP_PABP_* PhysicsBlend* curves):
+                // Preserve Curve input and modulate via AlphaScaleBiasClamp.Scale so game anti-clipping
+                // curves (0.0) remain 0.0 while user sliders scale live curve output natively!
+                if (rec.off_alpha_scale != UINT32_MAX) {
+                    WriteAt<float>(rec.node_ptr, rec.off_alpha_scale, rec.orig_alpha_scale * settings.alpha);
+                }
+                if (rec.off_alpha != UINT32_MAX) {
+                    WriteAt<float>(rec.node_ptr, rec.off_alpha, rec.orig_alpha);
+                }
+            } else {
+                // Float-driven node (including author custom ABP_<ModId>_PP KawaiiPhysics chains,
+                // authored with AlphaInputType=Float): apply explicit settings.alpha directly!
+                if (rec.off_alpha != UINT32_MAX) {
+                    WriteAt<float>(rec.node_ptr, rec.off_alpha, settings.alpha);
+                }
+                if (rec.off_alpha_scale != UINT32_MAX) {
+                    WriteAt<float>(rec.node_ptr, rec.off_alpha_scale, rec.orig_alpha_scale);
+                }
             }
-        } else if (rec.off_alpha != UINT32_MAX) {
-            // Float-driven node (including author custom ABP_<ModId>_PP KawaiiPhysics chains,
-            // authored with AlphaInputType=Float): apply explicit settings.alpha directly!
-            WriteAt<float>(rec.node_ptr, rec.off_alpha, settings.alpha);
+        } else {
+            if (rec.off_alpha != UINT32_MAX) {
+                WriteAt<float>(rec.node_ptr, rec.off_alpha, rec.orig_alpha);
+            }
+            if (rec.off_alpha_scale != UINT32_MAX) {
+                WriteAt<float>(rec.node_ptr, rec.off_alpha_scale, rec.orig_alpha_scale);
+            }
         }
     }
-    if (settings.has_gravity_z && rec.off_gravity != UINT32_MAX) {
-        if (rec.gravity_is_double) WriteAt<double>(rec.node_ptr, rec.off_gravity + 16u, static_cast<double>(settings.gravity_z));
-        else WriteAt<float>(rec.node_ptr, rec.off_gravity + 8u, settings.gravity_z);
+    if (rec.off_gravity != UINT32_MAX) {
+        const double gz = settings.has_gravity_z ? static_cast<double>(settings.gravity_z) : rec.orig_gravity_z;
+        if (rec.gravity_is_double) WriteAt<double>(rec.node_ptr, rec.off_gravity + 16u, gz);
+        else WriteAt<float>(rec.node_ptr, rec.off_gravity + 8u, static_cast<float>(gz));
     }
-    if (settings.has_dummy_bone_length && settings.dummy_bone_length >= 0.0f && rec.off_dummy_bone_length != UINT32_MAX) {
-        WriteAt<float>(rec.node_ptr, rec.off_dummy_bone_length, settings.dummy_bone_length);
+    if (rec.off_dummy_bone_length != UINT32_MAX) {
+        const float dbl = (settings.has_dummy_bone_length && settings.dummy_bone_length >= 0.0f)
+                              ? settings.dummy_bone_length
+                              : rec.orig_dummy_bone_length;
+        WriteAt<float>(rec.node_ptr, rec.off_dummy_bone_length, dbl);
     }
-    if (settings.has_wind_scale && rec.off_wind_scale != UINT32_MAX) {
-        WriteAt<float>(rec.node_ptr, rec.off_wind_scale, settings.wind_scale);
+    if (rec.off_wind_scale != UINT32_MAX) {
+        WriteAt<float>(rec.node_ptr, rec.off_wind_scale,
+                       settings.has_wind_scale ? settings.wind_scale : rec.orig_wind_scale);
     }
-    if (settings.has_enable_wind && rec.off_enable_wind != UINT32_MAX) {
+    if (rec.off_enable_wind != UINT32_MAX) {
         WriteBoolBitSpec(
             rec.node_ptr, rec.off_enable_wind,
             {rec.enable_wind_boff, rec.enable_wind_bmask, rec.enable_wind_fmask},
-            settings.enable_wind);
+            settings.has_enable_wind ? settings.enable_wind : rec.orig_enable_wind);
     }
-    if (settings.has_teleport_distance && rec.off_teleport_distance != UINT32_MAX) {
-        WriteAt<float>(rec.node_ptr, rec.off_teleport_distance, settings.teleport_distance);
+    if (rec.off_teleport_distance != UINT32_MAX) {
+        WriteAt<float>(rec.node_ptr, rec.off_teleport_distance,
+                       settings.has_teleport_distance ? settings.teleport_distance : rec.orig_teleport_distance);
     }
     }, &seh_code);
+    if (ok && !was_backed_up && rec.has_backup) {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        if (auto it = native_phys_backups_.find(existing_node); it != native_phys_backups_.end() && !it->second.has_backup) {
+            it->second = rec;
+        }
+    }
     if (!ok) {
         if (physics_faults_.fetch_add(1u, std::memory_order_acq_rel) + 1u >= 3u) {
             physics_tripped_.store(true, std::memory_order_release);
@@ -6149,10 +6415,13 @@ void SpfUe54LiveBridge::RestoreNativePhysicsNode(
     UeComponentHandle /*comp*/,
     UeNativePhysicsNodeHandle existing_node) {
     if (existing_node == 0 || physics_tripped_.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lk(cache_mu_);
-    auto it = native_phys_backups_.find(existing_node);
-    if (it == native_phys_backups_.end()) return;
-    auto& rec = it->second;
+    SavedNativePhysicsBackup rec;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        auto it = native_phys_backups_.find(existing_node);
+        if (it == native_phys_backups_.end()) return;
+        rec = it->second;
+    }
     if (!rec.has_backup || !refl_.ResolveWeak(rec.anim_inst_weak) || !rec.node_ptr || !rec.settings_ptr) return;
 
     InvokeWithSeh([&]() {

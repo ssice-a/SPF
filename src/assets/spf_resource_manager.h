@@ -51,6 +51,7 @@ struct ResolvedIconInfo {
     int64_t file_mtime = 0;
     uint64_t gpu_bytes = 0;
     uint64_t last_use_seq = 0;
+    uint64_t last_use_frame = 0;
     bool failed = false;
 };
 
@@ -71,10 +72,10 @@ public:
     SpfResourceManager& operator=(const SpfResourceManager&) = delete;
 
     void SetAssetsRootDir(const std::string& assets_root_dir);
-    void SetGpuUploader(IGpuTextureUploader* uploader) {
-        std::lock_guard<std::mutex> lk(mu_);
-        gpu_uploader_ = uploader;
-    }
+    void SetGpuUploader(IGpuTextureUploader* uploader);
+    // Advance UI render frame epoch: releases GPU textures retired on prior frames and protects
+    // pointers/textures acquired during the current frame from same-frame LRU eviction UAF.
+    void BeginFrame();
 
     // When enabled, AcquireIcon() NEVER performs disk/WIC/GPU I/O on cache miss; it queues the icon
     // for FlushPendingLoads(), which runs on the UI thread AFTER runtime_mutex_ is released.
@@ -116,7 +117,10 @@ public:
 
     // Enforce bounded GPU texture memory budget (default 64 MB LRU eviction).
     void SetMaxGpuBytes(size_t max_bytes);
-    size_t MaxGpuBytes() const { return max_gpu_bytes_; }
+    size_t MaxGpuBytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return max_gpu_bytes_;
+    }
     size_t TotalGpuBytes() const;
 
     size_t CachedCount() const;
@@ -150,7 +154,9 @@ private:
     size_t max_gpu_bytes_ = 64u * 1024u * 1024u; // 64 MB LRU VRAM ceiling
     size_t total_gpu_bytes_ = 0;
     uint64_t use_seq_ = 0;
+    uint64_t frame_epoch_ = 0;
     std::unordered_map<std::string, ResolvedIconInfo> cache_;
+    std::vector<GpuTextureHandle> retired_gpu_textures_;
     std::vector<PendingIconLoad> pending_loads_;
     std::unordered_set<std::string> pending_keys_;
 };

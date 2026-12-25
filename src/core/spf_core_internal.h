@@ -4,6 +4,7 @@
 #include "core/spf_types.h"
 
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -35,6 +36,7 @@ inline bool TryParseInt(std::string_view sv, int& out) {
     if (!TryParseDouble(sv, v)) return false;
     const double r = std::round(v);
     if (std::fabs(v - r) > 1e-6) return false;
+    if (r < static_cast<double>(INT_MIN) || r > static_cast<double>(INT_MAX)) return false;
     out = static_cast<int>(r);
     return true;
 }

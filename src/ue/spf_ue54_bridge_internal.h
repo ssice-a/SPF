@@ -50,8 +50,9 @@ constexpr uint8_t kTeleportResetPhysics = 2;
 // UE 5.4 EObjectFlags dead/garbage bits on UObjectBase::ObjectFlags
 constexpr uint32_t kUObjDeadFlagsMask = 0x00008000u | 0x00010000u | 0x40000000u; // RF_BeginDestroyed | RF_FinishDestroyed | RF_MirroredGarbage
 
-// Negative asset-resolution TTL (5 seconds): allows late-streaming Pak/IoStore assets to recover without F10 reload
-constexpr uint64_t kFailedAssetTtlMs = 5000u;
+// Negative asset-resolution TTL (30 seconds): avoids repeated blocking Pak probes/full scans on missing assets
+// while still allowing late-streaming assets to recover (and cleared immediately on F10 reload / map transition).
+constexpr uint64_t kFailedAssetTtlMs = 30000u;
 
 extern thread_local int g_tls_internal_pe_depth;
 
@@ -75,6 +76,14 @@ inline bool IsFastUserPtr(const void* ptr) {
 inline bool IsFastWidePtr(const void* ptr) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL && (addr & 0x1ULL) == 0;
+}
+
+inline bool SameWeakIdentityOrPromoted(const UeWeakObjectHandle& a, const UeWeakObjectHandle& b) noexcept {
+    if (!a.expected_ptr || a.expected_ptr != b.expected_ptr) return false;
+    if (a.object_index != b.object_index) return false;
+    if (a.expected_class != b.expected_class) return false;
+    if (!(a.expected_name == b.expected_name)) return false;
+    return a.serial_number == 0 || b.serial_number == 0 || a.serial_number == b.serial_number;
 }
 
 template <typename MapT>

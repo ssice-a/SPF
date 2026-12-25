@@ -998,8 +998,9 @@ public:
             it->second.visible = visible;
         }
     }
-    void SetCursorAndInputMode(UiInputMode effective_mode) override {
+    bool SetCursorAndInputMode(UiInputMode effective_mode) override {
         last_input_mode = effective_mode;
+        return true;
     }
     void CallShellSetVisible(UeWidgetHandle /*shell*/, bool visible) override {
         shell_visible = visible;
@@ -9171,10 +9172,13 @@ void TestPhase0HardeningAndMorphTargetSkinCache() {
         FakeUe54Memory::Put<UeFName>(obj_aba, prof.uobj_name, mem.AllocName("ObjAbaRecycled"));
         Check(refl.ResolveWeak(aba_weak) == nullptr, "phase0_zero_serial_aba_name_mismatch_rejected");
 
-        // Base-10 FName number parsing: "bone_010" MUST parse as number=11 (not octal 9!)
+        // UE 5.4 FName::SplitNameWithCheck semantics: base-10 non-leading-zero "bone_10" -> number=11,
+        // while leading-zero "bone_010" is NOT split (never aliases "bone_10"!).
         const UeFName fn_bone_base = mem.AllocName("bone");
+        const UeFName fn_bone_10 = refl.MakeFName("bone_10");
         const UeFName fn_bone_010 = refl.MakeFName("bone_010");
-        Check(fn_bone_010.comparison_index == fn_bone_base.comparison_index && fn_bone_010.number == 11,
+        Check(fn_bone_10.comparison_index == fn_bone_base.comparison_index && fn_bone_10.number == 11 &&
+                  fn_bone_010.IsNone(),
               "phase0_make_fname_leading_zero_parses_base10_not_octal");
     }
 
@@ -9241,7 +9245,7 @@ void TestPhase0HardeningAndMorphTargetSkinCache() {
             void MountViewportWidget(UeWidgetHandle, int, UiInputMode) override {}
             void UnmountViewportWidget(UeWidgetHandle) override {}
             void SetWidgetVisible(UeWidgetHandle, bool) override {}
-            void SetCursorAndInputMode(UiInputMode) override {}
+            bool SetCursorAndInputMode(UiInputMode) override { return true; }
             void CallShellSetVisible(UeWidgetHandle, bool) override {}
             void CallShellRefreshMods(UeWidgetHandle, const std::vector<ShellModTabInfo>&, const std::string&) override {}
             void CallShellMountTabContent(UeWidgetHandle, const std::string&, UeWidgetHandle) override {}

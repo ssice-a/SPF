@@ -797,19 +797,25 @@ uint32_t NextUtf8Codepoint(std::string_view s, size_t& i) {
         ++i;
         return c0;
     }
-    if ((c0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+    if ((c0 & 0xE0) == 0xC0 && i + 1 < s.size() &&
+        (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u) {
         const uint32_t cp = ((c0 & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
         i += 2;
         return cp;
     }
-    if ((c0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+    if ((c0 & 0xF0) == 0xE0 && i + 2 < s.size() &&
+        (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+        (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
         const uint32_t cp = ((c0 & 0x0Fu) << 12) |
                             ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
                             (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
         i += 3;
         return cp;
     }
-    if ((c0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+    if ((c0 & 0xF8) == 0xF0 && i + 3 < s.size() &&
+        (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+        (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
+        (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
         const uint32_t cp = ((c0 & 0x07u) << 18) |
                             ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
                             ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) |
@@ -1320,7 +1326,12 @@ std::string ExtractPrintfSpecifiers(const char* fmt) {
             sig.push_back(fmt[i]);
             ++i;
         }
-        if (fmt[i] != '\0') sig.push_back(fmt[i]);
+        if (fmt[i] == '\0') {
+            // Dangling trailing '%' is malformed for printf; flag it and stop BEFORE the loop's ++i can read past NUL!
+            sig += "<INVALID>;";
+            break;
+        }
+        sig.push_back(fmt[i]);
         sig.push_back(';');
     }
     return sig;
@@ -1429,6 +1440,12 @@ void ReloadExternalI18nExtensions(const std::string& data_root_dir) {
                             const std::string k = UnescapeIniUiValue(e.key);
                             const std::string v = UnescapeIniUiValue(e.value);
                             if (!k.empty() && !v.empty()) {
+                                // Prevent format-string crash in ImGui::Text(L(...), ...) from untrusted ui.<lang>.ini packs!
+                                const std::string k_sig = ExtractPrintfSpecifiers(k.c_str());
+                                const std::string v_sig = ExtractPrintfSpecifiers(v.c_str());
+                                if (k_sig != v_sig || v_sig.find("<INVALID>") != std::string::npos) {
+                                    continue;
+                                }
                                 pack.ui_strings[k] = v;
                             }
                         }
@@ -1518,10 +1535,11 @@ const char* TranslateUiText(
 
     std::string_view fallback_code = "en";
     if (ext_snap && !ext_snap->ui_packs.empty()) {
+        const std::string_view en_sv(en_text);
         for (const auto& pack : ext_snap->ui_packs) {
             if (pack.meta.code == resolved_lang_code) {
                 fallback_code = pack.meta.fallback;
-                const auto it = pack.ui_strings.find(en_text);
+                const auto it = pack.ui_strings.find(en_sv);
                 if (it != pack.ui_strings.end() && !it->second.empty()) {
                     return it->second.c_str();
                 }
@@ -1609,8 +1627,9 @@ std::string TranslateRawModLabel(
 
     const std::string_view src_script = DetectTextScript(raw_text);
     if (src_script.empty()) return std::string(raw_text);
-    // Already in target language? Keep untouched (note: "zh" != "zh-tw" so Simplified -> Traditional still runs!)
-    if (src_script == target) return std::string(raw_text);
+    // Already in target language? Keep untouched, EXCEPT Han script ("zh") targeting "zh":
+    // Traditional Chinese and kanji-only Japanese also detect as "zh" and should still map to Simplified Chinese!
+    if (src_script == target && target != "zh") return std::string(raw_text);
 
     std::string result;
     if (TryTranslateCompositeText(raw_text, target, ext_snap, result)) {
@@ -1667,8 +1686,10 @@ std::string ResolveLocalizedModText(
     }
 
     // Tier 2: Offline bidirectional glossary + templates + strict composite engine
-    std::string translated = TranslateRawModLabel(primary, target, ext_snap, out_was_auto_translated);
-    if (out_was_auto_translated && *out_was_auto_translated) {
+    bool primary_auto = false;
+    std::string translated = TranslateRawModLabel(primary, target, ext_snap, &primary_auto);
+    if (primary_auto) {
+        if (out_was_auto_translated) *out_was_auto_translated = true;
         return translated;
     }
 
@@ -1769,7 +1790,38 @@ bool ApplySingleModTranslationFile(ModProgram& prog, const std::filesystem::path
 
 } // namespace
 
-size_t ApplyExternalModTranslations(ModProgram& prog, const std::string& data_root_dir) {
+ExternalModI18nIndex BuildExternalModTranslationIndex(const std::string& data_root_dir) {
+    ExternalModI18nIndex idx;
+    if (data_root_dir.empty()) return idx;
+    std::error_code ec;
+    std::filesystem::path root;
+    if (!Utf8ToPathSafe(data_root_dir, root)) return idx;
+    const std::filesystem::path i18n_dir = root / "i18n";
+    if (!std::filesystem::is_directory(i18n_dir, ec) || ec) return idx;
+    for (const auto& de : std::filesystem::directory_iterator(i18n_dir, ec)) {
+        if (ec) break;
+        if (!de.is_regular_file(ec) || ec) continue;
+        const std::string fn = de.path().filename().u8string();
+        if (fn.size() <= 6) continue;
+        const std::string low_fn = ToLowerAscii(fn);
+        if (low_fn.compare(low_fn.size() - 4, 4, ".ini") != 0) continue;
+        if (low_fn.rfind("ui.", 0) == 0) continue; // UI chrome pack, not a per-mod translation file
+        const std::string_view stem(fn.data(), fn.size() - 4);
+        const size_t dot = stem.rfind('.');
+        if (dot == std::string_view::npos || dot == 0 || dot + 1 >= stem.size()) continue;
+        const std::string lc = NormalizeLangCode(stem.substr(dot + 1));
+        if (lc.empty() || lc == "auto") continue;
+        const std::string low_mod = ToLowerAscii(stem.substr(0, dot));
+        if (low_mod.empty()) continue;
+        idx.by_mod_id[low_mod].emplace_back(lc, de.path().u8string());
+    }
+    return idx;
+}
+
+size_t ApplyExternalModTranslations(
+    ModProgram& prog,
+    const std::string& data_root_dir,
+    const ExternalModI18nIndex* prebuilt_index) {
     size_t applied_files = 0;
     std::error_code ec;
 
@@ -1779,37 +1831,54 @@ size_t ApplyExternalModTranslations(ModProgram& prog, const std::string& data_ro
         if (Utf8ToPathSafe(prog.mod_dir, mdir)) {
             const std::filesystem::path lang_dir = mdir / "lang";
             if (std::filesystem::is_directory(lang_dir, ec) && !ec) {
+                std::vector<std::filesystem::path> lang_files;
                 for (const auto& de : std::filesystem::directory_iterator(lang_dir, ec)) {
                     if (ec) break;
                     if (!de.is_regular_file(ec) || ec) continue;
-                    const std::string fn = de.path().filename().u8string();
+                    lang_files.push_back(de.path());
+                }
+                std::sort(lang_files.begin(), lang_files.end());
+                for (const auto& fpath : lang_files) {
+                    const std::string fn = fpath.filename().u8string();
                     if (fn.size() <= 4 || !EqualsIgnoreCase(std::string_view(fn).substr(fn.size() - 4), ".ini")) continue;
                     const std::string lc = NormalizeLangCode(std::string_view(fn).substr(0, fn.size() - 4));
                     if (lc.empty() || lc == "auto") continue;
-                    if (ApplySingleModTranslationFile(prog, de.path(), lc)) ++applied_files;
+                    if (ApplySingleModTranslationFile(prog, fpath, lc)) ++applied_files;
                 }
             }
         }
     }
 
     // 2) Central user override _SPF\i18n\<mod_id>.<lang>.ini (higher priority than mod-local)
-    if (!data_root_dir.empty() && !prog.mod_id.empty()) {
-        std::filesystem::path root;
-        if (Utf8ToPathSafe(data_root_dir, root)) {
-            const std::filesystem::path i18n_dir = root / "i18n";
-            if (std::filesystem::is_directory(i18n_dir, ec) && !ec) {
-                const std::string pref = ToLowerAscii(prog.mod_id) + ".";
-                for (const auto& de : std::filesystem::directory_iterator(i18n_dir, ec)) {
-                    if (ec) break;
-                    if (!de.is_regular_file(ec) || ec) continue;
-                    const std::string fn = de.path().filename().u8string();
-                    const std::string low_fn = ToLowerAscii(fn);
-                    if (low_fn.size() <= pref.size() + 4 || low_fn.rfind(pref, 0) != 0) continue;
-                    if (low_fn.compare(low_fn.size() - 4, 4, ".ini") != 0) continue;
-                    const std::string lc = NormalizeLangCode(
-                        std::string_view(fn).substr(pref.size(), fn.size() - pref.size() - 4));
-                    if (lc.empty() || lc == "auto") continue;
-                    if (ApplySingleModTranslationFile(prog, de.path(), lc)) ++applied_files;
+    if (!prog.mod_id.empty()) {
+        if (prebuilt_index) {
+            const std::string low_id = ToLowerAscii(prog.mod_id);
+            if (auto it = prebuilt_index->by_mod_id.find(low_id); it != prebuilt_index->by_mod_id.end()) {
+                for (const auto& [lc, utf8_path] : it->second) {
+                    std::filesystem::path p;
+                    if (Utf8ToPathSafe(utf8_path, p) && ApplySingleModTranslationFile(prog, p, lc)) {
+                        ++applied_files;
+                    }
+                }
+            }
+        } else if (!data_root_dir.empty()) {
+            std::filesystem::path root;
+            if (Utf8ToPathSafe(data_root_dir, root)) {
+                const std::filesystem::path i18n_dir = root / "i18n";
+                if (std::filesystem::is_directory(i18n_dir, ec) && !ec) {
+                    const std::string pref = ToLowerAscii(prog.mod_id) + ".";
+                    for (const auto& de : std::filesystem::directory_iterator(i18n_dir, ec)) {
+                        if (ec) break;
+                        if (!de.is_regular_file(ec) || ec) continue;
+                        const std::string fn = de.path().filename().u8string();
+                        const std::string low_fn = ToLowerAscii(fn);
+                        if (low_fn.size() <= pref.size() + 4 || low_fn.rfind(pref, 0) != 0) continue;
+                        if (low_fn.compare(low_fn.size() - 4, 4, ".ini") != 0) continue;
+                        const std::string lc = NormalizeLangCode(
+                            std::string_view(fn).substr(pref.size(), fn.size() - pref.size() - 4));
+                        if (lc.empty() || lc == "auto") continue;
+                        if (ApplySingleModTranslationFile(prog, de.path(), lc)) ++applied_files;
+                    }
                 }
             }
         }

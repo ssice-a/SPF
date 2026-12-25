@@ -176,14 +176,22 @@ struct ThreadLocalWicState {
 
     IWICImagingFactory* Get() {
         if (factory) return factory;
-        const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        if (co_hr == S_OK || co_hr == S_FALSE) {
-            com_inited = true;
+        bool did_init = false;
+        if (!com_inited) {
+            const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (co_hr == S_OK || co_hr == S_FALSE) {
+                com_inited = true;
+                did_init = true;
+            }
         }
         HRESULT hr = CoCreateInstance(
             CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
         if (FAILED(hr)) {
             factory = nullptr;
+            if (did_init) {
+                CoUninitialize();
+                com_inited = false;
+            }
         }
         return factory;
     }
@@ -200,7 +208,10 @@ struct ThreadLocalWicState {
     }
 
     ~ThreadLocalWicState() {
-        Release();
+        // NEVER invoke COM Release/CoUninitialize inside a thread_local destructor (may run under
+        // Windows loader lock during DLL_PROCESS_DETACH). Callers release explicitly via ShutdownThreadLocalWic().
+        factory = nullptr;
+        com_inited = false;
     }
 };
 
@@ -359,7 +370,11 @@ bool LoadPrebakedDdsFile(const std::string& utf8_path, PrebakedDdsTexture& out_d
     return true;
 }
 
-bool DecodeImageFileWic(const std::string& utf8_path, DecodedRgbaImage& out_img, std::string* out_error) {
+bool DecodeImageFileWic(
+    const std::string& utf8_path,
+    DecodedRgbaImage& out_img,
+    std::string* out_error,
+    uint32_t max_dimension) {
     out_img = DecodedRgbaImage{};
     if (utf8_path.empty()) {
         if (out_error) *out_error = "Empty image path";
@@ -390,7 +405,8 @@ bool DecodeImageFileWic(const std::string& utf8_path, DecodedRgbaImage& out_img,
 
     UINT w = 0, h = 0;
     hr = frame->GetSize(&w, &h);
-    if (FAILED(hr) || w == 0 || h == 0 || w > 8192 || h > 8192) {
+    const UINT limit = (max_dimension > 0u && max_dimension <= 8192u) ? max_dimension : 8192u;
+    if (FAILED(hr) || w == 0 || h == 0 || w > limit || h > limit) {
         if (out_error) *out_error = "Invalid image dimensions";
         return false;
     }
@@ -432,6 +448,35 @@ void SpfResourceManager::SetAssetsRootDir(const std::string& assets_root_dir) {
     assets_root_dir_ = assets_root_dir;
 }
 
+void SpfResourceManager::SetGpuUploader(IGpuTextureUploader* uploader) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (gpu_uploader_ && !retired_gpu_textures_.empty()) {
+        for (const auto& h : retired_gpu_textures_) {
+            if (h.IsValid()) gpu_uploader_->ReleaseTexture(h);
+        }
+        retired_gpu_textures_.clear();
+    }
+    gpu_uploader_ = uploader;
+    if (gpu_uploader_) {
+        // Retry icons that failed earlier only because no GPU uploader was attached yet.
+        for (auto it = cache_.begin(); it != cache_.end(); ) {
+            if (it->second.failed) it = cache_.erase(it);
+            else ++it;
+        }
+    }
+}
+
+void SpfResourceManager::BeginFrame() {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++frame_epoch_;
+    if (gpu_uploader_ && !retired_gpu_textures_.empty()) {
+        for (const auto& h : retired_gpu_textures_) {
+            if (h.IsValid()) gpu_uploader_->ReleaseTexture(h);
+        }
+        retired_gpu_textures_.clear();
+    }
+}
+
 void SpfResourceManager::SetMaxGpuBytes(size_t max_bytes) {
     std::lock_guard<std::mutex> lk(mu_);
     max_gpu_bytes_ = std::max<size_t>(max_bytes, 64u * 1024u);
@@ -454,6 +499,7 @@ void SpfResourceManager::EvictLruToBudgetLocked(size_t incoming_bytes) {
         uint64_t oldest_seq = UINT64_MAX;
         for (auto it = cache_.begin(); it != cache_.end(); ++it) {
             if (!it->second.failed && it->second.gpu.IsValid() && it->second.gpu_bytes > 0 &&
+                (frame_epoch_ == 0 || it->second.last_use_frame != frame_epoch_) &&
                 it->second.last_use_seq < oldest_seq) {
                 oldest_seq = it->second.last_use_seq;
                 victim = it;
@@ -461,7 +507,11 @@ void SpfResourceManager::EvictLruToBudgetLocked(size_t incoming_bytes) {
         }
         if (victim == cache_.end()) break;
         if (gpu_uploader_ && victim->second.gpu.IsValid()) {
-            gpu_uploader_->ReleaseTexture(victim->second.gpu);
+            if (frame_epoch_ > 0) {
+                retired_gpu_textures_.push_back(victim->second.gpu);
+            } else {
+                gpu_uploader_->ReleaseTexture(victim->second.gpu);
+            }
         }
         const size_t freed = static_cast<size_t>(victim->second.gpu_bytes);
         total_gpu_bytes_ = (total_gpu_bytes_ >= freed) ? (total_gpu_bytes_ - freed) : 0;
@@ -574,6 +624,7 @@ const ResolvedIconInfo* SpfResourceManager::LoadIconNowLocked(
     info.logical_key = logical_key;
     info.generation = current_generation;
     info.last_use_seq = ++use_seq_;
+    info.last_use_frame = frame_epoch_;
 
     // Priority 1: Pre-baked .dds direct GPU upload (explicit .dds or .dds sibling of .png; ZERO CPU decode/mipmap!)
     if (!disk_path.empty() && gpu_uploader_) {
@@ -628,7 +679,7 @@ const ResolvedIconInfo* SpfResourceManager::LoadIconNowLocked(
         }
         if (!wic_path.empty() && TryStatFile(wic_path, fsize, fmtime) && fsize <= kMaxIconFileBytes) {
             DecodedRgbaImage img;
-            if (DecodeImageFileWic(wic_path, img) && img.Valid() &&
+            if (DecodeImageFileWic(wic_path, img, nullptr, kMaxIconDimension) && img.Valid() &&
                 img.width <= kMaxIconDimension && img.height <= kMaxIconDimension) {
                 const size_t bytes_needed = std::max<size_t>(img.rgba.size(), 4096u);
                 EvictLruToBudgetLocked(bytes_needed);
@@ -675,6 +726,7 @@ const ResolvedIconInfo* SpfResourceManager::AcquireIcon(
     if (it != cache_.end()) {
         if (current_generation != 0) it->second.generation = current_generation;
         it->second.last_use_seq = ++use_seq_;
+        it->second.last_use_frame = frame_epoch_;
         return it->second.failed ? nullptr : &it->second;
     }
 
@@ -691,21 +743,115 @@ const ResolvedIconInfo* SpfResourceManager::AcquireIcon(
 
 size_t SpfResourceManager::FlushPendingLoads(uint64_t current_generation) {
     std::vector<PendingIconLoad> batch;
+    bool has_uploader = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (pending_loads_.empty()) return 0;
         batch.swap(pending_loads_);
         pending_keys_.clear();
+        has_uploader = (gpu_uploader_ != nullptr);
+    }
+
+    struct DecodedPending {
+        PendingIconLoad req;
+        bool is_dds = false;
+        bool has_data = false;
+        std::string resolved_path;
+        IconResolutionSource resolved_source = IconResolutionSource::None;
+        uint64_t fsize = 0;
+        int64_t fmtime = 0;
+        PrebakedDdsTexture dds;
+        DecodedRgbaImage img;
+    };
+
+    // Perform ALL filesystem stat + DDS/WIC CPU decoding OFF-LOCK!
+    std::vector<DecodedPending> decoded;
+    decoded.reserve(batch.size());
+    for (auto& item : batch) {
+        DecodedPending dp;
+        dp.req = std::move(item);
+        if (has_uploader && !dp.req.disk_path.empty()) {
+            const bool explicit_dds = HasDdsExtension(dp.req.disk_path);
+            const std::string dds_path = explicit_dds ? dp.req.disk_path : MakeDdsSiblingPath(dp.req.disk_path);
+            uint64_t fsize = 0;
+            int64_t fmtime = 0;
+            if (TryStatFile(dds_path, fsize, fmtime) && fsize <= kMaxIconFileBytes) {
+                if (LoadPrebakedDdsFile(dds_path, dp.dds) && dp.dds.Valid() &&
+                    dp.dds.width <= kMaxIconDimension && dp.dds.height <= kMaxIconDimension) {
+                    dp.is_dds = true;
+                    dp.has_data = true;
+                    dp.resolved_path = dds_path;
+                    dp.resolved_source = (dp.req.disk_source == IconResolutionSource::ExternalBuiltinPng ||
+                                          dp.req.disk_source == IconResolutionSource::ExternalBuiltinDds)
+                                             ? IconResolutionSource::ExternalBuiltinDds
+                                             : IconResolutionSource::ExternalModDds;
+                    dp.fsize = fsize;
+                    dp.fmtime = fmtime;
+                }
+            }
+            if (!dp.has_data) {
+                std::string wic_path = dp.req.disk_path;
+                IconResolutionSource wic_source = dp.req.disk_source;
+                if (explicit_dds) {
+                    const size_t dot = dp.req.disk_path.find_last_of('.');
+                    wic_path = (dot != std::string::npos) ? (dp.req.disk_path.substr(0, dot) + ".png") : std::string{};
+                    wic_source = (dp.req.disk_source == IconResolutionSource::ExternalBuiltinDds)
+                                     ? IconResolutionSource::ExternalBuiltinPng
+                                     : IconResolutionSource::ExternalModPng;
+                }
+                if (!wic_path.empty() && TryStatFile(wic_path, fsize, fmtime) && fsize <= kMaxIconFileBytes) {
+                    if (DecodeImageFileWic(wic_path, dp.img, nullptr, kMaxIconDimension) && dp.img.Valid() &&
+                        dp.img.width <= kMaxIconDimension && dp.img.height <= kMaxIconDimension) {
+                        dp.is_dds = false;
+                        dp.has_data = true;
+                        dp.resolved_path = std::move(wic_path);
+                        dp.resolved_source = wic_source;
+                        dp.fsize = fsize;
+                        dp.fmtime = fmtime;
+                    }
+                }
+            }
+        }
+        decoded.push_back(std::move(dp));
     }
 
     size_t loaded_ok = 0;
     std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& item : batch) {
-        if (cache_.find(item.logical_key) != cache_.end()) continue;
-        const uint64_t gen = (current_generation != 0) ? current_generation : item.generation;
-        if (LoadIconNowLocked(item.logical_key, item.ue_path, item.disk_path, item.disk_source, gen) != nullptr) {
-            ++loaded_ok;
+    for (auto& dp : decoded) {
+        if (cache_.find(dp.req.logical_key) != cache_.end()) continue;
+        const uint64_t gen = (current_generation != 0) ? current_generation : dp.req.generation;
+        ResolvedIconInfo info;
+        info.logical_key = dp.req.logical_key;
+        info.generation = gen;
+        info.last_use_seq = ++use_seq_;
+        info.last_use_frame = frame_epoch_;
+
+        if (dp.has_data && gpu_uploader_) {
+            const size_t bytes_needed = dp.is_dds
+                                            ? std::max<size_t>(dp.dds.payload.size(), 4096u)
+                                            : std::max<size_t>(dp.img.rgba.size(), 4096u);
+            EvictLruToBudgetLocked(bytes_needed);
+            GpuTextureHandle h;
+            const bool up_ok = dp.is_dds
+                                   ? (gpu_uploader_->UploadPrebakedDds(dp.dds, h) && h.IsValid())
+                                   : (gpu_uploader_->UploadRgba8(dp.img, h) && h.IsValid());
+            if (up_ok) {
+                info.resolved_path = std::move(dp.resolved_path);
+                info.source = dp.resolved_source;
+                info.gpu = h;
+                info.file_size = dp.fsize;
+                info.file_mtime = dp.fmtime;
+                info.gpu_bytes = bytes_needed;
+                total_gpu_bytes_ += bytes_needed;
+                cache_.insert_or_assign(dp.req.logical_key, std::move(info));
+                ++loaded_ok;
+                continue;
+            }
         }
+
+        info.failed = true;
+        info.resolved_path = !dp.req.disk_path.empty() ? dp.req.disk_path : dp.req.ue_path;
+        cache_.insert_or_assign(dp.req.logical_key, std::move(info));
     }
     return loaded_ok;
 }
@@ -763,12 +909,16 @@ void SpfResourceManager::ReleaseAll() {
     pending_loads_.clear();
     pending_keys_.clear();
     if (gpu_uploader_) {
+        for (const auto& h : retired_gpu_textures_) {
+            if (h.IsValid()) gpu_uploader_->ReleaseTexture(h);
+        }
         for (const auto& [_, info] : cache_) {
             if (info.gpu.IsValid()) {
                 gpu_uploader_->ReleaseTexture(info.gpu);
             }
         }
     }
+    retired_gpu_textures_.clear();
     cache_.clear();
     total_gpu_bytes_ = 0;
 }

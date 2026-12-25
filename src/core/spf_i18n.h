@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -44,8 +46,14 @@ struct SpfLanguageOption {
 
 struct ExternalUiLanguagePack {
     SpfLanguageOption meta;
-    // Keyed by English UI string (the exact `en_text` argument of TranslateUiText)
-    std::unordered_map<std::string, std::string> ui_strings;
+    // Keyed by English UI string (heterogeneous std::less<> allows zero-alloc std::string_view lookup in C++17!)
+    std::map<std::string, std::string, std::less<>> ui_strings;
+};
+
+// Pre-indexed _SPF\i18n\<mod_id>.<lang>.ini map built once per reload (O(M + F) instead of O(M * F) dir scans!)
+struct ExternalModI18nIndex {
+    // low_mod_id -> vector of (canonical_lang_code, utf8_file_path)
+    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> by_mod_id;
 };
 
 struct ExternalI18nData {
@@ -116,11 +124,17 @@ std::string TranslateRawModLabel(
     const ExternalI18nData* ext_snap = nullptr,
     bool* out_was_auto_translated = nullptr);
 
+// Pre-scans <data_root_dir>\i18n once per reload batch so ApplyExternalModTranslations is O(1) per mod.
+ExternalModI18nIndex BuildExternalModTranslationIndex(const std::string& data_root_dir);
+
 // Tier 1b: Applies optional companion per-mod translation files without editing the author's mod.ini:
 //   1) <mod_dir>\lang\<lang>.ini
 //   2) <data_root_dir>\i18n\<mod_id>.<lang>.ini
 // Fast no-op when neither folder exists.
-size_t ApplyExternalModTranslations(ModProgram& prog, const std::string& data_root_dir);
+size_t ApplyExternalModTranslations(
+    ModProgram& prog,
+    const std::string& data_root_dir,
+    const ExternalModI18nIndex* prebuilt_index = nullptr);
 
 // Diagnostic / test helper: verifies every built-in UI translation row preserves exact printf format specifiers.
 bool ValidateBuiltinUiFormatSpecifiers(std::string* out_error = nullptr);

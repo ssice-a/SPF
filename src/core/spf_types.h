@@ -253,7 +253,8 @@ inline std::string NormalizeUePath(std::string_view raw) {
 }
 
 inline const BuiltinIconEntry* FindBuiltinIcon(std::string_view key_or_ue_name) {
-    const std::string low = ToLowerAscii(TrimCopy(key_or_ue_name));
+    std::string low = ToLowerAscii(TrimCopy(key_or_ue_name));
+    if (low == "effect" || low == "vfx") low = "fx";
     for (const auto& entry : kBuiltinIcons) {
         if (low == entry.key || EqualsIgnoreCase(low, entry.ue_name)) {
             return &entry;

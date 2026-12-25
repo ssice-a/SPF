@@ -251,12 +251,17 @@ size_t SpfUiOrchestrator::PruneDeadWidgets() {
     size_t pruned = 0;
     for (auto it = instances_.begin(); it != instances_.end(); ) {
         if (it->second.handle == 0 || !umg_->IsWidgetAlive(it->second.handle)) {
-            if (it->second.handle == active_shell_widget_) {
+            const UeWidgetHandle dead_h = it->second.handle;
+            if (dead_h == active_shell_widget_) {
                 active_shell_widget_ = 0;
                 active_shell_mod_id_.clear();
                 active_shell_widget_id_.clear();
             }
-            handle_to_key_.erase(it->second.handle);
+            handle_to_key_.erase(dead_h);
+            // Evict bridge-side widget_weaks_ / widget_child_cache_ / child_ptr_to_binding_ even for GC'd widgets!
+            if (dead_h != 0) {
+                umg_->DestroyUserWidget(dead_h);
+            }
             it = instances_.erase(it);
             ++pruned;
         } else {
@@ -278,9 +283,10 @@ void SpfUiOrchestrator::OnMapTransition(
     const std::unordered_map<std::string, EntityCountSummary>& counts,
     const ExprEvalContext& env_ctx) {
     if (!umg_) return;
-    if (PruneDeadWidgets() > 0) {
-        OnGenerationPublished(store, config, counts, env_ctx);
-    }
+    // Always re-run OnGenerationPublished after pruning: TickDynamicVisibility may already have pruned
+    // GC'd widgets earlier on the same transition, so gating on PruneDeadWidgets() > 0 would skip respawning!
+    PruneDeadWidgets();
+    OnGenerationPublished(store, config, counts, env_ctx);
 }
 
 void SpfUiOrchestrator::RefreshShellTabList(
@@ -325,8 +331,9 @@ void SpfUiOrchestrator::RecomputeEffectiveInputMode() {
         }
     }
     if (best != effective_input_mode_) {
-        effective_input_mode_ = best;
-        umg_->SetCursorAndInputMode(effective_input_mode_);
+        if (umg_->SetCursorAndInputMode(best)) {
+            effective_input_mode_ = best;
+        }
     }
 }
 
@@ -375,6 +382,13 @@ void SpfUiOrchestrator::OnGenerationPublished(
             DestroyWidgetInstance(it->second);
             it = instances_.erase(it);
         } else {
+            // Propagate updated metadata & re-wire any newly added bindings on surviving widgets.
+            it->second.mode = decl->mode;
+            it->second.input_mode = decl->input_mode;
+            it->second.z_order = decl->z_order;
+            for (const auto& b : decl->bindings) {
+                umg_->BindChildControl(it->second.handle, b.child_widget_name);
+            }
             ++it;
         }
     }
@@ -415,10 +429,11 @@ void SpfUiOrchestrator::OnGenerationPublished(
             active_shell_widget_id_ = win.decl->id;
             active_shell_widget_ = shell_inst->handle;
         }
-    } else if (active_shell_widget_ != 0) {
+    } else if (active_shell_widget_ != 0 || shell_open_) {
         active_shell_widget_ = 0;
         active_shell_mod_id_.clear();
         active_shell_widget_id_.clear();
+        shell_open_ = false;
     }
 
     // 3) Mount/sync all mode=overlay widgets
@@ -541,8 +556,26 @@ bool SpfUiOrchestrator::ToggleOverlay(
     const ExprEvalContext& env_ctx) {
     const std::string key = MakeWidgetKey(mod_id, widget_id);
     auto it = instances_.find(key);
-    if (it == instances_.end() || it->second.mode != UiMountMode::Overlay) return false;
-    it->second.user_toggled_open = !it->second.user_toggled_open;
+    if (it == instances_.end() || it->second.handle == 0 || (umg_ && !umg_->IsWidgetAlive(it->second.handle))) {
+        const ModProgram* prog = store.FindProgram(mod_id);
+        const UiWidgetMountDecl* decl = FindDecl(store, mod_id, widget_id);
+        if (!prog || !decl || decl->mode != UiMountMode::Overlay) return false;
+        static const std::unordered_map<std::string, EntityCountSummary> kEmptyCounts;
+        auto* ov = EnsureWidgetCreated(*prog, *decl, store, kEmptyCounts);
+        if (!ov) return false;
+        if (!ov->mounted_to_viewport && umg_) {
+            umg_->MountViewportWidget(ov->handle, ov->z_order, ov->input_mode);
+            umg_->SetWidgetVisible(ov->handle, false);
+            ov->visible = false;
+            ov->mounted_to_viewport = true;
+        }
+        it = instances_.find(key);
+        if (it == instances_.end()) return false;
+    }
+    if (it->second.mode != UiMountMode::Overlay) return false;
+    // Flip relative to current visibility on first explicit toggle so auto-shown key=None overlays close cleanly!
+    it->second.user_toggled_open = it->second.has_user_toggle ? !it->second.user_toggled_open : !it->second.visible;
+    it->second.has_user_toggle = true;
     TickDynamicVisibility(store, env_ctx);
     return true;
 }
@@ -558,6 +591,10 @@ void SpfUiOrchestrator::TickDynamicVisibility(const SpfStateStore& store, const 
         const auto* st = store.FindState(inst.mod_id);
         if (!prog || !decl || !st) continue;
 
+        const KeyBindingSpec eff_key =
+            store.GetEffectiveKeyBinding(prog->mod_id, "uiwidget:" + decl->id, decl->hotkey);
+        const bool gated_by_toggle = eff_key.IsBound() || inst.has_user_toggle;
+
         bool want_vis = false;
         if (!paused) {
             if (!decl->visible_expr.IsEmpty()) {
@@ -571,9 +608,9 @@ void SpfUiOrchestrator::TickDynamicVisibility(const SpfStateStore& store, const 
                 double v = 0.0;
                 std::string err;
                 const bool expr_ok = EvalExpression(decl->visible_expr, ctx, v, err) && (std::fabs(v) >= 1e-12);
-                want_vis = decl->hotkey.IsBound() ? (inst.user_toggled_open && expr_ok) : expr_ok;
+                want_vis = gated_by_toggle ? (inst.user_toggled_open && expr_ok) : expr_ok;
             } else {
-                want_vis = decl->hotkey.IsBound() ? inst.user_toggled_open : true;
+                want_vis = gated_by_toggle ? inst.user_toggled_open : true;
             }
         }
 

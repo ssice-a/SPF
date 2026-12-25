@@ -42,14 +42,20 @@ public:
           focused_(o.focused_.load(std::memory_order_acquire)),
           panel_open_(o.panel_open_.load(std::memory_order_acquire)),
           text_input_active_(o.text_input_active_.load(std::memory_order_acquire)),
-          key_down_(o.key_down_) {}
+          focus_clear_epoch_(o.focus_clear_epoch_.load(std::memory_order_acquire)),
+          applied_clear_epoch_(o.applied_clear_epoch_),
+          key_down_(o.key_down_),
+          key_down_mods_(o.key_down_mods_) {}
     SpfInputRouter& operator=(const SpfInputRouter& o) {
         if (this != &o) {
             cfg_ = o.cfg_;
             focused_.store(o.focused_.load(std::memory_order_acquire), std::memory_order_release);
             panel_open_.store(o.panel_open_.load(std::memory_order_acquire), std::memory_order_release);
             text_input_active_.store(o.text_input_active_.load(std::memory_order_acquire), std::memory_order_release);
+            focus_clear_epoch_.store(o.focus_clear_epoch_.load(std::memory_order_acquire), std::memory_order_release);
+            applied_clear_epoch_ = o.applied_clear_epoch_;
             key_down_ = o.key_down_;
+            key_down_mods_ = o.key_down_mods_;
         }
         return *this;
     }
@@ -87,7 +93,10 @@ private:
     std::atomic<bool> focused_{true};
     std::atomic<bool> panel_open_{false};
     std::atomic<bool> text_input_active_{false};
+    std::atomic<uint32_t> focus_clear_epoch_{0};
+    uint32_t applied_clear_epoch_ = 0;
     std::array<uint8_t, 256> key_down_{};
+    std::array<uint8_t, 256> key_down_mods_{};
 };
 
 } // namespace spf

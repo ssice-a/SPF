@@ -2,10 +2,12 @@
 #include "assets/spf_resource_manager.h"
 #include "core/spf_config.h"
 #include "core/spf_expression.h"
+#include "core/spf_i18n.h"
 #include "core/spf_ini_parser.h"
 #include "core/spf_mod_program.h"
 #include "core/spf_state_store.h"
 #include "ue/spf_ue54_hooks.h"
+#include "ue/spf_ue54_hooks_internal.h"
 #include "ue/spf_ue54_live_bridge.h"
 #include "ue/spf_ue_runtime.h"
 #include "ue/spf_x64_detour.h"
@@ -51,7 +53,7 @@ void Check(bool cond, const char* name) {
     }
 }
 
-struct PerfMockBackend final : public IUeEngineBackend {
+struct PerfMockBackend : public IUeEngineBackend {
     int set_vis_calls = 0;
     int set_morph_calls = 0;
     int set_scalar_calls = 0;
@@ -2111,6 +2113,1052 @@ void TestI18nMultiLanguageHotPathPerf() {
     Check(tr_sink > 0 && tr_ms < 120.0, "perf_i18n_10k_glossary_translations_under_120ms");
 }
 
+void TestLongSessionAndHeavyInteractionAuditRegressions() {
+    // 1) AllBoundPointersRequireCursor MUST ignore unbound mods (no 62Hz combat WM_MOUSEMOVE when mod is unspawned!)
+    {
+        const std::string ini =
+            "[Mod]\n"
+            "format=1\n"
+            "id=UnboundInteractMod\n"
+            "name=Unbound Interact\n"
+            "type=mod\n"
+            "[TargetHero]\n"
+            "meshes=/Game/Characters/SK_UnspawnedHero_Body\n"
+            "[ParameterDragX]\n"
+            "variable=$drag_x\n"
+            "type=float\n"
+            "default=0\n"
+            "[InteractGrab]\n"
+            "bone=pelvis\n"
+            "radius=8.0\n"
+            "require_cursor=false\n";
+        IniDocument doc;
+        ModProgram prog;
+        Check(ParseIniText(ini, "unbound_interact.ini", doc) && CompileModProgramFromIni(doc, "", prog),
+              "audit_reg_unbound_interact_compile");
+        SpfStateStore st;
+        std::vector<ModProgram> progs;
+        progs.push_back(std::move(prog));
+        st.PublishGeneration(std::move(progs));
+
+        SpfUeRuntime rt;
+        PerfMockBackend be;
+        rt.SetBackend(&be);
+        // Bound to a DIFFERENT mesh (no match for UnboundInteractMod) -> must still return true!
+        ExprEvalContext env;
+        rt.OnComponentMeshBound(0xA100, "/Game/Characters/SK_OtherHero_Body", "SK_OtherHero_Body",
+                                EntitySource::World, false, false, st, env, false, 0, "Other");
+        Check(rt.AllBoundPointersRequireCursor(st), "audit_reg_unbound_mod_does_not_disable_cursor_gate");
+
+        // Once the matching mesh spawns -> must return false so free-cursor interact works!
+        rt.OnComponentMeshBound(0xA200, "/Game/Characters/SK_UnspawnedHero_Body", "SK_UnspawnedHero_Body",
+                                EntitySource::World, false, false, st, env, true, 0, "Hero");
+        Check(!rt.AllBoundPointersRequireCursor(st), "audit_reg_bound_mod_enables_free_cursor_interact");
+    }
+
+    // 2) ResyncAllComponents(..., cutscene_only=true) must NOT redundantly re-write unchanged World/NPC meshes
+    {
+        const std::string ini =
+            "[Mod]\n"
+            "format=1\n"
+            "id=CutsceneResyncMod\n"
+            "name=Cutscene Resync\n"
+            "type=mod\n"
+            "[TargetHero]\n"
+            "meshes=/Game/SK_Hero_Body\n"
+            "[ToggleGroupOutfit]\n"
+            "variable=$outfit\n"
+            "managed=0\n"
+            "default=0\n"
+            "state.0.label=A\n"
+            "state.0.hide=\n"
+            "state.1.label=B\n"
+            "state.1.hide=0\n";
+        IniDocument doc;
+        ModProgram prog;
+        Check(ParseIniText(ini, "cutscene_resync.ini", doc) && CompileModProgramFromIni(doc, "", prog),
+              "audit_reg_cutscene_resync_compile");
+        SpfStateStore st;
+        std::vector<ModProgram> progs;
+        progs.push_back(std::move(prog));
+        st.PublishGeneration(std::move(progs));
+
+        SpfUeRuntime rt;
+        PerfMockBackend be;
+        rt.SetBackend(&be);
+        ExprEvalContext env;
+        rt.OnComponentMeshBound(0xB100, "/Game/SK_Hero_Body", "SK_Hero_Body",
+                                EntitySource::World, false, false, st, env, true, 0, "HeroWorld");
+        rt.OnComponentMeshBound(0xB200, "/Game/SK_Hero_Body", "SK_Hero_Body",
+                                EntitySource::Cutscene, false, false, st, env, false, 0, "HeroCutscene");
+        const int before_vis_calls = be.set_vis_calls;
+        env.game_in_cutscene = true;
+        rt.ResyncAllComponents(st, env, true);
+        // Only the Cutscene component is force-applied (1 call); World component diffs unchanged (0 calls)!
+        Check(be.set_vis_calls - before_vis_calls == 1,
+              "audit_reg_cutscene_only_resync_skips_redundant_world_writes");
+    }
+
+    // 3) StepNiagaraGroundTraces: hidden parent drops cadence to 250ms (4Hz), unhide restores fast cadence,
+    //    and dead child Niagara cleans up cleanly!
+    {
+        struct GroundTraceMockBackend final : public PerfMockBackend {
+            bool parent_hidden = false;
+            bool child_alive = true;
+            UeComponentHandle spawned_child = 0xC900;
+            bool IsComponentAlive(UeComponentHandle comp) const override {
+                if (comp == spawned_child) return child_alive;
+                return comp != 0;
+            }
+            bool IsComponentHiddenFast(UeComponentHandle comp) const override {
+                return (comp == 0xC100) ? parent_hidden : false;
+            }
+            UeComponentHandle SpawnAndAttachNiagaraEx(
+                UeComponentHandle, const std::string&, const AttachmentDecl&) override {
+                return spawned_child;
+            }
+            bool TraceNiagaraGround(
+                UeComponentHandle, UeComponentHandle, const std::array<float, 3>&, float,
+                NiagaraGroundTraceResult& out_res) override {
+                out_res.traced = true;
+                out_res.has_ground = true;
+                out_res.ground_offset_z = -12.0f;
+                return true;
+            }
+        };
+        const std::string ini =
+            "[Mod]\n"
+            "format=1\n"
+            "id=HiddenNiagaraMod\n"
+            "name=Hidden Niagara\n"
+            "type=mod\n"
+            "[TargetRose]\n"
+            "meshes=/Game/SK_Rose_Body\n"
+            "[AttachPetals]\n"
+            "niagara=/Game/FX/NS_Petals.NS_Petals\n"
+            "niagara.ground_trace=true\n"
+            "niagara.ground_trace_interval=0.05\n";
+        IniDocument doc;
+        ModProgram prog;
+        Check(ParseIniText(ini, "hidden_niagara.ini", doc) && CompileModProgramFromIni(doc, "", prog),
+              "audit_reg_hidden_niagara_compile");
+        SpfStateStore st;
+        std::vector<ModProgram> progs;
+        progs.push_back(std::move(prog));
+        st.PublishGeneration(std::move(progs));
+
+        SpfUeRuntime rt;
+        GroundTraceMockBackend be;
+        rt.SetBackend(&be);
+        ExprEvalContext env;
+        rt.OnComponentMeshBound(0xC100, "/Game/SK_Rose_Body", "SK_Rose_Body",
+                                EntitySource::World, false, false, st, env, true, 0, "Rose");
+        Check(rt.HasActiveNiagaraGroundTraces() && rt.MinGroundTraceIntervalMs() == 50u,
+              "audit_reg_niagara_active_50ms_interval");
+
+        be.parent_hidden = true;
+        rt.StepNiagaraGroundTraces(0.05);
+        Check(rt.HasActiveNiagaraGroundTraces() && rt.MinGroundTraceIntervalMs() == 250u,
+              "audit_reg_hidden_niagara_drops_to_4hz_250ms");
+
+        be.parent_hidden = false;
+        rt.StepNiagaraGroundTraces(0.25);
+        Check(rt.HasActiveNiagaraGroundTraces() && rt.MinGroundTraceIntervalMs() == 50u,
+              "audit_reg_unhidden_niagara_restores_50ms");
+
+        be.child_alive = false;
+        rt.StepNiagaraGroundTraces(0.05);
+        Check(!rt.HasActiveNiagaraGroundTraces(), "audit_reg_dead_niagara_pruned_cleanly");
+    }
+
+    // 4) SpfUiOrchestrator::PruneDeadWidgets must call DestroyUserWidget on GC'd widgets to evict bridge bindings!
+    {
+        struct PruneMockUmg : IUeUmgBackend {
+            std::unordered_set<UeWidgetHandle> alive;
+            std::vector<UeWidgetHandle> destroyed;
+            UeWidgetHandle next_h = 0xD100;
+            UeWidgetHandle CreateUserWidget(const std::string&) override {
+                const UeWidgetHandle h = next_h++;
+                alive.insert(h);
+                return h;
+            }
+            bool IsWidgetAlive(UeWidgetHandle w) const override { return alive.count(w) > 0; }
+            void DestroyUserWidget(UeWidgetHandle w) override {
+                destroyed.push_back(w);
+                alive.erase(w);
+            }
+            void MountViewportWidget(UeWidgetHandle, int, UiInputMode) override {}
+            void UnmountViewportWidget(UeWidgetHandle) override {}
+            void SetWidgetVisible(UeWidgetHandle, bool) override {}
+            bool SetCursorAndInputMode(UiInputMode) override { return true; }
+            void CallShellSetVisible(UeWidgetHandle, bool) override {}
+            void CallShellRefreshMods(UeWidgetHandle, const std::vector<ShellModTabInfo>&, const std::string&) override {}
+            void CallShellMountTabContent(UeWidgetHandle, const std::string&, UeWidgetHandle) override {}
+            void CallShellSyncStandardModView(UeWidgetHandle, const ShellStandardModSnapshot&) override {}
+            void CallWidgetOnInit(UeWidgetHandle, const std::string&) override {}
+            void CallWidgetOnParamChanged(UeWidgetHandle, const std::string&, double) override {}
+            void CallWidgetOnStateSync(UeWidgetHandle, const std::vector<std::string>&, const std::vector<double>&) override {}
+            void CallWidgetOnEntityCounts(UeWidgetHandle, const EntityCountSummary&) override {}
+            void CallWidgetOnThemeChanged(UeWidgetHandle, bool, float) override {}
+            bool BindChildControl(UeWidgetHandle, const std::string&) override { return true; }
+            void SyncChildControl(UeWidgetHandle, const std::string&, double, const std::string&) override {}
+        };
+        IniDocument doc;
+        ModProgram prog;
+        Check(ParseIniFile("examples\\SPF_Shell_ModHub\\mod.ini", doc) &&
+                  CompileModProgramFromIni(doc, "examples\\SPF_Shell_ModHub", prog),
+              "audit_reg_prune_widget_compile");
+        SpfStateStore st;
+        std::vector<ModProgram> progs;
+        progs.push_back(std::move(prog));
+        st.PublishGeneration(std::move(progs));
+
+        PruneMockUmg umg;
+        SpfUiOrchestrator orch;
+        orch.SetUmgBackend(&umg);
+        GlobalConfig cfg = GlobalConfig::Defaults();
+        ExprEvalContext env;
+        orch.OnGenerationPublished(st, cfg, {}, env);
+        Check(umg.alive.size() == 1u, "audit_reg_shell_widget_created");
+        const UeWidgetHandle spawned = umg.alive.empty() ? 0 : *umg.alive.begin();
+        // Simulate UE GC killing the widget externally
+        umg.alive.clear();
+        const size_t pruned = orch.PruneDeadWidgets();
+        Check(pruned == 1u && !umg.destroyed.empty() && umg.destroyed.back() == spawned,
+              "audit_reg_prune_dead_widgets_notifies_bridge_destroy");
+    }
+
+    // 5) Ue54ReflectionReader::MakeFName LRU eviction retains hot FNames across 10,000 cold insertions!
+    {
+        Ue54ReflectionReader refl;
+        Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+        // Tiny empty FNamePool (CurrentBlock=0, CurrentByteCursor=0) so cache misses return IsNone() immediately!
+        std::vector<uint8_t> dummy_gnames(0x40, 0);
+        Ue54SymbolTable syms{};
+        syms.gnames = dummy_gnames.data();
+        refl.Configure(prof, syms);
+
+        refl.RememberFName("HotOpacityParam", UeFName{4242, 0});
+        refl.RememberFName("HotMorphTarget", UeFName{4243, 0});
+        for (int i = 0; i < 9500; ++i) {
+            if ((i & 255) == 0) {
+                // Keep touching hot FNames as happens every frame in real gameplay
+                Check(refl.MakeFName("HotOpacityParam").comparison_index == 4242,
+                      "audit_reg_fname_lru_hot_stays_valid_mid_churn");
+                Check(refl.MakeFName("HotMorphTarget").comparison_index == 4243,
+                      "audit_reg_fname_lru_hot2_stays_valid_mid_churn");
+            }
+            refl.RememberFName("ColdNpcBone_" + std::to_string(i), UeFName{10000 + i, 0});
+        }
+        // After 9,500 cold insertions (> 8,192 cap eviction!), hot FNames MUST still be retained in O(1)!
+        Check(refl.MakeFName("HotOpacityParam").comparison_index == 4242 &&
+              refl.MakeFName("HotMorphTarget").comparison_index == 4243,
+              "audit_reg_fname_lru_retains_hot_entries_past_8192_cap");
+    }
+
+    // 6) BuildExternalModTranslationIndex (O(M+F)) + zero-alloc external UI pack TranslateUiText
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path tmp_root = fs::temp_directory_path(ec) / "spf_audit_i18n_idx_test";
+        fs::remove_all(tmp_root, ec);
+        fs::create_directories(tmp_root / "i18n", ec);
+        {
+            std::ofstream f(tmp_root / "i18n" / "ui.es.ini", std::ios::binary);
+            f << "[Language]\ncode=es\nname=Español\nshort=ES\nfallback=en\n[UI]\nCharacters=Personajes\n";
+        }
+        {
+            std::ofstream f(tmp_root / "i18n" / "IndexedMod.ja.ini", std::ios::binary);
+            f << "[Mod]\nname=テスト衣装\n";
+        }
+        ReloadExternalI18nExtensions(tmp_root.u8string());
+        const auto ext = GetExternalI18nSnapshot();
+        Check(ext != nullptr &&
+                  std::string(TranslateUiText("es", "角色", "Characters", ext.get())) == "Personajes",
+              "audit_reg_external_ui_pack_transparent_lookup_ok");
+
+        const ExternalModI18nIndex idx = BuildExternalModTranslationIndex(tmp_root.u8string());
+        ModProgram mp;
+        mp.mod_id = "IndexedMod";
+        mp.display_name = "Test Outfit";
+        const size_t applied = ApplyExternalModTranslations(mp, tmp_root.u8string(), &idx);
+        const std::string* ja_nm = mp.display_name_i18n.Find("ja");
+        Check(applied == 1u && ja_nm != nullptr && *ja_nm == "テスト衣装",
+              "audit_reg_preindexed_external_mod_translations_ok");
+
+        ReloadExternalI18nExtensions("");
+        fs::remove_all(tmp_root, ec);
+    }
+}
+
+void TestRound2FullAuditRegressions() {
+    // 1) Cyclic .utoc directory & file linked lists must terminate cleanly without hang/OOM
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path tmp_utoc = fs::temp_directory_path(ec) / "spf_r2_cyclic_test.utoc";
+        fs::remove(tmp_utoc, ec);
+
+        auto append_u32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+            const size_t p = buf.size();
+            buf.resize(p + 4);
+            std::memcpy(buf.data() + p, &v, 4);
+        };
+        auto append_fstr = [&](std::vector<uint8_t>& buf, const std::string& s) {
+            append_u32(buf, static_cast<uint32_t>(s.size() + 1));
+            buf.insert(buf.end(), s.begin(), s.end());
+            buf.push_back(0);
+        };
+
+        std::vector<uint8_t> dir_idx;
+        append_fstr(dir_idx, "../../../SilverPalace/Content/");
+        // 2 dirs: dir 0 -> child 1; dir 1 -> self-loop first_child=1 & next_sibling=0!
+        append_u32(dir_idx, 2u);
+        // Dir 0: name=None, first_child=1, next_sibling=None, first_file=0
+        append_u32(dir_idx, 0xFFFFFFFFu); append_u32(dir_idx, 1u); append_u32(dir_idx, 0xFFFFFFFFu); append_u32(dir_idx, 0u);
+        // Dir 1: name=0 ("Meshes"), first_child=1 (self-cycle!), next_sibling=0 (cycle!), first_file=0 (file cycle!)
+        append_u32(dir_idx, 0u); append_u32(dir_idx, 1u); append_u32(dir_idx, 0u); append_u32(dir_idx, 0u);
+        // 1 file: name=1 ("SK_CycleTest.uasset"), next_file=0 (self-cycle!), user_data=0
+        append_u32(dir_idx, 1u);
+        append_u32(dir_idx, 1u); append_u32(dir_idx, 0u); append_u32(dir_idx, 0u);
+        // 2 strings
+        append_u32(dir_idx, 2u);
+        append_fstr(dir_idx, "Meshes");
+        append_fstr(dir_idx, "SK_CycleTest.uasset");
+
+        std::vector<uint8_t> utoc(144u, 0u);
+        static constexpr char kMagic[16] = {'-', '=', '=', '-', '-', '=', '=', '-', '-', '=', '=', '-', '-', '=', '=', '-'};
+        std::memcpy(utoc.data(), kMagic, 16);
+        utoc[16] = 3; // version 3
+        const uint32_t hdr_sz = 144u;
+        const uint32_t blk_sz = 12u;
+        const uint32_t comp_blk_sz = 65536u;
+        const uint32_t dir_sz = static_cast<uint32_t>(dir_idx.size());
+        std::memcpy(utoc.data() + 20, &hdr_sz, 4);
+        std::memcpy(utoc.data() + 32, &blk_sz, 4);
+        std::memcpy(utoc.data() + 44, &comp_blk_sz, 4);
+        std::memcpy(utoc.data() + 48, &dir_sz, 4);
+        utoc.insert(utoc.end(), dir_idx.begin(), dir_idx.end());
+        {
+            std::ofstream ofs(tmp_utoc, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(utoc.data()), static_cast<std::streamsize>(utoc.size()));
+        }
+
+        DiscoveredPakArchiveInfo info;
+        const bool ok = InspectIoStoreUtocArchive(tmp_utoc.u8string(), "", "CycleTest", info);
+        Check(ok && info.skeletal_mesh_paths.size() == 1u &&
+                  info.skeletal_mesh_paths[0].find("SK_CycleTest") != std::string::npos,
+              "r2_cyclic_utoc_terminates_cleanly_and_extracts_mesh");
+        fs::remove(tmp_utoc, ec);
+    }
+
+    // 2) SyncChannel + Rule mutual recursion terminates cleanly without stack overflow
+    {
+        const std::string ini_a =
+            "[Mod]\nformat=1\nid=SyncLoopA\nname=SyncLoopA\nsync=loopchan\n[TargetBody]\nmeshes=/Game/SK_A\n"
+            "[ParameterX]\nvariable=$x\ntype=int\ndefault=0\nmin=0\nmax=10\n"
+            "[RulePingA]\non=parameter.changed($x)\ndo=$x = ($x + 1) % 3\n";
+        const std::string ini_b =
+            "[Mod]\nformat=1\nid=SyncLoopB\nname=SyncLoopB\nsync=loopchan\n[TargetBody]\nmeshes=/Game/SK_B\n"
+            "[ParameterX]\nvariable=$x\ntype=int\ndefault=0\nmin=0\nmax=10\n"
+            "[RulePingB]\non=parameter.changed($x)\ndo=$x = ($x + 1) % 3\n";
+        IniDocument da, db;
+        ModProgram pa, pb;
+        Check(ParseIniText(ini_a, "SyncLoopA", da) && CompileModProgramFromIni(da, "", pa) &&
+                  ParseIniText(ini_b, "SyncLoopB", db) && CompileModProgramFromIni(db, "", pb),
+              "r2_sync_loop_compile_ok");
+        SpfStateStore st;
+        std::vector<ModProgram> progs;
+        progs.push_back(std::move(pa));
+        progs.push_back(std::move(pb));
+        st.PublishGeneration(std::move(progs));
+        ExprEvalContext env;
+        std::vector<RuntimeCommand> cmds;
+        const bool changed = st.SetParameterValue("SyncLoopA", 0, 1.0, EventSource::Panel, env, cmds);
+        Check(changed, "r2_sync_channel_rule_recursion_bounded_no_stack_overflow");
+    }
+
+    // 3) Out-of-range state.<N> (e.g., state.100000000 / state.2147483647) rejected cleanly
+    {
+        const std::string bad_ini =
+            "[Mod]\nformat=1\nid=HugeState\nname=HugeState\n[TargetBody]\nmeshes=/Game/SK_H\n"
+            "[ToggleGroupTop]\nsections=0,1,2\nstate.0.hide=0\nstate.100000000.hide=1\nstate.2147483647.hide=2\n";
+        IniDocument doc;
+        ModProgram prog;
+        Check(ParseIniText(bad_ini, "HugeState", doc), "r2_huge_state_parse_ok");
+        (void)CompileModProgramFromIni(doc, "", prog);
+        bool saw_state_cap_diag = false;
+        for (const auto& d : prog.diagnostics) {
+            if (d.message.find("state.") != std::string::npos || d.message.find("63") != std::string::npos) {
+                saw_state_cap_diag = true;
+                break;
+            }
+        }
+        const bool bounded_states = prog.toggle_groups.empty() || prog.toggle_groups[0].states.size() <= 64u;
+        Check(saw_state_cap_diag && bounded_states, "r2_huge_state_index_rejected_no_oom");
+    }
+
+    // 4) External UI pack format-string mismatch + trailing '%' rejection + Trad->Simp & nullptr auto-translate
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path tmp_root = fs::temp_directory_path(ec) / "spf_r2_i18n_safety";
+        fs::remove_all(tmp_root, ec);
+        fs::create_directories(tmp_root / "i18n", ec);
+        {
+            std::ofstream f(tmp_root / "i18n" / "ui.xx.ini", std::ios::binary);
+            f << "[Language]\ncode=xx\nname=TestXX\nshort=XX\nfallback=en\n"
+              << "[UI]\n"
+              << "Loaded %zu mods=Bad %s %n\n"
+              << "Opacity 100%%=Broken 50%\n"
+              << "Settings=Ajustes\n";
+        }
+        ReloadExternalI18nExtensions(tmp_root.u8string());
+        const auto ext = GetExternalI18nSnapshot();
+        Check(ext != nullptr &&
+                  std::string(TranslateUiText("xx", "设置", "Settings", ext.get())) == "Ajustes",
+              "r2_i18n_valid_external_ui_entry_loaded");
+        // Mismatched printf specifier (%zu vs %s %n) and dangling trailing '%' MUST be rejected!
+        Check(std::string(TranslateUiText("xx", "已加载 %zu 个模组", "Loaded %zu mods", ext.get())) == "Loaded %zu mods",
+              "r2_i18n_mismatched_printf_specifier_rejected");
+        Check(std::string(TranslateUiText("xx", "透明度 100%%", "Opacity 100%%", ext.get())) == "Opacity 100%%",
+              "r2_i18n_trailing_percent_rejected_without_oob");
+        ReloadExternalI18nExtensions("");
+        fs::remove_all(tmp_root, ec);
+
+        // ResolveLocalizedModText with out_was_auto_translated == nullptr AND Trad -> Simp Chinese
+        const std::string trad_cloak = "\xE6\x8A\xAB\xE9\xA2\xA8"; // "披風" (Traditional Chinese in glossary)
+        const std::string simp_zh = ResolveLocalizedModText(trad_cloak, nullptr, "zh", true, nullptr, nullptr);
+        Check(simp_zh == "\xE6\x8A\xAB\xE9\xA3\x8E", // "披风"
+              "r2_i18n_trad_to_simp_and_null_out_flag_supported");
+        const std::string zh_coat = "\xE5\xA4\x96\xE5\xA5\x97"; // "外套"
+        const std::string auto_en = ResolveLocalizedModText(zh_coat, nullptr, "en", true, nullptr, nullptr);
+        Check(auto_en == "Coat" || auto_en == "Jacket" || auto_en != zh_coat,
+              "r2_i18n_auto_translate_works_when_out_flag_is_null");
+    }
+
+    // 5) MakeFName("Tint_01") must NOT alias "Tint_1", and INT32_MAX suffix must NOT overflow
+    {
+        Ue54ReflectionReader refl;
+        Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+        std::vector<uint8_t> dummy_gnames(0x40, 0);
+        Ue54SymbolTable syms{};
+        syms.gnames = dummy_gnames.data();
+        refl.Configure(prof, syms);
+
+        refl.RememberFName("Tint", UeFName{500, 0});
+        const UeFName fn_1 = refl.MakeFName("Tint_1");
+        const UeFName fn_01 = refl.MakeFName("Tint_01");
+        const UeFName fn_max = refl.MakeFName("Tint_2147483647");
+        Check(fn_1.comparison_index == 500 && fn_1.number == 2 &&
+                  fn_01.IsNone() && fn_max.IsNone(),
+              "r2_make_fname_rejects_leading_zero_and_int32_max_overflow");
+    }
+
+    // 6) ResyncAllComponents(cutscene_only=true) preserves CDO unlocked physics &
+    //    AllBoundPointersRequireCursor honors Global [Interact*] on unbound LogicMod
+    {
+        struct CutsceneResyncBackend : public PerfMockBackend {
+            int restore_cdo_calls = 0;
+            void RestoreUnlockedExcludedPhysicsBones() override { ++restore_cdo_calls; }
+        };
+        const std::string hero_ini =
+            "[Mod]\nformat=1\nid=DummyHero\nname=DummyHero\n[TargetBody]\nmeshes=/Game/Hero/SK_Other\n";
+        const std::string logic_ini =
+            "[Mod]\nformat=1\nid=GlobalInteractMod\nname=GlobalInteractMod\ntype=logic\n"
+            "[ParameterPull]\nvariable=$pull\ntype=float\ndefault=0\nmin=0\nmax=1\n"
+            "[InteractChestPull]\nscope=global\nbone=spine_03\nrequire_cursor=false\n";
+        IniDocument hdoc, doc;
+        ModProgram hprog, prog;
+        Check(ParseIniText(hero_ini, "DummyHero", hdoc) && CompileModProgramFromIni(hdoc, "", hprog) &&
+                  ParseIniText(logic_ini, "GlobalInteractMod", doc) && CompileModProgramFromIni(doc, "", prog),
+              "r2_global_interact_compile_ok");
+        SpfStateStore st;
+        std::vector<ModProgram> progs;
+        progs.push_back(std::move(hprog));
+        progs.push_back(std::move(prog));
+        st.PublishGeneration(std::move(progs));
+
+        CutsceneResyncBackend be;
+        SpfUeRuntime rt;
+        rt.SetBackend(&be);
+        ExprEvalContext env;
+        // Bind DummyHero to a live scene component (GlobalInteractMod remains unbound!)
+        Check(rt.OnComponentMeshBound(0x44440000ULL, "/Game/Hero/SK_Other", "SK_Other",
+                                      EntitySource::World, false, false, st, env),
+              "r2_dummy_hero_bound_for_global_interact");
+        Check(!rt.AllBoundPointersRequireCursor(st),
+              "r2_all_bound_pointers_require_cursor_honors_global_interact_mod");
+
+        rt.ResyncAllComponents(st, env, /*cutscene_only=*/true);
+        Check(be.restore_cdo_calls == 0,
+              "r2_resync_cutscene_only_does_not_wipe_cdo_unlocked_physics");
+    }
+
+    // 7) SpfUiOrchestrator::OnMapTransition respawns after TickDynamicVisibility pruned dead widgets
+    //    AND SetCursorAndInputMode returning false retries instead of caching stale effective_input_mode_!
+    {
+        struct RetryUmg : public IUeUmgBackend {
+            UeWidgetHandle next = 100;
+            std::unordered_set<UeWidgetHandle> alive;
+            int create_calls = 0;
+            bool pc_ready = false;
+            int set_input_calls = 0;
+            UiInputMode last_applied = UiInputMode::None;
+
+            UeWidgetHandle CreateUserWidget(const std::string&) override {
+                ++create_calls;
+                const auto h = ++next;
+                alive.insert(h);
+                return h;
+            }
+            bool IsWidgetAlive(UeWidgetHandle w) const override { return alive.count(w) > 0; }
+            void DestroyUserWidget(UeWidgetHandle w) override { alive.erase(w); }
+            void MountViewportWidget(UeWidgetHandle, int, UiInputMode) override {}
+            void UnmountViewportWidget(UeWidgetHandle) override {}
+            void SetWidgetVisible(UeWidgetHandle, bool) override {}
+            bool SetCursorAndInputMode(UiInputMode m) override {
+                ++set_input_calls;
+                if (!pc_ready) return false;
+                last_applied = m;
+                return true;
+            }
+            void CallShellSetVisible(UeWidgetHandle, bool) override {}
+            void CallShellRefreshMods(UeWidgetHandle, const std::vector<ShellModTabInfo>&, const std::string&) override {}
+            void CallShellMountTabContent(UeWidgetHandle, const std::string&, UeWidgetHandle) override {}
+            void CallShellSyncStandardModView(UeWidgetHandle, const ShellStandardModSnapshot&) override {}
+            void CallWidgetOnInit(UeWidgetHandle, const std::string&) override {}
+            void CallWidgetOnParamChanged(UeWidgetHandle, const std::string&, double) override {}
+            void CallWidgetOnStateSync(UeWidgetHandle, const std::vector<std::string>&, const std::vector<double>&) override {}
+            void CallWidgetOnEntityCounts(UeWidgetHandle, const EntityCountSummary&) override {}
+            void CallWidgetOnThemeChanged(UeWidgetHandle, bool, float) override {}
+            bool BindChildControl(UeWidgetHandle, const std::string&) override { return true; }
+            void SyncChildControl(UeWidgetHandle, const std::string&, double, const std::string&) override {}
+        };
+        IniDocument doc;
+        ModProgram prog;
+        Check(ParseIniFile("examples\\SPF_Shell_ModHub\\mod.ini", doc) &&
+                  CompileModProgramFromIni(doc, "examples\\SPF_Shell_ModHub", prog),
+              "r2_umg_map_transition_compile");
+        SpfStateStore st;
+        std::vector<ModProgram> progs;
+        progs.push_back(std::move(prog));
+        st.PublishGeneration(std::move(progs));
+
+        RetryUmg umg;
+        SpfUiOrchestrator orch;
+        orch.SetUmgBackend(&umg);
+        GlobalConfig cfg = GlobalConfig::Defaults();
+        ExprEvalContext env;
+        orch.OnGenerationPublished(st, cfg, {}, env);
+        Check(umg.create_calls == 1, "r2_umg_initial_shell_created");
+
+        // Open shell while PlayerController is temporarily null -> SetCursorAndInputMode returns false
+        orch.ToggleShellOpen(st, {}, env);
+        const int calls_when_null = umg.set_input_calls;
+        Check(calls_when_null >= 1 && umg.last_applied == UiInputMode::None,
+              "r2_umg_input_mode_does_not_cache_failed_apply");
+        // Now PC becomes available -> TickDynamicVisibility retries and succeeds!
+        umg.pc_ready = true;
+        orch.TickDynamicVisibility(st, env);
+        Check(umg.set_input_calls > calls_when_null && umg.last_applied != UiInputMode::None,
+              "r2_umg_input_mode_retries_and_applies_when_pc_ready");
+
+        // Simulate UE GC killing widget BEFORE OnMapTransition: TickDynamicVisibility prunes it first,
+        // and OnMapTransition MUST STILL recreate the shell!
+        umg.alive.clear();
+        orch.TickDynamicVisibility(st, env);
+        Check(umg.alive.empty(), "r2_umg_dead_widget_pruned_before_map_transition");
+        orch.OnMapTransition(st, cfg, {}, env);
+        Check(umg.create_calls == 2 && umg.alive.size() == 1u,
+              "r2_umg_on_map_transition_respawns_after_prior_prune");
+    }
+
+    // 8) PinMaterialRootLocked / UnpinMaterialRootLocked across lazy 0 -> N SerialNumber promotion
+    //    AND Niagara LRU eviction protecting live null-MID Scheme 1 clones + newly inserted 33rd template!
+    {
+        struct alignas(16) MiniObj {
+            uint8_t bytes[0x120]{};
+        };
+        struct MiniItem {
+            void* object = nullptr;
+            int32_t flags = 0;
+            int32_t cluster = 0;
+            int32_t serial = 0;
+            uint64_t pad = 0;
+        };
+        struct MiniGObjects {
+            void* chunks_ptr = nullptr;
+            void* prealloc = nullptr;
+            int32_t max_elems = 256;
+            int32_t num_elems = 0;
+            int32_t max_chunks = 1;
+            int32_t num_chunks = 1;
+        };
+
+        Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+        prof.fuobject_item_size = sizeof(MiniItem);
+        prof.fuobject_item_object = 0;
+        prof.fuobject_item_flags = 8;
+        prof.fuobject_item_serial = 16;
+        prof.gobjects_objects_ptr = 0;
+        prof.gobjects_num_elements = 20;
+        prof.gobjects_num_chunks = 28;
+        prof.gobjects_chunk_size = 65536;
+
+        std::vector<MiniItem> items(256);
+        void* chunk_table[1] = {items.data()};
+        MiniGObjects gobjects{};
+        gobjects.chunks_ptr = chunk_table;
+
+        auto make_fn = [](int32_t id) { return UeFName{id, 0}; };
+        std::unordered_map<int32_t, std::string> id_to_name;
+        std::unordered_map<std::string, int32_t> name_to_id;
+        int32_t next_fn_id = 1;
+        auto intern = [&](const std::string& s) -> UeFName {
+            const std::string low = ToLowerAscii(s);
+            auto it = name_to_id.find(low);
+            if (it != name_to_id.end()) return make_fn(it->second);
+            const int32_t id = next_fn_id++;
+            name_to_id[low] = id;
+            id_to_name[id] = s;
+            return make_fn(id);
+        };
+
+        struct CustomNameCtx {
+            std::unordered_map<int32_t, std::string>* id_to_name = nullptr;
+            std::unordered_map<std::string, int32_t>* name_to_id = nullptr;
+        } nctx{&id_to_name, &name_to_id};
+
+        auto reg_obj = [&](MiniObj& o, void* cls, void* outer, const std::string& nm) {
+            const int32_t idx = gobjects.num_elems++;
+            void* vt = &gobjects;
+            std::memcpy(o.bytes + prof.uobj_vtable, &vt, sizeof(void*));
+            std::memcpy(o.bytes + prof.uobj_internal_index, &idx, sizeof(int32_t));
+            std::memcpy(o.bytes + prof.uobj_class, &cls, sizeof(void*));
+            const UeFName fn = intern(nm);
+            std::memcpy(o.bytes + prof.uobj_name, &fn, sizeof(UeFName));
+            std::memcpy(o.bytes + prof.uobj_outer, &outer, sizeof(void*));
+            items[static_cast<size_t>(idx)].object = o.bytes;
+            items[static_cast<size_t>(idx)].flags = 0;
+            items[static_cast<size_t>(idx)].serial = 0; // Starts at 0 (UE lazy serial!)
+            return idx;
+        };
+
+        struct alignas(16) MiniField { uint8_t b[0x80]{}; };
+        MiniObj fcls_int{}, fcls_ptr{}, fcls_name{}, fcls_flt{};
+        auto init_fcls = [&](MiniObj& fc, const std::string& nm) {
+            const UeFName fn = intern(nm);
+            std::memcpy(fc.bytes, &fn, sizeof(UeFName));
+        };
+        init_fcls(fcls_int, "IntProperty");
+        init_fcls(fcls_ptr, "ObjectProperty");
+        init_fcls(fcls_name, "NameProperty");
+        init_fcls(fcls_flt, "FloatProperty");
+
+        std::vector<std::unique_ptr<MiniField>> fields;
+        auto mk_prop = [&](void* fcls, const std::string& nm, uint32_t off, int32_t esz, uint64_t pflags, void* next) -> void* {
+            auto f = std::make_unique<MiniField>();
+            const UeFName fn = intern(nm);
+            std::memcpy(f->b + prof.ffield_class, &fcls, sizeof(void*));
+            std::memcpy(f->b + prof.ffield_next, &next, sizeof(void*));
+            std::memcpy(f->b + prof.ffield_name, &fn, sizeof(UeFName));
+            std::memcpy(f->b + prof.fprop_element_size, &esz, sizeof(int32_t));
+            std::memcpy(f->b + prof.fprop_flags, &pflags, sizeof(uint64_t));
+            std::memcpy(f->b + prof.fprop_offset_internal, &off, sizeof(uint32_t));
+            void* ptr = f->b;
+            fields.push_back(std::move(f));
+            return ptr;
+        };
+
+        MiniObj cls_cls{}, cls_sk{}, cls_mic{}, cls_mat{};
+        reg_obj(cls_cls, cls_cls.bytes, nullptr, "Class");
+        reg_obj(cls_sk, cls_cls.bytes, nullptr, "SkeletalMeshComponent");
+        reg_obj(cls_mic, cls_cls.bytes, nullptr, "MaterialInstanceConstant");
+        reg_obj(cls_mat, cls_cls.bytes, nullptr, "MaterialInstanceDynamic");
+
+        MiniObj fn_get_mat{}, fn_set_mat{}, fn_cdmi{}, fn_set_scalar{};
+        auto wire_fn = [&](MiniObj& fn_obj, void* owner_cls, const std::string& nm, void* props, uint16_t psz, void* next_fn) {
+            reg_obj(fn_obj, cls_cls.bytes, owner_cls, nm);
+            std::memcpy(fn_obj.bytes + prof.ustruct_child_properties, &props, sizeof(void*));
+            std::memcpy(fn_obj.bytes + prof.ufunc_parms_size, &psz, sizeof(uint16_t));
+            std::memcpy(fn_obj.bytes + 0x28, &next_fn, sizeof(void*));
+        };
+        void* p_gm_ret = mk_prop(fcls_ptr.bytes, "ReturnValue", 8, 8, 0x480ULL, nullptr);
+        void* p_gm_idx = mk_prop(fcls_int.bytes, "ElementIndex", 0, 4, 0x80ULL, p_gm_ret);
+        wire_fn(fn_get_mat, cls_sk.bytes, "GetMaterial", p_gm_idx, 16, nullptr);
+
+        void* p_sm_mat = mk_prop(fcls_ptr.bytes, "Material", 8, 8, 0x80ULL, nullptr);
+        void* p_sm_idx = mk_prop(fcls_int.bytes, "ElementIndex", 0, 4, 0x80ULL, p_sm_mat);
+        wire_fn(fn_set_mat, cls_sk.bytes, "SetMaterial", p_sm_idx, 16, fn_get_mat.bytes);
+
+        void* p_cd_ret = mk_prop(fcls_ptr.bytes, "ReturnValue", 16, 8, 0x480ULL, nullptr);
+        void* p_cd_src = mk_prop(fcls_ptr.bytes, "SourceMaterial", 8, 8, 0x80ULL, p_cd_ret);
+        void* p_cd_idx = mk_prop(fcls_int.bytes, "ElementIndex", 0, 4, 0x80ULL, p_cd_src);
+        wire_fn(fn_cdmi, cls_sk.bytes, "CreateDynamicMaterialInstance", p_cd_idx, 24, fn_set_mat.bytes);
+        void* sk_children = fn_cdmi.bytes;
+        std::memcpy(cls_sk.bytes + prof.ustruct_children, &sk_children, sizeof(void*));
+
+        void* p_ss_val = mk_prop(fcls_flt.bytes, "Value", 8, 4, 0x80ULL, nullptr);
+        void* p_ss_nm = mk_prop(fcls_name.bytes, "ParameterName", 0, 8, 0x80ULL, p_ss_val);
+        wire_fn(fn_set_scalar, cls_mat.bytes, "SetScalarParameterValue", p_ss_nm, 16, nullptr);
+        void* mat_children = fn_set_scalar.bytes;
+        std::memcpy(cls_mat.bytes + prof.ustruct_children, &mat_children, sizeof(void*));
+
+        MiniObj comp_obj{}, orig_mat_obj{}, mid_obj{};
+        reg_obj(comp_obj, cls_sk.bytes, nullptr, "BodyComp");
+        const int32_t orig_mat_idx = reg_obj(orig_mat_obj, cls_mic.bytes, nullptr, "MI_HeroOrig");
+        reg_obj(mid_obj, cls_mat.bytes, comp_obj.bytes, "MID_Hero0");
+
+        static void* g_r2_cur_mat = nullptr;
+        static void* g_r2_mid = nullptr;
+        g_r2_cur_mat = orig_mat_obj.bytes;
+        g_r2_mid = mid_obj.bytes;
+
+        Ue54SymbolTable syms{};
+        syms.gobjects = &gobjects;
+        syms.custom_name_ctx = &nctx;
+        syms.custom_name_to_string = [](UeFName fn, void* ctx) -> std::string {
+            auto* c = static_cast<CustomNameCtx*>(ctx);
+            auto it = c->id_to_name->find(fn.comparison_index);
+            return it == c->id_to_name->end() ? std::string{} : it->second;
+        };
+        syms.custom_find_name = [](std::string_view sv, void* ctx) -> UeFName {
+            auto* c = static_cast<CustomNameCtx*>(ctx);
+            auto it = c->name_to_id->find(ToLowerAscii(sv));
+            return it == c->name_to_id->end() ? UeFName{} : UeFName{it->second, 0};
+        };
+        syms.process_event = [](void*, void* ufunc, void* params) {
+            if (!ufunc || !params) return;
+            UeFName fn{};
+            std::memcpy(&fn, static_cast<const uint8_t*>(ufunc) + Ue54OffsetsProfile::Defaults().uobj_name, sizeof(fn));
+            // Dispatch by parameter layout
+            if (g_r2_cur_mat && fn.comparison_index != 0) {
+                // Check function name via global pointers
+            }
+            // Write return pointer for GetMaterial (offset 8) and CreateDynamicMaterialInstance (offset 16)
+            std::memcpy(static_cast<uint8_t*>(params) + 8, &g_r2_cur_mat, sizeof(void*));
+            std::memcpy(static_cast<uint8_t*>(params) + 16, &g_r2_mid, sizeof(void*));
+        };
+        // Use exact function-pointer dispatch inside process_event so SetMaterial doesn't corrupt params!
+        static void* g_fn_get_mat = nullptr;
+        static void* g_fn_set_mat = nullptr;
+        static void* g_fn_cdmi = nullptr;
+        g_fn_get_mat = fn_get_mat.bytes;
+        g_fn_set_mat = fn_set_mat.bytes;
+        g_fn_cdmi = fn_cdmi.bytes;
+        syms.process_event = [](void*, void* ufunc, void* params) {
+            if (ufunc == g_fn_get_mat && params) {
+                std::memcpy(static_cast<uint8_t*>(params) + 8, &g_r2_cur_mat, sizeof(void*));
+            } else if (ufunc == g_fn_cdmi && params) {
+                g_r2_cur_mat = g_r2_mid;
+                std::memcpy(static_cast<uint8_t*>(params) + 16, &g_r2_mid, sizeof(void*));
+            } else if (ufunc == g_fn_set_mat && params) {
+                void* m = nullptr;
+                std::memcpy(&m, static_cast<const uint8_t*>(params) + 8, sizeof(void*));
+                g_r2_cur_mat = m;
+            }
+        };
+
+        SpfUe54LiveBridge bridge;
+        bridge.Configure(prof, syms);
+        const UeComponentHandle ch = reinterpret_cast<UeComponentHandle>(comp_obj.bytes);
+        bridge.RegisterTrackedComponent(ch);
+        (void)intern("Opacity");
+
+        // Pin occurs while orig_mat's FUObjectItem::SerialNumber == 0
+        bridge.SetMaterialScalarParam(ch, 0, "Opacity", 0.5f);
+        const bool pinned_before =
+            (static_cast<uint32_t>(items[static_cast<size_t>(orig_mat_idx)].flags) &
+             Ue54OffsetsProfile::kInternalRootSetFlag) != 0u;
+        Check(pinned_before, "r2_pin_root_set_applied_with_zero_serial");
+
+        // Now simulate UE lazily allocating SerialNumber = 777 on orig_mat!
+        items[static_cast<size_t>(orig_mat_idx)].serial = 777;
+        // Second pin (on same material from slot 1) promotes serial 0 -> 777 without dropping ref_count!
+        g_r2_cur_mat = orig_mat_obj.bytes;
+        bridge.SetMaterialScalarParam(ch, 1, "Opacity", 0.5f);
+
+        // Restore slot 0 (ref_count 2 -> 1: MUST stay pinned!)
+        bridge.RestoreMaterialSlot(ch, 0);
+        const bool still_pinned =
+            (static_cast<uint32_t>(items[static_cast<size_t>(orig_mat_idx)].flags) &
+             Ue54OffsetsProfile::kInternalRootSetFlag) != 0u;
+        Check(still_pinned, "r2_pin_root_set_refcount_preserved_across_0_to_N_serial_promotion");
+
+        // Restore slot 1 (ref_count 1 -> 0: MUST cleanly unpin RootSet!)
+        bridge.RestoreMaterialSlot(ch, 1);
+        const bool unpinned_after =
+            (static_cast<uint32_t>(items[static_cast<size_t>(orig_mat_idx)].flags) &
+             Ue54OffsetsProfile::kInternalRootSetFlag) == 0u;
+        Check(unpinned_after, "r2_unpin_root_set_clears_flag_after_0_to_N_serial_promotion");
+    }
+
+    // 9) Niagara LRU eviction protects live null-MID Scheme 1 clone (#0) AND newly inserted 33rd template (#32)
+    {
+        struct alignas(16) NgObj { uint8_t b[0x120]{}; };
+        struct NgItem {
+            void* object = nullptr;
+            int32_t flags = 0;
+            int32_t cluster = 0;
+            int32_t serial = 1;
+            uint64_t pad = 0;
+        };
+        struct NgGObjects {
+            void* chunks_ptr = nullptr;
+            void* prealloc = nullptr;
+            int32_t max_elems = 512;
+            int32_t num_elems = 0;
+            int32_t max_chunks = 1;
+            int32_t num_chunks = 1;
+        };
+        Ue54OffsetsProfile prof = Ue54OffsetsProfile::Defaults();
+        prof.fuobject_item_size = sizeof(NgItem);
+        prof.fuobject_item_object = 0;
+        prof.fuobject_item_flags = 8;
+        prof.fuobject_item_serial = 16;
+        prof.gobjects_objects_ptr = 0;
+        prof.gobjects_num_elements = 20;
+        prof.gobjects_num_chunks = 28;
+        prof.gobjects_chunk_size = 65536;
+
+        std::vector<NgItem> items(512);
+        void* chunk_table[1] = {items.data()};
+        NgGObjects gobjects{};
+        gobjects.chunks_ptr = chunk_table;
+
+        std::unordered_map<int32_t, std::string> id_to_name;
+        std::unordered_map<std::string, int32_t> name_to_id;
+        int32_t next_fn_id = 1;
+        auto intern = [&](const std::string& s) -> UeFName {
+            const std::string low = ToLowerAscii(s);
+            auto it = name_to_id.find(low);
+            if (it != name_to_id.end()) return UeFName{it->second, 0};
+            const int32_t id = next_fn_id++;
+            name_to_id[low] = id;
+            id_to_name[id] = s;
+            return UeFName{id, 0};
+        };
+        struct NgNameCtx {
+            std::unordered_map<int32_t, std::string>* id_to_name;
+            std::unordered_map<std::string, int32_t>* name_to_id;
+        } nctx{&id_to_name, &name_to_id};
+
+        std::vector<std::unique_ptr<NgObj>> pool;
+        auto reg_new = [&](void* cls, void* outer, const std::string& nm) -> std::pair<void*, int32_t> {
+            auto o = std::make_unique<NgObj>();
+            const int32_t idx = gobjects.num_elems++;
+            void* vt = &gobjects;
+            std::memcpy(o->b + prof.uobj_vtable, &vt, sizeof(void*));
+            std::memcpy(o->b + prof.uobj_internal_index, &idx, sizeof(int32_t));
+            std::memcpy(o->b + prof.uobj_class, &cls, sizeof(void*));
+            const UeFName fn = intern(nm);
+            std::memcpy(o->b + prof.uobj_name, &fn, sizeof(UeFName));
+            std::memcpy(o->b + prof.uobj_outer, &outer, sizeof(void*));
+            items[static_cast<size_t>(idx)].object = o->b;
+            items[static_cast<size_t>(idx)].flags = 0;
+            items[static_cast<size_t>(idx)].serial = idx + 1;
+            void* ptr = o->b;
+            pool.push_back(std::move(o));
+            return {ptr, idx};
+        };
+
+        auto [cls_cls, _c0] = reg_new(nullptr, nullptr, "Class");
+        std::memcpy(static_cast<uint8_t*>(cls_cls) + prof.uobj_class, &cls_cls, sizeof(void*));
+        auto [cls_pkg, _c1] = reg_new(cls_cls, nullptr, "Package");
+        auto [cls_ns, _c2] = reg_new(cls_cls, nullptr, "NiagaraSystem");
+        auto [cls_nc, _c3] = reg_new(cls_cls, nullptr, "NiagaraComponent");
+        auto [cls_actor, _c4] = reg_new(cls_cls, nullptr, "Actor");
+        auto [cls_sk, _c5] = reg_new(cls_cls, nullptr, "SkeletalMeshComponent");
+        (void)_c0; (void)_c1; (void)_c2; (void)_c3; (void)_c4; (void)_c5;
+
+        struct alignas(16) NgField { uint8_t b[0x80]{}; };
+        NgObj fcls_ptr{}, fcls_bool{};
+        {
+            const UeFName fn1 = intern("ObjectProperty");
+            const UeFName fn2 = intern("BoolProperty");
+            std::memcpy(fcls_ptr.b, &fn1, sizeof(UeFName));
+            std::memcpy(fcls_bool.b, &fn2, sizeof(UeFName));
+        }
+        std::vector<std::unique_ptr<NgField>> fields;
+        auto mk_p = [&](void* fcls, const std::string& nm, uint32_t off, int32_t esz, uint64_t pflags, void* next) -> void* {
+            auto f = std::make_unique<NgField>();
+            const UeFName fn = intern(nm);
+            std::memcpy(f->b + prof.ffield_class, &fcls, sizeof(void*));
+            std::memcpy(f->b + prof.ffield_next, &next, sizeof(void*));
+            std::memcpy(f->b + prof.ffield_name, &fn, sizeof(UeFName));
+            std::memcpy(f->b + prof.fprop_element_size, &esz, sizeof(int32_t));
+            std::memcpy(f->b + prof.fprop_flags, &pflags, sizeof(uint64_t));
+            std::memcpy(f->b + prof.fprop_offset_internal, &off, sizeof(uint32_t));
+            void* p = f->b;
+            fields.push_back(std::move(f));
+            return p;
+        };
+
+        auto wire_f = [&](void* owner_cls, const std::string& nm, void* props, uint16_t psz, void* next_fn) -> void* {
+            auto [fn_obj, _i] = reg_new(cls_cls, owner_cls, nm);
+            (void)_i;
+            std::memcpy(static_cast<uint8_t*>(fn_obj) + prof.ustruct_child_properties, &props, sizeof(void*));
+            std::memcpy(static_cast<uint8_t*>(fn_obj) + prof.ufunc_parms_size, &psz, sizeof(uint16_t));
+            std::memcpy(static_cast<uint8_t*>(fn_obj) + 0x28, &next_fn, sizeof(void*));
+            return fn_obj;
+        };
+        void* fn_get_owner = wire_f(cls_sk, "GetOwner", mk_p(fcls_ptr.b, "ReturnValue", 0, 8, 0x480ULL, nullptr), 8, nullptr);
+        std::memcpy(static_cast<uint8_t*>(cls_sk) + prof.ustruct_children, &fn_get_owner, sizeof(void*));
+
+        void* p_ac_ret = mk_p(fcls_ptr.b, "ReturnValue", 8, 8, 0x480ULL, nullptr);
+        void* p_ac_cls = mk_p(fcls_ptr.b, "Class", 0, 8, 0x80ULL, p_ac_ret);
+        void* fn_add_comp = wire_f(cls_actor, "AddComponentByClass", p_ac_cls, 16, nullptr);
+        std::memcpy(static_cast<uint8_t*>(cls_actor) + prof.ustruct_children, &fn_add_comp, sizeof(void*));
+
+        void* p_sa_asset = mk_p(fcls_ptr.b, "InAsset", 0, 8, 0x80ULL, nullptr);
+        void* fn_set_asset = wire_f(cls_nc, "SetAsset", p_sa_asset, 8, nullptr);
+        void* fn_attach = wire_f(cls_nc, "K2_AttachToComponent", mk_p(fcls_ptr.b, "Parent", 0, 8, 0x80ULL, nullptr), 8, fn_set_asset);
+        void* fn_destroy = wire_f(cls_nc, "K2_DestroyComponent", mk_p(fcls_ptr.b, "Object", 0, 8, 0x80ULL, nullptr), 8, fn_attach);
+        std::memcpy(static_cast<uint8_t*>(cls_nc) + prof.ustruct_children, &fn_destroy, sizeof(void*));
+
+        auto [actor_obj, _ia] = reg_new(cls_actor, nullptr, "HeroActor");
+        auto [parent_obj, _ip] = reg_new(cls_sk, actor_obj, "BodyComp");
+        auto [orig_pkg, _iop] = reg_new(cls_pkg, nullptr, "/Game/VFX/NS_Leaves");
+        auto [orig_sys, _ios] = reg_new(cls_ns, orig_pkg, "NS_Leaves");
+        (void)_ia; (void)_ip; (void)_iop; (void)_ios;
+
+        struct NgHarness {
+            std::function<std::pair<void*, int32_t>(void*, void*, const std::string&)> reg_fn;
+            void* cls_pkg = nullptr;
+            void* cls_ns = nullptr;
+            void* cls_nc = nullptr;
+            void* actor_obj = nullptr;
+            void* fn_get_owner = nullptr;
+            void* fn_add_comp = nullptr;
+            std::vector<int32_t> cloned_sys_indices;
+            int clone_seq = 0;
+        } harness;
+        harness.reg_fn = reg_new;
+        harness.cls_pkg = cls_pkg;
+        harness.cls_ns = cls_ns;
+        harness.cls_nc = cls_nc;
+        harness.actor_obj = actor_obj;
+        harness.fn_get_owner = fn_get_owner;
+        harness.fn_add_comp = fn_add_comp;
+
+        static NgHarness* g_ng_h = nullptr;
+        g_ng_h = &harness;
+
+        Ue54SymbolTable syms{};
+        syms.gobjects = &gobjects;
+        syms.custom_name_ctx = &nctx;
+        syms.custom_name_to_string = [](UeFName fn, void* ctx) -> std::string {
+            auto* c = static_cast<NgNameCtx*>(ctx);
+            auto it = c->id_to_name->find(fn.comparison_index);
+            return it == c->id_to_name->end() ? std::string{} : it->second;
+        };
+        syms.custom_find_name = [](std::string_view sv, void* ctx) -> UeFName {
+            auto* c = static_cast<NgNameCtx*>(ctx);
+            auto it = c->name_to_id->find(ToLowerAscii(sv));
+            return it == c->name_to_id->end() ? UeFName{} : UeFName{it->second, 0};
+        };
+        syms.create_package = [](const wchar_t*) -> void* {
+            auto [p, _i] = g_ng_h->reg_fn(g_ng_h->cls_pkg, nullptr, "ClonePkg_" + std::to_string(++g_ng_h->clone_seq));
+            (void)_i;
+            return p;
+        };
+        syms.load_package = [](void* in_outer, const wchar_t*, uint32_t, void*, const void*) -> void* {
+            auto [s, idx] = g_ng_h->reg_fn(g_ng_h->cls_ns, in_outer, "NS_Leaves");
+            (void)s;
+            g_ng_h->cloned_sys_indices.push_back(idx);
+            return in_outer;
+        };
+        syms.process_event = [](void*, void* ufunc, void* params) {
+            if (!params) return;
+            if (ufunc == g_ng_h->fn_get_owner) {
+                std::memcpy(params, &g_ng_h->actor_obj, sizeof(void*));
+            } else if (ufunc == g_ng_h->fn_add_comp) {
+                auto [nc, _i] = g_ng_h->reg_fn(g_ng_h->cls_nc, g_ng_h->actor_obj, "NC_" + std::to_string(g_ng_h->clone_seq));
+                (void)_i;
+                std::memcpy(static_cast<uint8_t*>(params) + 8, &nc, sizeof(void*));
+            }
+        };
+
+        SpfUe54LiveBridge bridge;
+        bridge.Configure(prof, syms);
+        const UeComponentHandle parent_h = reinterpret_cast<UeComponentHandle>(parent_obj);
+        bridge.RegisterTrackedComponent(parent_h);
+
+        // Spawn 33 distinct null-MID Scheme 1 clones (only clear_effect_type=true, NO material override!).
+        // Keep component #0 alive; destroy components #1..#31 so #1 is the oldest idle victim; keep #32!
+        UeComponentHandle comp0 = 0;
+        for (int k = 0; k < 33; ++k) {
+            AttachmentDecl decl;
+            decl.id = "Clone_" + std::to_string(k);
+            decl.niagara_path = "/Game/VFX/NS_Leaves";
+            decl.niagara_override.clone = true;
+            decl.niagara_override.clear_effect_type = true;
+            decl.niagara_override.emitter_index = k; // Unique cache key per clone, null MID!
+            const UeComponentHandle nc = bridge.SpawnAndAttachNiagaraEx(parent_h, "ModLru", decl);
+            if (k == 0) {
+                comp0 = nc;
+            } else if (k < 32) {
+                bridge.DestroyNiagara(nc);
+            }
+        }
+        Check(comp0 != 0 && harness.cloned_sys_indices.size() == 33u,
+              "r2_niagara_lru_spawned_33_null_mid_clones");
+        const auto is_root_pinned = [&](int32_t idx) {
+            return (static_cast<uint32_t>(items[static_cast<size_t>(idx)].flags) &
+                    Ue54OffsetsProfile::kInternalRootSetFlag) != 0u;
+        };
+        Check(is_root_pinned(harness.cloned_sys_indices[0]),
+              "r2_niagara_lru_protects_live_null_mid_clone_0");
+        Check(!is_root_pinned(harness.cloned_sys_indices[1]),
+              "r2_niagara_lru_evicts_oldest_idle_clone_1");
+        Check(is_root_pinned(harness.cloned_sys_indices[32]),
+              "r2_niagara_lru_protects_newly_inserted_33rd_clone");
+        bridge.ClearNiagaraTemplateCache(false);
+        g_ng_h = nullptr;
+    }
+
+    // 10) DecodeSetSkeletalMeshSlot resolves UE 5.4 SetSkeletalMesh via forwarding thunk without blind s_idx-1 guess
+    {
+        Ue54ReflectionReader refl;
+        constexpr uint32_t kSetSkinned = 351u;
+        constexpr uint32_t kSetSkeletal = 350u;
+        // Fake x64 machine code:
+        //   USkinnedMeshComponent::SetSkeletalMesh = mov rax, [rcx]; jmp qword ptr [rax + 351*8] (0x0AF8)
+        static const uint8_t kThunkForwardingTo351[] = {
+            0x48, 0x8B, 0x01,                               // mov rax, [rcx]
+            0xFF, 0xA0, 0xF8, 0x0A, 0x00, 0x00,             // jmp qword ptr [rax + 0xAF8]
+            0xC3                                            // ret
+        };
+        static const uint8_t kUnrelatedFn[] = {
+            0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xC4, 0x28, 0xC3
+        };
+        static const uint8_t kOtherDerivedFn[] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x8B, 0x5C, 0x24, 0x08, 0xC3
+        };
+        void* vt_skinned[400]{};
+        void* vt_skeletal[400]{};
+        vt_skinned[kSetSkinned] = const_cast<uint8_t*>(kUnrelatedFn);
+        vt_skeletal[kSetSkinned] = const_cast<uint8_t*>(kOtherDerivedFn);
+        vt_skinned[kSetSkeletal] = const_cast<uint8_t*>(kThunkForwardingTo351);
+        vt_skeletal[kSetSkeletal] = const_cast<uint8_t*>(kOtherDerivedFn);
+        auto ok_read = [](const void* p, size_t) { return p != nullptr; };
+        auto valid_slot = [&](uint32_t idx) {
+            return idx < 400u && vt_skinned[idx] && vt_skeletal[idx] && vt_skinned[idx] != vt_skeletal[idx];
+        };
+
+        const uint32_t found = ue54_hooks_internal::DecodeSetSkeletalMeshSlot(
+            refl, nullptr, vt_skinned, vt_skeletal, kSetSkinned, valid_slot, ok_read);
+        Check(found == kSetSkeletal, "r2_decode_set_skeletal_mesh_via_verified_forwarding_thunk");
+
+        // Replace slot 350 with unrelated code (non-forwarding) -> MUST NOT blindly guess s_idx - 1!
+        vt_skinned[kSetSkeletal] = const_cast<uint8_t*>(kUnrelatedFn);
+        const uint32_t rejected = ue54_hooks_internal::DecodeSetSkeletalMeshSlot(
+            refl, nullptr, vt_skinned, vt_skeletal, kSetSkinned, valid_slot, ok_read);
+        Check(rejected == UINT32_MAX, "r2_decode_set_skeletal_mesh_rejects_blind_s_idx_minus_1");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2134,6 +3182,8 @@ int main() {
     TestStartupDiscoveryZeroColdTextAndZeroMapScanGuardrails();
     TestMultiScenarioPerfRegressions();
     TestI18nMultiLanguageHotPathPerf();
+    TestLongSessionAndHeavyInteractionAuditRegressions();
+    TestRound2FullAuditRegressions();
 
     std::printf("[SPF Phase 1+2 Perf & Regression Tests] PASS=%d  FAIL=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

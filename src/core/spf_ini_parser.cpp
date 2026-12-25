@@ -5,11 +5,13 @@
 #include "core/spf_types.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <locale>
 #include <sstream>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -233,6 +235,7 @@ bool ParseIniText(std::string_view text, std::string_view source_path, IniDocume
     int line_no = 0;
     size_t pos = 0;
     IniEntry* active_multiline = nullptr;
+    size_t active_multiline_indent = 0;
 
     while (pos <= text.size()) {
         size_t eol = text.find('\n', pos);
@@ -241,14 +244,32 @@ bool ParseIniText(std::string_view text, std::string_view source_path, IniDocume
         if (!raw_line.empty() && raw_line.back() == '\r') raw_line.remove_suffix(1);
         ++line_no;
 
-        const bool indented = !raw_line.empty() && (raw_line[0] == ' ' || raw_line[0] == '\t');
+        size_t line_indent = 0;
+        while (line_indent < raw_line.size() && (raw_line[line_indent] == ' ' || raw_line[line_indent] == '\t')) {
+            ++line_indent;
+        }
+        const bool indented = line_indent > 0;
         const std::string trimmed = TrimCopy(raw_line);
+        std::string trimmed_no_comment = trimmed;
+        if (!trimmed_no_comment.empty() && trimmed_no_comment[0] == '[') {
+            bool in_q = false;
+            for (size_t i = 0; i < trimmed_no_comment.size(); ++i) {
+                if (trimmed_no_comment[i] == '"') in_q = !in_q;
+                else if (!in_q && trimmed_no_comment[i] == ';') {
+                    trimmed_no_comment = TrimCopy(std::string_view(trimmed_no_comment).substr(0, i));
+                    break;
+                }
+            }
+        }
 
         if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#') {
             // Blank or comment line does not break active multiline unless followed by non-indented line
-        } else if (trimmed.front() == '[' && trimmed.back() == ']') {
+        } else if (trimmed_no_comment.size() >= 2 &&
+                   trimmed_no_comment.front() == '[' && trimmed_no_comment.back() == ']') {
             active_multiline = nullptr;
-            std::string sec_name = TrimCopy(std::string_view(trimmed).substr(1, trimmed.size() - 2));
+            active_multiline_indent = 0;
+            std::string sec_name = TrimCopy(
+                std::string_view(trimmed_no_comment).substr(1, trimmed_no_comment.size() - 2));
             if (sec_name.empty()) {
                 out_doc.diagnostics.push_back({line_no, "", "Empty section header []"});
             } else {
@@ -257,7 +278,7 @@ bool ParseIniText(std::string_view text, std::string_view source_path, IniDocume
                 out_doc.sections.push_back({line_no, std::move(sec_name), {}, {}});
                 out_doc.section_index.emplace(low_sec, sec_idx);
             }
-        } else if (indented && active_multiline != nullptr) {
+        } else if (indented && active_multiline != nullptr && line_indent > active_multiline_indent) {
             // Strip inline ';' comments outside quotes for multiline code/mesh lists
             std::string clean = trimmed;
             bool in_quote = false;
@@ -273,6 +294,7 @@ bool ParseIniText(std::string_view text, std::string_view source_path, IniDocume
             }
         } else {
             active_multiline = nullptr;
+            active_multiline_indent = 0;
             if (out_doc.sections.empty()) {
                 out_doc.diagnostics.push_back({line_no, "", "Entry found outside any [Section]"});
             } else {
@@ -303,6 +325,7 @@ bool ParseIniText(std::string_view text, std::string_view source_path, IniDocume
                     sec.key_index.emplace(low_k, eidx);
                     if (sec.entries.back().value.empty()) {
                         active_multiline = &sec.entries.back();
+                        active_multiline_indent = line_indent;
                     }
                 }
             }
@@ -323,7 +346,15 @@ bool WriteTextFileAtomic(const std::string& utf8_path, std::string_view content,
     }
     std::filesystem::path target;
     std::filesystem::path tmp;
-    if (!Utf8ToPathSafe(utf8_path, target) || !Utf8ToPathSafe(utf8_path + ".tmp", tmp)) {
+    static std::atomic<uint64_t> s_tmp_seq{0};
+    const uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+#ifdef _WIN32
+    const std::string tmp_suffix = "." + std::to_string(GetCurrentProcessId()) + "." +
+                                   std::to_string(GetCurrentThreadId()) + "." + std::to_string(seq) + ".tmp";
+#else
+    const std::string tmp_suffix = "." + std::to_string(seq) + ".tmp";
+#endif
+    if (!Utf8ToPathSafe(utf8_path, target) || !Utf8ToPathSafe(utf8_path + tmp_suffix, tmp)) {
         if (out_error) *out_error = "Invalid UTF-8 output path";
         return false;
     }
@@ -424,9 +455,12 @@ GlobalConfig GlobalConfig::Defaults() {
 bool LoadGlobalConfig(const std::string& ini_path, GlobalConfig& out_cfg, std::string* out_error) {
     out_cfg = GlobalConfig::Defaults();
     IniDocument doc;
-    if (!ParseIniFile(ini_path, doc)) {
+    const bool clean_parse = ParseIniFile(ini_path, doc);
+    if (!clean_parse) {
         if (out_error && !doc.diagnostics.empty()) *out_error = doc.diagnostics.front().message;
-        return false;
+        // Only fail outright when the file could not be read or contained zero valid sections;
+        // a stray syntax error on one line must NOT discard all remaining user settings!
+        if (doc.sections.empty()) return false;
     }
     if (const auto* s = doc.FindSection("Hotkeys")) {
         if (const auto* e = s->FindFirst("toggle_panel")) out_cfg.toggle_panel_key = ParseKeyBinding(e->value);
@@ -476,6 +510,7 @@ bool LoadGlobalConfig(const std::string& ini_path, GlobalConfig& out_cfg, std::s
 
 bool SaveGlobalConfig(const std::string& ini_path, const GlobalConfig& cfg, std::string* out_error) {
     std::ostringstream ofs;
+    ofs.imbue(std::locale::classic());
     ofs << "; SPF (Silver Palace Framework) Global Settings\n\n";
     ofs << "[Hotkeys]\n";
     ofs << "toggle_panel=" << cfg.toggle_panel_key.display_name << "\n";
@@ -822,9 +857,11 @@ bool LoadGameProfileWithUserOverlay(
 namespace {
 
 std::string FormatIniFloatCompact(float v) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.3g", static_cast<double>(v));
-    return buf;
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss.precision(3);
+    oss << static_cast<double>(std::isfinite(v) ? v : 0.0f);
+    return oss.str();
 }
 
 std::string JoinIntSlots(const std::vector<int>& slots) {
@@ -1247,7 +1284,8 @@ bool LoadCustomMeshProfileFromIni(const std::string& ini_path, CustomMeshProfile
                 if (StartsWithIgnoreCase(e.key, "state.")) {
                     const size_t dot2 = e.key.find('.', 6);
                     int si = -1;
-                    if (dot2 != std::string::npos && TryParseInt(std::string_view(e.key).substr(6, dot2 - 6), si) && si >= 0) {
+                    if (dot2 != std::string::npos && TryParseInt(std::string_view(e.key).substr(6, dot2 - 6), si) &&
+                        si >= 0 && si < 64) {
                         max_si = std::max(max_si, si);
                     }
                 }

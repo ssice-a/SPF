@@ -94,6 +94,7 @@ struct LiveMeshListEntry {
 };
 
 struct LiveMaterialInspectorSnapshot {
+    uint64_t inspect_seq = 0; // Bumped on full refresh / restore / preset apply so UI scratch caches reset cleanly
     std::vector<LiveMeshListEntry> meshes;
     UeComponentHandle inspected_component = 0;
     std::string inspected_asset_path;
@@ -234,7 +235,13 @@ public:
     }
 
     bool CaptureShortcut(uint32_t vk, uint8_t modifiers);
-    void CancelShortcutCapture() { shortcut_capture_.Cancel(); }
+    void CancelShortcutCapture() {
+        shortcut_capture_.Cancel();
+        capture_target_ = ShortcutCaptureTarget::None;
+    }
+    bool IsRebindModalOpen() const {
+        return shortcut_capture_.Listening() || capture_target_ != ShortcutCaptureTarget::None;
+    }
     void SetActiveNavTab(SpfNavTab tab) {
         if (tab == SpfNavTab::MaterialEditor) {
             nav_tab_ = SpfNavTab::CharacterMods;
@@ -511,6 +518,7 @@ private:
     bool dragging_opacity_slider_ = false;
     bool prev_dragging_opacity_slider_ = false;
     bool prev_dragging_scale_slider_ = false;
+    float pending_ui_scale_ = 0.0f;
     uint64_t last_optimistic_gen_ = 0;
     std::unordered_map<std::string, OptimisticSliderValue> optimistic_params_;
     std::unordered_map<uint64_t, OptimisticSliderValue> optimistic_slot_opacities_;
@@ -539,6 +547,7 @@ private:
     int live_mat_slot_filter_ = 0;            // 0 = all slots, 1 = modified/hidden, 2 = checked for group
     float live_mat_batch_opacity_ = 1.0f;
     UeComponentHandle live_mat_batch_comp_ = 0;
+    uint64_t live_mat_batch_inspect_seq_ = 0;
     std::unordered_map<int, bool> live_mat_slot_expanded_;
     std::unordered_map<int, bool> live_mat_slot_translucent_;
     std::unordered_map<int, bool> live_mat_slot_selected_;
@@ -558,8 +567,15 @@ private:
     bool only_live_chars_ = false;
     bool show_rules_details_ = false;
     bool show_third_party_import_ = false;
+    bool prev_pak_scanned_ = false;
+    size_t prev_pak_count_ = 0;
+    std::string prev_pak_status_;
     bool show_perf_diagnostics_ = false;
     std::unordered_map<std::string, bool> import_unlock_ppabp_;
+    uint64_t cached_conflicts_rev_ = UINT64_MAX;
+    uint64_t cached_conflicts_gen_ = UINT64_MAX;
+    std::vector<KeyConflictInfo> cached_conflicts_;
+    std::unordered_map<std::string, std::string> cached_conflict_by_key_;
     char mod_search_buf_[128] = {};
     ModHubThemePalette palette_;
 

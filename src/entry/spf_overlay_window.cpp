@@ -144,6 +144,8 @@ struct OverlayWindowImpl {
     std::atomic<HWND>& game_hwnd_ref;
     std::atomic<HWND>& published_hwnd_ref;
     std::atomic<bool>& published_visible_ref;
+    std::shared_ptr<std::atomic<bool>> fast_visible_atom;
+    std::atomic<bool>& active_gen_ref;
     std::atomic<bool>& stop_requested_ref;
     std::atomic<uint64_t>& rendered_frames_ref;
     std::atomic<uint32_t>& last_corner_alpha_ref;
@@ -176,12 +178,16 @@ struct OverlayWindowImpl {
     UINT surface_h = 0;
     uint64_t last_generation = 0;
     bool in_size_move = false;
+    bool resize_timer_active = false;
+    bool in_render_frame = false;
 
     OverlayWindowImpl(
         SpfRuntimeHost& h,
         std::atomic<HWND>& g_hwnd,
         std::atomic<HWND>& p_hwnd,
         std::atomic<bool>& p_vis,
+        std::shared_ptr<std::atomic<bool>> fast_vis,
+        std::atomic<bool>& active_gen,
         std::atomic<bool>& stop_req,
         std::atomic<uint64_t>& frames,
         std::atomic<uint32_t>& c_alpha,
@@ -190,6 +196,8 @@ struct OverlayWindowImpl {
           game_hwnd_ref(g_hwnd),
           published_hwnd_ref(p_hwnd),
           published_visible_ref(p_vis),
+          fast_visible_atom(std::move(fast_vis)),
+          active_gen_ref(active_gen),
           stop_requested_ref(stop_req),
           rendered_frames_ref(frames),
           last_corner_alpha_ref(c_alpha),
@@ -259,16 +267,77 @@ struct OverlayWindowImpl {
         }
     }
 
+    static void ClampRectToNearestMonitor(int& x, int& y, UINT& w, UINT& h) {
+        POINT probe{x + static_cast<int>(w) / 2, y + 40};
+        HMONITOR mon = MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        RECT work{};
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            work = mi.rcWork;
+        } else {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        }
+        const int work_w = std::max<int>(kMinClientWidth, work.right - work.left);
+        const int work_h = std::max<int>(kMinClientHeight, work.bottom - work.top);
+        if (static_cast<int>(w) > work_w) w = static_cast<UINT>(work_w);
+        if (static_cast<int>(h) > work_h) h = static_cast<UINT>(work_h);
+        if (x + 120 > work.right || x + static_cast<int>(w) - 120 < work.left) {
+            x = work.left + (work_w - static_cast<int>(w)) / 2;
+        }
+        if (y < work.top - 20 || y + 80 > work.bottom) {
+            y = work.top + (work_h - static_cast<int>(h)) / 2;
+        }
+    }
+
+    void EnsureWindowOnScreen() {
+        if (!hwnd) return;
+        RECT rc{};
+        if (!GetWindowRect(hwnd, &rc)) return;
+        int x = rc.left;
+        int y = rc.top;
+        UINT w = static_cast<UINT>(std::max<LONG>(kMinClientWidth, rc.right - rc.left));
+        UINT h = static_cast<UINT>(std::max<LONG>(kMinClientHeight, rc.bottom - rc.top));
+        const int ox = x, oy = y;
+        const UINT ow = w, oh = h;
+        ClampRectToNearestMonitor(x, y, w, h);
+        if (x != ox || y != oy || w != ow || h != oh) {
+            width = w;
+            height = h;
+            SetWindowPos(hwnd, nullptr, x, y, static_cast<int>(w), static_cast<int>(h),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    void SyncTopmostWithForeground() {
+        if (!hwnd || !shown) return;
+        HWND game = game_hwnd_ref.load(std::memory_order_acquire);
+        HWND fg = GetForegroundWindow();
+        const bool is_game_or_overlay =
+            (fg == hwnd) ||
+            (game != nullptr && fg != nullptr && (fg == game || GetAncestor(fg, GA_ROOT) == game));
+        const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const bool cur_topmost = (ex & WS_EX_TOPMOST) != 0;
+        if (is_game_or_overlay && !cur_topmost) {
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else if (!is_game_or_overlay && cur_topmost) {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
     void SetVisible(bool vis) {
         if (shown == vis) return;
         shown = vis;
         if (!hwnd) return;
         if (vis) {
+            EnsureWindowOnScreen();
             ClipCursor(nullptr);
             HWND game = game_hwnd_ref.load(std::memory_order_acquire);
             HWND fg = GetForegroundWindow();
             const bool game_is_fg = (game != nullptr && fg != nullptr &&
                                      (fg == game || GetAncestor(fg, GA_ROOT) == game));
+            SetWindowPos(hwnd, game_is_fg ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             if (game_is_fg) {
                 ShowWindow(hwnd, SW_SHOW);
                 SetForegroundWindow(hwnd);
@@ -288,6 +357,9 @@ struct OverlayWindowImpl {
             }
         }
         published_visible_ref.store(vis, std::memory_order_release);
+        if (fast_visible_atom && active_gen_ref.load(std::memory_order_acquire)) {
+            fast_visible_atom->store(vis, std::memory_order_release);
+        }
     }
 
     bool EnsureRenderSurface() {
@@ -433,19 +505,7 @@ struct OverlayWindowImpl {
             height = static_cast<UINT>(std::clamp(mem.height, kMinClientHeight, 2160));
             init_x = mem.pos_x;
             init_y = mem.pos_y;
-            POINT probe{init_x + static_cast<int>(width) / 2, init_y + 40};
-            HMONITOR mon = MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST);
-            MONITORINFO mi{};
-            mi.cbSize = sizeof(mi);
-            if (mon && GetMonitorInfoW(mon, &mi)) {
-                const RECT& w = mi.rcWork;
-                if (init_x + 120 > w.right || init_x + static_cast<int>(width) - 120 < w.left) {
-                    init_x = w.left + ((w.right - w.left) - static_cast<int>(width)) / 2;
-                }
-                if (init_y < w.top - 20 || init_y + 80 > w.bottom) {
-                    init_y = w.top + ((w.bottom - w.top) - static_cast<int>(height)) / 2;
-                }
-            }
+            ClampRectToNearestMonitor(init_x, init_y, width, height);
         } else {
             RECT ref_rc{};
             HWND game = game_hwnd_ref.load(std::memory_order_acquire);
@@ -453,11 +513,13 @@ struct OverlayWindowImpl {
                 (ref_rc.right - ref_rc.left) > 300 && (ref_rc.bottom - ref_rc.top) > 300) {
                 init_x = ref_rc.left + ((ref_rc.right - ref_rc.left) - static_cast<int>(width)) / 2;
                 init_y = ref_rc.top + ((ref_rc.bottom - ref_rc.top) - static_cast<int>(height)) / 2;
+                ClampRectToNearestMonitor(init_x, init_y, width, height);
             } else {
                 RECT work{};
                 SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
                 init_x = work.left + ((work.right - work.left) - static_cast<int>(width)) / 2;
                 init_y = work.top + ((work.bottom - work.top) - static_cast<int>(height)) / 2;
+                ClampRectToNearestMonitor(init_x, init_y, width, height);
             }
         }
 
@@ -543,95 +605,122 @@ struct OverlayWindowImpl {
 
     bool RenderFrame(bool* out_loaded_icons = nullptr) {
         if (out_loaded_icons) *out_loaded_icons = false;
+        if (in_render_frame) return true; // Prevent re-entrant WM_TIMER/WM_EXITSIZEMOVE nested ImGui NewFrame!
         if (!hwnd || !dx11_ready || !gui) return false;
-        if (!EnsureRenderSurface()) return false;
+        bool want_drag = false;
+        bool want_resize = false;
+        {
+            in_render_frame = true;
+            struct ScopedRenderGuard {
+                bool& flag;
+                ~ScopedRenderGuard() noexcept { flag = false; }
+            } render_guard{in_render_frame};
+            try {
+                if (!EnsureRenderSurface()) return false;
 
-        ImGui::SetCurrentContext(gui);
+                ImGui::SetCurrentContext(gui);
 
-        // Refresh external icon textures on UI thread whenever mod generation advances (e.g. F10 reload).
-        const uint64_t cur_gen = host.Store().Generation();
-        if (cur_gen != last_generation) {
-            host.Resources().RefreshOnGeneration(cur_gen);
-            last_generation = cur_gen;
-        }
+                // Protect current-frame icon pointers & GPU SRVs from same-frame LRU eviction UAF.
+                host.Resources().BeginFrame();
 
-        ImGui_ImplDX11_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
+                // Refresh external icon textures on UI thread whenever mod generation advances (e.g. F10 reload).
+                const uint64_t cur_gen = host.Store().Generation();
+                if (cur_gen != last_generation) {
+                    host.Resources().RefreshOnGeneration(cur_gen);
+                    last_generation = cur_gen;
+                }
 
-        host.RenderStandalonePanelFrame();
-        if (!host.Panel().IsOpen()) {
-            ImGui::EndFrame();
-            host.SetPanelOpenFromUi(false);
-            return true;
-        }
+                ImGui_ImplDX11_NewFrame();
+                ImGui_ImplWin32_NewFrame();
+                ImGui::NewFrame();
 
-        const bool want_drag = host.Panel().ConsumeNativeDragRequest();
-        const bool want_resize = host.Panel().ConsumeNativeResizeRequest();
+                host.RenderStandalonePanelFrame();
+                if (!host.Panel().IsOpen()) {
+                    ImGui::EndFrame();
+                    host.SetPanelOpenFromUi(false);
+                    return true;
+                }
 
-        ImGui::Render();
+                want_drag = host.Panel().ConsumeNativeDragRequest();
+                want_resize = host.Panel().ConsumeNativeResizeRequest();
 
-        // Offscreen D3D11 render onto transparent BGRA8 texture (premultiplied alpha output!)
-        const float clear_rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        ID3D11RenderTargetView* rt_ptr = rtv.Get();
-        context->OMSetRenderTargets(1, &rt_ptr, nullptr);
-        D3D11_VIEWPORT vp{};
-        vp.Width = static_cast<float>(surface_w);
-        vp.Height = static_cast<float>(surface_h);
-        vp.MinDepth = 0.0f;
-        vp.MaxDepth = 1.0f;
-        context->RSSetViewports(1, &vp);
-        context->ClearRenderTargetView(rt_ptr, clear_rgba);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+                ImGui::Render();
 
-        // ImGui DX11 blends RGB with SRC_ALPHA and alpha with ONE on a transparent
-        // target. The resulting BGRA is already premultiplied for UpdateLayeredWindow.
-        context->OMSetRenderTargets(0, nullptr, nullptr);
-        context->CopyResource(staging_tex.Get(), rt_tex.Get());
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(context->Map(staging_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
-            return false;
-        }
+                // Offscreen D3D11 render onto transparent BGRA8 texture (premultiplied alpha output!)
+                const float clear_rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                ID3D11RenderTargetView* rt_ptr = rtv.Get();
+                context->OMSetRenderTargets(1, &rt_ptr, nullptr);
+                D3D11_VIEWPORT vp{};
+                vp.Width = static_cast<float>(surface_w);
+                vp.Height = static_cast<float>(surface_h);
+                vp.MinDepth = 0.0f;
+                vp.MaxDepth = 1.0f;
+                context->RSSetViewports(1, &vp);
+                context->ClearRenderTargetView(rt_ptr, clear_rgba);
+                ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
-        const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
-        const size_t row_bytes = static_cast<size_t>(surface_w) * 4u;
-        if (mapped.RowPitch == row_bytes) {
-            std::memcpy(dib_bits, src_base, row_bytes * surface_h);
-        } else {
-            for (size_t y = 0; y < surface_h; ++y) {
-                std::memcpy(dib_bits + y * row_bytes, src_base + y * mapped.RowPitch, row_bytes);
+                // ImGui DX11 blends RGB with SRC_ALPHA and alpha with ONE on a transparent
+                // target. The resulting BGRA is already premultiplied for UpdateLayeredWindow.
+                context->OMSetRenderTargets(0, nullptr, nullptr);
+                context->CopyResource(staging_tex.Get(), rt_tex.Get());
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (FAILED(context->Map(staging_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+                    return false;
+                }
+
+                const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
+                const size_t row_bytes = static_cast<size_t>(surface_w) * 4u;
+                if (mapped.RowPitch == row_bytes) {
+                    std::memcpy(dib_bits, src_base, row_bytes * surface_h);
+                } else {
+                    for (size_t y = 0; y < surface_h; ++y) {
+                        std::memcpy(dib_bits + y * row_bytes, src_base + y * mapped.RowPitch, row_bytes);
+                    }
+                }
+                context->Unmap(staging_tex.Get(), 0);
+
+                last_corner_alpha_ref.store(dib_bits[3], std::memory_order_release);
+                const size_t mid_off = (static_cast<size_t>(surface_h / 2) * surface_w + (surface_w / 2)) * 4u;
+                last_center_alpha_ref.store(dib_bits[mid_off + 3], std::memory_order_release);
+
+                // Present layered per-pixel alpha bitmap directly to DWM (zero SwapChain, zero flicker!)
+                POINT src_pt{0, 0};
+                SIZE win_sz{static_cast<LONG>(surface_w), static_cast<LONG>(surface_h)};
+                BLENDFUNCTION blend{};
+                blend.BlendOp = AC_SRC_OVER;
+                blend.BlendFlags = 0;
+                blend.SourceConstantAlpha = 255;
+                blend.AlphaFormat = AC_SRC_ALPHA;
+                if (!UpdateLayeredWindow(hwnd, nullptr, nullptr, &win_sz, mem_dc, &src_pt, 0, &blend, ULW_ALPHA)) return false;
+                presented = true;
+
+                rendered_frames_ref.fetch_add(1, std::memory_order_relaxed);
+
+                if (!shown && host.Panel().IsOpen()) SetVisible(true);
+
+                // Flush any newly requested visible icons COMPLETELY OFF runtime_mutex_ (zero GameThread lock contention!)
+                if (host.Resources().PendingLoadCount() > 0) {
+                    const size_t loaded = host.Resources().FlushPendingLoads(cur_gen);
+                    if (loaded > 0 && out_loaded_icons) {
+                        *out_loaded_icons = true;
+                    }
+                }
+            } catch (const std::exception& e) {
+                SpfLogger::Instance().Log(
+                    LogLevel::Warn, "UI",
+                    "Offscreen D3D11 RenderFrame caught exception (will self-heal after 3 strikes): %s",
+                    e.what());
+                return false;
+            } catch (...) {
+                SpfLogger::Instance().Log(
+                    LogLevel::Warn, "UI",
+                    "Offscreen D3D11 RenderFrame caught unknown exception (will self-heal after 3 strikes)");
+                return false;
             }
         }
-        context->Unmap(staging_tex.Get(), 0);
 
-        last_corner_alpha_ref.store(dib_bits[3], std::memory_order_release);
-        const size_t mid_off = (static_cast<size_t>(surface_h / 2) * surface_w + (surface_w / 2)) * 4u;
-        last_center_alpha_ref.store(dib_bits[mid_off + 3], std::memory_order_release);
-
-        // Present layered per-pixel alpha bitmap directly to DWM (zero SwapChain, zero flicker!)
-        POINT src_pt{0, 0};
-        SIZE win_sz{static_cast<LONG>(surface_w), static_cast<LONG>(surface_h)};
-        BLENDFUNCTION blend{};
-        blend.BlendOp = AC_SRC_OVER;
-        blend.BlendFlags = 0;
-        blend.SourceConstantAlpha = 255;
-        blend.AlphaFormat = AC_SRC_ALPHA;
-        if (!UpdateLayeredWindow(hwnd, nullptr, nullptr, &win_sz, mem_dc, &src_pt, 0, &blend, ULW_ALPHA)) return false;
-        presented = true;
-
-        rendered_frames_ref.fetch_add(1, std::memory_order_relaxed);
-
-        if (!shown && host.Panel().IsOpen()) SetVisible(true);
-
-        // Flush any newly requested visible icons COMPLETELY OFF runtime_mutex_ (zero GameThread lock contention!)
-        if (host.Resources().PendingLoadCount() > 0) {
-            const size_t loaded = host.Resources().FlushPendingLoads(cur_gen);
-            if (loaded > 0 && out_loaded_icons) {
-                *out_loaded_icons = true;
-            }
-        }
-
-        // Trigger native OS drag/resize loop cleanly AFTER the frame is presented!
+        // Trigger native OS drag/resize modal loop AFTER releasing in_render_frame so WM_TIMER
+        // live-resize redraws can execute cleanly inside the modal loop!
         if (want_drag && shown) {
             ReleaseCapture();
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
@@ -663,17 +752,32 @@ struct OverlayWindowImpl {
             }
             if (msg == WM_ENTERSIZEMOVE) {
                 self->in_size_move = true;
-                SetTimer(h, kResizeRedrawTimerId, 16, nullptr);
+                self->resize_timer_active = false;
                 return 0;
+            }
+            if (msg == WM_SIZING) {
+                // Only run 60Hz WARP redraw timer during actual RESIZE; pure window MOVE lets DWM slide
+                // the existing layered bitmap at 0% CPU!
+                if (!self->resize_timer_active) {
+                    SetTimer(h, kResizeRedrawTimerId, 16, nullptr);
+                    self->resize_timer_active = true;
+                }
+                return TRUE;
             }
             if (msg == WM_EXITSIZEMOVE) {
                 self->in_size_move = false;
-                KillTimer(h, kResizeRedrawTimerId);
+                const bool was_resizing = self->resize_timer_active;
+                if (self->resize_timer_active) {
+                    KillTimer(h, kResizeRedrawTimerId);
+                    self->resize_timer_active = false;
+                }
                 RECT rc{};
                 if (GetWindowRect(h, &rc)) {
                     self->host.NotifyPanelGeometryChanged(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
                 }
-                self->RenderFrame();
+                if (was_resizing || self->width != self->surface_w || self->height != self->surface_h) {
+                    self->RenderFrame();
+                }
                 return 0;
             }
             if (msg == WM_TIMER && wp == kResizeRedrawTimerId) {
@@ -681,13 +785,17 @@ struct OverlayWindowImpl {
                     SendMessageW(h, WM_CANCELMODE, 0, 0);
                     return 0;
                 }
-                if (self->dx11_ready && self->shown) {
+                if (self->dx11_ready && self->shown &&
+                    (self->width != self->surface_w || self->height != self->surface_h)) {
                     self->RenderFrame();
                 }
                 return 0;
             }
             if (msg == WM_DESTROY) {
-                KillTimer(h, kResizeRedrawTimerId);
+                if (self->resize_timer_active) {
+                    KillTimer(h, kResizeRedrawTimerId);
+                    self->resize_timer_active = false;
+                }
                 return 0;
             }
             if (msg == WM_CLOSE) {
@@ -708,7 +816,21 @@ struct OverlayWindowImpl {
                 }
                 return 0;
             }
+            if (msg == WM_DISPLAYCHANGE) {
+                self->EnsureWindowOnScreen();
+                return 0;
+            }
+            if (msg == WM_ACTIVATE || msg == WM_ACTIVATEAPP) {
+                self->SyncTopmostWithForeground();
+            }
             if (msg == WM_KILLFOCUS) self->host.Panel().CancelShortcutCapture();
+            if (msg == WM_XBUTTONDOWN) {
+                const WORD xb = GET_XBUTTON_WPARAM(wp);
+                const uint32_t vk = (xb == XBUTTON1) ? VK_XBUTTON1 : ((xb == XBUTTON2) ? VK_XBUTTON2 : 0u);
+                if (vk != 0 && self->host.Panel().CaptureShortcut(vk, QueryCurrentModifiers())) {
+                    return TRUE;
+                }
+            }
             if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
                 const bool is_repeat = ((lp & (1LL << 30)) != 0);
                 if (!is_repeat) {
@@ -721,17 +843,23 @@ struct OverlayWindowImpl {
                         want_text = ImGui::GetIO().WantTextInput;
                     }
                     const KeyBindingSpec cur{vk, mods, {}};
-                    const GlobalConfig cfg = self->host.GetConfigSnapshot();
-                    const bool is_toggle_key = SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.toggle_panel_key) ||
-                                               (cfg.force_asi_panel_key.IsBound() && cur == cfg.force_asi_panel_key);
+                    KeyBindingSpec toggle_k{}, force_asi_k{}, reload_k{}, pause_k{};
+                    // Uses leaf event_mutex_ (NEVER acquires GameThread runtime_mutex_ on WM_KEYDOWN!)
+                    self->host.GetFastGlobalKeysSnapshot(toggle_k, force_asi_k, reload_k, pause_k);
+                    const bool is_toggle_key = SpfInputRouter::OverlapsGlobalShortcut(cur, toggle_k) ||
+                                               (force_asi_k.IsBound() && cur == force_asi_k);
+                    if (!want_text && vk == VK_ESCAPE && self->host.Panel().IsRebindModalOpen()) {
+                        self->host.Panel().CancelShortcutCapture();
+                        return 0;
+                    }
                     if (is_toggle_key || (!want_text && vk == VK_ESCAPE)) {
                         self->host.SetPanelOpenFromUi(false);
                         self->SetVisible(false);
                         return 0;
                     }
                     if (!want_text &&
-                        (SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.reload_controls_key) ||
-                         SpfInputRouter::OverlapsGlobalShortcut(cur, cfg.toggle_global_pause_key))) {
+                        (SpfInputRouter::OverlapsGlobalShortcut(cur, reload_k) ||
+                         SpfInputRouter::OverlapsGlobalShortcut(cur, pause_k))) {
                         self->host.EnqueueRawKeyEvent(vk, true, mods, nullptr, true);
                         self->host.EnqueueRawKeyEvent(vk, false, mods, nullptr, true);
                         self->host.RequestGameThreadPump();
@@ -766,7 +894,10 @@ struct SpfOverlayWindow::SharedState {
     std::atomic<HWND> hwnd{nullptr};
     std::atomic<bool> running{false};
     std::atomic<bool> stop_requested{false};
+    std::atomic<bool> active_generation{true};
     std::atomic<bool> visible{false};
+    std::shared_ptr<std::atomic<bool>> visible_mirror;
+    std::shared_ptr<std::atomic<bool>> running_mirror;
     std::atomic<uint64_t> rendered_frames{0};
     std::atomic<uint32_t> last_corner_alpha{255};
     std::atomic<uint32_t> last_center_alpha{0};
@@ -779,7 +910,10 @@ struct SpfOverlayWindow::SharedState {
     }
 };
 
-SpfOverlayWindow::SpfOverlayWindow() : state_(std::make_shared<SharedState>()) {}
+SpfOverlayWindow::SpfOverlayWindow()
+    : state_(std::make_shared<SharedState>()),
+      visible_atom_(std::make_shared<std::atomic<bool>>(false)),
+      running_atom_(std::make_shared<std::atomic<bool>>(false)) {}
 
 SpfOverlayWindow::~SpfOverlayWindow() {
     Stop();
@@ -795,16 +929,14 @@ void SpfOverlayWindow::SetGameWindow(HWND game_hwnd) {
 }
 
 bool SpfOverlayWindow::IsRunning() const {
-    auto s = CopyState();
-    return s && s->running.load(std::memory_order_acquire);
+    return running_atom_->load(std::memory_order_acquire);
 }
 bool SpfOverlayWindow::IsWindowCreated() const {
     auto s = CopyState();
     return s && s->hwnd.load(std::memory_order_acquire) != nullptr;
 }
 bool SpfOverlayWindow::IsVisible() const {
-    auto s = CopyState();
-    return s && s->visible.load(std::memory_order_acquire);
+    return visible_atom_->load(std::memory_order_acquire);
 }
 uint64_t SpfOverlayWindow::RenderedFrames() const {
     auto s = CopyState();
@@ -837,7 +969,11 @@ bool SpfOverlayWindow::Start(SpfRuntimeHost* host, HWND game_hwnd) {
     if (!next_state->wake_event) {
         return false;
     }
+    next_state->visible_mirror = visible_atom_;
+    next_state->running_mirror = running_atom_;
     next_state->running.store(true, std::memory_order_release);
+    running_atom_->store(true, std::memory_order_release);
+    visible_atom_->store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         state_ = next_state;
@@ -849,6 +985,7 @@ bool SpfOverlayWindow::Start(SpfRuntimeHost* host, HWND game_hwnd) {
     if (!thread_) {
         delete thread_arg;
         next_state->running.store(false, std::memory_order_release);
+        running_atom_->store(false, std::memory_order_release);
         return false;
     }
     return true;
@@ -864,6 +1001,7 @@ void SpfOverlayWindow::Wake() {
 void SpfOverlayWindow::Stop() {
     auto s = CopyState();
     if (s) {
+        s->active_generation.store(false, std::memory_order_release);
         s->stop_requested.store(true, std::memory_order_release);
         if (s->wake_event) {
             SetEvent(s->wake_event);
@@ -892,6 +1030,8 @@ void SpfOverlayWindow::Stop() {
         s->hwnd.store(nullptr, std::memory_order_release);
         s->visible.store(false, std::memory_order_release);
     }
+    running_atom_->store(false, std::memory_order_release);
+    visible_atom_->store(false, std::memory_order_release);
     // Detach our reference under state_mu_; if the thread were ever wedged in a GPU driver call,
     // its own shared_ptr keeps SharedState (including wake_event & atomics) alive until exit!
     {
@@ -915,6 +1055,10 @@ DWORD WINAPI SpfOverlayWindow::ThreadMain(LPVOID param) {
                 "Caught unknown C++ exception in SpfOverlayWindow::ThreadMain");
         }
         (*arg)->running.store(false, std::memory_order_release);
+        if ((*arg)->active_generation.load(std::memory_order_acquire)) {
+            if ((*arg)->running_mirror) (*arg)->running_mirror->store(false, std::memory_order_release);
+            if ((*arg)->visible_mirror) (*arg)->visible_mirror->store(false, std::memory_order_release);
+        }
     }
     return 0;
 }
@@ -922,6 +1066,7 @@ DWORD WINAPI SpfOverlayWindow::ThreadMain(LPVOID param) {
 void SpfOverlayWindow::RunLoop(const std::shared_ptr<SharedState>& state) {
     std::unique_ptr<OverlayWindowImpl> impl;
     uint64_t last_rev = 0;
+    uint64_t last_pub_rev = 0;
     int settle_frames = 0;
     int consecutive_failures = 0;
     // Prefer WARP (CPU software D3D11) so SPF NEVER creates a competing hardware GPU device,
@@ -991,8 +1136,9 @@ void SpfOverlayWindow::RunLoop(const std::shared_ptr<SharedState>& state) {
                 continue;
             }
             auto cand = std::make_unique<OverlayWindowImpl>(
-                *state->host, state->game_hwnd, state->hwnd, state->visible, state->stop_requested,
-                state->rendered_frames, state->last_corner_alpha, state->last_center_alpha);
+                *state->host, state->game_hwnd, state->hwnd, state->visible, state->visible_mirror,
+                state->active_generation, state->stop_requested, state->rendered_frames,
+                state->last_corner_alpha, state->last_center_alpha);
             if (!cand->Create(preferred_driver)) {
                 retry_at = GetTickCount64() + 3000;
                 wait_event_or_msg(500);
@@ -1000,6 +1146,7 @@ void SpfOverlayWindow::RunLoop(const std::shared_ptr<SharedState>& state) {
             }
             impl = std::move(cand);
             last_rev = 0;
+            last_pub_rev = 0;
             settle_frames = 0;
             consecutive_failures = 0;
         }
@@ -1011,6 +1158,7 @@ void SpfOverlayWindow::RunLoop(const std::shared_ptr<SharedState>& state) {
             wait_event_or_msg(INFINITE); // True 0-wake kernel sleep until INS or WM_SIZE restore!
             continue;
         }
+        impl->SyncTopmostWithForeground();
 
         const uint64_t cur_rev = state->host->UiRevision();
         const bool first_show = !impl->shown;
@@ -1056,8 +1204,13 @@ void SpfOverlayWindow::RunLoop(const std::shared_ptr<SharedState>& state) {
             if (!state->host->Panel().IsOpen()) {
                 impl->SetVisible(false);
             }
-            const bool rev_bumped_in_frame = (state->host->UiRevision() != cur_rev);
-            last_rev = cur_rev;
+            const uint64_t pub_rev = state->host->PublishedPanelRevision();
+            const uint64_t live_rev = state->host->UiRevision();
+            // Only re-render if UiRevision bumped during this frame OR GameThread actually published a newer snapshot!
+            // Never spin at 60 FPS WARP while waiting for a lagging GameThread to publish the same pub_rev!
+            const bool rev_bumped_in_frame = (live_rev != cur_rev) || (pub_rev != 0 && pub_rev != last_pub_rev);
+            last_pub_rev = pub_rev;
+            last_rev = (pub_rev != 0) ? pub_rev : cur_rev;
 
             // Keep rendering while dragging, draining ImGui's trickled click queue, or after an event bumped UiRevision.
             bool interactive = false;
