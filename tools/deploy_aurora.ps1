@@ -50,7 +50,10 @@ function Get-ProfileVersion {
 
 $AuroraModsDir = Resolve-AuroraModsDir -ExplicitDir $AuroraModsDir
 
-# 1) Stage standalone SPF.asi & release ZIPs from canonical production binary (bin\SPF.asi)
+# 1) Stage single-package all-in-one release deliverables from canonical production binary (bin\SPF.asi).
+#    SPF.asi now embeds the compressed _SPF seed pack (configs + 29 DDS icons + default logic INI)
+#    and auto-extracts missing / upgraded files into AuroraMods\_SPF\ on startup, so end users only
+#    ever install ONE package via Aurora GUI ("Add Third-Party Script")!
 $DistDir = Join-Path $SpfRoot "dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 # Keep dist\ strictly limited to current release deliverables (no stray .pdb or stale zips)
@@ -62,30 +65,9 @@ $DistZip = Join-Path $DistDir "SPF_Aurora_Plugin.zip"
 if (Test-Path $DistZip) { Remove-Item $DistZip -Force }
 Compress-Archive -Path $DistAsi -DestinationPath $DistZip -Force
 
-# Stage optional full _SPF data pack ZIP for public releases (configs + 29 builtin DDS icons + default logic INI)
-$DataStageRoot = Join-Path $DistDir "_stage_data_pack"
-if (Test-Path $DataStageRoot) { Remove-Item $DataStageRoot -Recurse -Force }
-$StageSpf = Join-Path $DataStageRoot "_SPF"
-$StageIcons = Join-Path $StageSpf "assets\icons\builtin"
-$StageLogic = Join-Path $StageSpf "logic\SPF_Global_MaterialOverride"
-New-Item -ItemType Directory -Force -Path $StageIcons, $StageLogic | Out-Null
-Copy-Item $ConfigSrc (Join-Path $StageSpf "spf.ini") -Force
-Copy-Item $OffsetsSrc (Join-Path $StageSpf "ue54_offsets.ini") -Force
-if (Test-Path $ProfileSrc) { Copy-Item $ProfileSrc (Join-Path $StageSpf "game_profile.ini") -Force }
-foreach ($ic in (Get-ChildItem $IconsSrc -Filter "*.dds")) {
-    Copy-Item $ic.FullName (Join-Path $StageIcons $ic.Name) -Force
-}
-$DefaultLogicSrc = Join-Path $SpfRoot "examples\SPF_Global_MaterialOverride\mod.ini"
-if (Test-Path $DefaultLogicSrc) { Copy-Item $DefaultLogicSrc (Join-Path $StageLogic "mod.ini") -Force }
-$DataPackZip = Join-Path $DistDir "SPF_Data_Pack.zip"
-if (Test-Path $DataPackZip) { Remove-Item $DataPackZip -Force }
-Compress-Archive -Path $StageSpf -DestinationPath $DataPackZip -Force
-Remove-Item $DataStageRoot -Recurse -Force
-
-Write-Host "[1/3] Staged Aurora GUI plugin & optional data pack:"
+Write-Host "[1/3] Staged single-package all-in-one Aurora plugin (self-seeding _SPF on first launch):"
 Write-Host "      File: $DistAsi"
 Write-Host "      ZIP : $DistZip"
-Write-Host "      Data: $DataPackZip"
 
 # 2) Deploy Aurora-safe persistent data root: <AuroraMods>\_SPF\
 #    Aurora's exit sanitizer wipes Binaries\Win64\Everlight & Plugins,

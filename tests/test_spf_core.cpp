@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 
+#include "assets/spf_embedded_seed.h"
 #include "assets/spf_iostore_scanner.h"
 #include "assets/spf_resource_manager.h"
 #include "core/spf_config.h"
@@ -15955,6 +15956,79 @@ niagara.ground_trace_interval=0.05
     }
 }
 
+void TestEmbeddedSeedPackBootstrapAndUpgrade() {
+    const std::filesystem::path tmp_dir = "build/tests/tmp_embedded_seed_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    // 1) Fresh first-time init extracts all 33 files (configs + 29 DDS icons + default logic pack)
+    EmbeddedSeedReport rep1;
+    Check(EnsureEmbeddedSeedPack(tmp_dir.string(), &rep1) && rep1.fresh_init && rep1.decompressed &&
+              rep1.failed == 0 && rep1.extracted >= 33 && rep1.upgraded == 0,
+          "embedded_seed_fresh_extracts_all_files");
+    Check(std::filesystem::is_regular_file(tmp_dir / "spf.ini", ec) &&
+              std::filesystem::is_regular_file(tmp_dir / "game_profile.ini", ec) &&
+              std::filesystem::is_regular_file(tmp_dir / "ue54_offsets.ini", ec) &&
+              std::filesystem::is_regular_file(tmp_dir / "assets/icons/builtin/IC_Mod_Coat.dds", ec) &&
+              std::filesystem::is_regular_file(tmp_dir / "logic/SPF_Global_MaterialOverride/mod.ini", ec),
+          "embedded_seed_expected_files_exist");
+
+    // 2) User customizes spf.ini, creates game_profile.user.ini, and deletes optional default logic pack
+    {
+        std::ofstream f(tmp_dir / "spf.ini", std::ios::app);
+        f << "\n; USER_CUSTOM_MARKER\n";
+    }
+    {
+        std::ofstream uf(tmp_dir / "game_profile.user.ini");
+        uf << "[CharacterNames]\nCustomTest=UserAlias\n";
+    }
+    std::filesystem::remove(tmp_dir / "logic/SPF_Global_MaterialOverride/mod.ini", ec);
+
+    // Steady-state second run takes ZERO-decomp fast path, preserves user edits AND deletion of logic pack!
+    EmbeddedSeedReport rep2;
+    Check(EnsureEmbeddedSeedPack(tmp_dir.string(), &rep2) && !rep2.fresh_init && !rep2.decompressed &&
+              rep2.extracted == 0 && rep2.upgraded == 0 && rep2.skipped == rep2.total_entries,
+          "embedded_seed_steady_state_zero_decomp_fast_path");
+    Check(!std::filesystem::exists(tmp_dir / "logic/SPF_Global_MaterialOverride/mod.ini", ec),
+          "embedded_seed_respects_user_deleted_logic_pack");
+
+    // 3) Outdated disk game_profile.ini (v2 < embedded v4) auto-upgrades while preserving spf.ini & user overlay
+    {
+        std::ofstream pf(tmp_dir / "game_profile.ini", std::ios::trunc);
+        pf << "[Meta]\nprofile_version=2\n";
+    }
+    EmbeddedSeedReport rep3;
+    Check(EnsureEmbeddedSeedPack(tmp_dir.string(), &rep3) && rep3.decompressed &&
+              rep3.upgraded == 1 && rep3.extracted == 0 && rep3.failed == 0,
+          "embedded_seed_auto_upgrades_older_game_profile");
+    {
+        GameProfileConfig prof;
+        std::string err;
+        bool user_loaded = false;
+        Check(LoadGameProfileWithUserOverlay((tmp_dir / "game_profile.ini").string(), prof, &err, &user_loaded) &&
+                  static_cast<uint32_t>(prof.profile_version) == GetEmbeddedSeedProfileVersion() && user_loaded,
+              "embedded_seed_upgraded_profile_loads_with_user_overlay");
+        std::ifstream sf(tmp_dir / "spf.ini");
+        const std::string spf_txt((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>());
+        Check(spf_txt.find("USER_CUSTOM_MARKER") != std::string::npos,
+              "embedded_seed_upgrade_preserves_user_spf_ini");
+    }
+
+    // 4) Newer disk game_profile.ini (v99) is preserved, while a single deleted icon self-heals
+    {
+        std::ofstream pf(tmp_dir / "game_profile.ini", std::ios::trunc);
+        pf << "[Meta]\nprofile_version=99\n";
+    }
+    std::filesystem::remove(tmp_dir / "assets/icons/builtin/IC_Mod_Coat.dds", ec);
+    EmbeddedSeedReport rep4;
+    Check(EnsureEmbeddedSeedPack(tmp_dir.string(), &rep4) && rep4.decompressed &&
+              rep4.extracted == 1 && rep4.upgraded == 0 && rep4.failed == 0 &&
+              std::filesystem::is_regular_file(tmp_dir / "assets/icons/builtin/IC_Mod_Coat.dds", ec),
+          "embedded_seed_heals_missing_icon_and_preserves_newer_profile");
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 void RunTestGuarded(const char* name, void (*fn)()) {
     __try {
         fn();
@@ -16026,6 +16100,7 @@ int main() {
     SPF_RUN_TEST(TestUe4ssGradeStabilityAndPerfHardening);
     SPF_RUN_TEST(TestAntiFadeResilientFallbacksAndPrimitiveDitherOpt);
     SPF_RUN_TEST(TestPooledHiddenActorAutoSleepAndWakeup);
+    SPF_RUN_TEST(TestEmbeddedSeedPackBootstrapAndUpgrade);
 #undef SPF_RUN_TEST
 
     std::printf("[SPF Core Tests] PASS=%d  FAIL=%d\n", g_pass, g_fail);

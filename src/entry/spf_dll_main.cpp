@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 
+#include "assets/spf_embedded_seed.h"
 #include "assets/spf_iostore_scanner.h"
 #include "core/spf_log.h"
 #include "entry/spf_runtime_host.h"
@@ -393,6 +394,12 @@ bool SpfRuntimeHost::Initialize(const std::string& plugin_root_dir) {
         data_root_dir_ = WideToUtf8(portable_dir.wstring());
     }
 
+    // Self-contained single-ASI bootstrap: auto-seed default configs, versioned game_profile.ini,
+    // 29 pre-baked builtin DDS icons, and first-run default logic pack into _SPF/ (zero-decomp
+    // fast path <0.1ms when already present & up to date; NEVER overwrites user spf.ini/state.ini).
+    EmbeddedSeedReport seed_rep;
+    const bool seed_ok = EnsureEmbeddedSeedPack(data_root_dir_, &seed_rep);
+
     config_ini_path_ = ResolveDataPath("spf.ini");
     LoadGlobalConfig(config_ini_path_, config_);
     auto_hot_reload_cached_.store(config_.auto_hot_reload, std::memory_order_release);
@@ -406,6 +413,20 @@ bool SpfRuntimeHost::Initialize(const std::string& plugin_root_dir) {
         LogLevel::Info, "HOST",
         "SPF initializing: plugin_root=%s data_root=%s",
         plugin_root_dir_.c_str(), data_root_dir_.c_str());
+    if (!seed_ok) {
+        SpfLogger::Instance().Log(
+            LogLevel::Warn, "HOST",
+            "Embedded seed bootstrap incomplete: extracted=%u upgraded=%u skipped=%u failed=%u err=%s",
+            seed_rep.extracted, seed_rep.upgraded, seed_rep.skipped, seed_rep.failed, seed_rep.error.c_str());
+    } else if (seed_rep.extracted > 0 || seed_rep.upgraded > 0) {
+        SpfLogger::Instance().Log(
+            LogLevel::Info, "HOST",
+            "Embedded seed pack synced to _SPF: fresh=%d extracted=%u upgraded=%u skipped=%u (profile=v%u elapsed=%lluus)",
+            seed_rep.fresh_init ? 1 : 0,
+            seed_rep.extracted, seed_rep.upgraded, seed_rep.skipped,
+            seed_rep.profile_version,
+            static_cast<unsigned long long>(seed_rep.elapsed_us));
+    }
 
     ReloadGameProfile();
     resources_.SetAssetsRootDir(ResolveDataPath(config_.assets_dir));

@@ -39,34 +39,34 @@ SPF 做的事情就是把「美术资源」和「游戏内控制」拆开：
 1. **安装极光加载器**  
    前往 [Aurora GitHub 仓库](https://github.com/Daturaxoxo/Aurora)（或 [getaurora.moe](https://getaurora.moe)）下载安装极光加载器，首次打开按提示配置好《白银之城》游戏目录。
 
-2. **在极光加载器中安装 `SPF.asi` 插件（GUI 操作步骤）**  
-   1. 前往本仓库 [Releases](https://github.com/ssice-a/SPF/releases) 下载 **`SPF_Aurora_Plugin.zip`**（或 `SPF.asi`；本地编译产物固定在 `bin/SPF.asi`）。
+2. **在极光加载器中安装 `SPF.asi` 插件（只需这 1 个包，GUI 操作步骤）**  
+   1. 前往本仓库 [Releases](https://github.com/ssice-a/SPF/releases) 下载 **`SPF_Aurora_Plugin.zip`**（或单文件 `SPF.asi`；本地编译产物固定在 `bin/SPF.asi`）。
    2. 打开极光加载器，切换到《白银之城》**主页面**。
    3. 点击主页面**左下角的菜单按钮**。
    4. 在弹出的菜单中点击 **「加入第三方脚本」**。
    5. 在文件选择框中选中刚下载的 **`SPF_Aurora_Plugin.zip`**（或解压后的 `SPF.asi`）完成导入并确认已启用。
-   6. （推荐可选）下载同版本的 **`SPF_Data_Pack.zip`**，手动解压到 `<游戏根目录>/SilverPalace/Content/Paks/AuroraMods/`，确认生成 `_SPF/` 文件夹（内含 29 个内置分类图标、外置配置模板及默认关闭的全局材质覆写包；不装也能正常运行，仅少图标与全局材质预设）。
-   > 升级新版本时，只需重复上述「左下角菜单 → 加入第三方脚本」重新导入新版 `SPF_Aurora_Plugin.zip` 即可，你的个人配置 `spf.ini`、`state.ini` 与 `game_profile.user.ini` 会保存在 `_SPF/` 中不受影响。
+   6. 直接通过极光启动游戏即可！**首次启动时，`SPF.asi` 会自动把默认配置、29 枚内置面板图标与全局材质规则模板释放到 `AuroraMods/_SPF/`**，不需要再手动下载或解压第二个数据包。
+   > 升级新版本时，只需重复上述「左下角菜单 → 加入第三方脚本」重新导入新版 `SPF_Aurora_Plugin.zip` 即可：`game_profile.ini` 会随版本自动升级，你的个人配置 `spf.ini`、`state.ini` 与 `game_profile.user.ini` 会完整保留不受影响。
    >
-   > 如果你是从源码自行编译，可以直接运行仓库自带的部署脚本（会自动探测极光 Mod 目录，也可手动传入 `-AuroraModsDir`），自动打包 `SPF_Aurora_Plugin.zip` / `SPF_Data_Pack.zip` 并同步 `SPF.asi`、配置和 29 个内置图标；升级版本时会自动更新带版本号的 `game_profile.ini`，同时完整保留你的 `spf.ini` 和 `game_profile.user.ini`：
+   > 如果你是从源码自行编译，可以直接运行仓库自带的部署脚本（会自动探测极光 Mod 目录，也可手动传入 `-AuroraModsDir`），打包单文件 `SPF_Aurora_Plugin.zip` 并同步到本地极光缓存：
    > ```powershell
    > powershell -ExecutionPolicy Bypass -File tools\deploy_aurora.ps1
    > ```
 
-3. **配置与图标目录（`_SPF` 持久化）**  
-   极光在退出游戏时会清理 `Binaries\Win64\Everlight\`，因此 SPF 会自动把配置、状态、图标和日志存放在游戏 Mod 目录下的 `_SPF/` 文件夹中，避免配置丢失：
+3. **配置与图标目录（`_SPF` 自动初始化与持久化）**  
+   极光在退出游戏时会清理 `Binaries\Win64\Everlight\`，因此 `SPF.asi` 首次启动会自动在游戏 Mod 目录下创建并初始化 `_SPF/` 持久化文件夹（你也可以随时修改其中的配置文件并按 `F10` 热重载，或替换自定义图标）：
    ```text
    <游戏根目录>/SilverPalace/Content/Paks/AuroraMods/
    ├── _SPF/
-   │   ├── spf.ini                    # 来自 config/spf.ini（全局设置与快捷键，升级时保留）
-   │   ├── game_profile.ini           # 来自 config/game_profile.ini（游戏默认材质路径与防虚化规则，随版本自动更新）
-   │   ├── game_profile.user.ini      # 可选：用户自定义覆盖 / 别名 / 增量防虚化规则（永不覆盖，支持 F10 热重载）
-   │   ├── ue54_offsets.ini           # 来自 config/ue54_offsets.ini（可选特征码与偏移配置）
-   │   ├── assets/icons/builtin/      # 来自 assets/icons/builtin/*.dds（29 个面板分类图标）
-   │   └── logic/                     # 可选：放入全局逻辑包（如 examples/SPF_Global_MaterialOverride）
+   │   ├── spf.ini                    # 全局设置与快捷键（首次自动释放，升级保留）
+   │   ├── game_profile.ini           # 游戏默认材质路径与防虚化/隐藏UID规则（随版本自动升级）
+   │   ├── game_profile.user.ini      # 可选：用户自定义覆盖 / 别名 / 增量规则（永不覆盖，支持 F10 热重载）
+   │   ├── ue54_offsets.ini           # 可选特征码与偏移配置（首次自动释放，升级保留）
+   │   ├── assets/icons/builtin/      # 29 个内置面板分类图标 (.dds，首次自动释放，可自行替换)
+   │   └── logic/                     # 可选全局逻辑包（首次自动释放默认关闭的全局材质覆写包）
    └── <你的角色 Mod 文件夹>/          # 由极光管理的 .pak/.utoc 与对应 mod.ini
    ```
-   > 即使不手动复制配置文件，只导入 `SPF.asi` 也能正常启动并自动创建 `_SPF/`；补齐 `config/` 与 `assets/icons/builtin/` 可获得完整面板图标与可热修的游戏适配配置。角色名称直接从 UE 资产路径和 `mod.ini` 动态解析，不再维护会随游戏更新过时的离线角色字典。
+   > 角色名称直接从 UE 资产路径和 `mod.ini` 动态解析，不再维护会随游戏更新过时的离线角色字典。
 
 4. **导入 Mod 并启动游戏**  
    像平常一样在极光里导入并启用角色 Mod（支持带 `mod.ini` 的 SPF Mod，也支持普通纯 Pak Mod），通过极光启动游戏。进游戏后按 `Insert` 打开 SPF 控制面板即可开始切换和调参。
@@ -121,10 +121,10 @@ build.bat
 
 | 路径 | 说明 |
 | :--- | :--- |
-| **`bin/SPF.asi`** | **生产插件 DLL/ASI 固定输出路径**（纯代码、零内嵌资源、零 DX12/DXGI 导入、静态 CRT） |
+| **`bin/SPF.asi`** | **生产插件 DLL/ASI 固定输出路径**（内置 ~190 KB XPRESS_HUFF 压缩自释放种子包，零 DX12/DXGI 导入，静态 CRT） |
 | `bin/tools/` | 本地辅助工具（`spf_validate.exe`、`spf_convert.exe`、`spf_ui_preview.exe`） |
-| `build/` | 编译中间文件（`obj/`、`imgui/`）、本地调试符号（`symbols/SPF.pdb`）与自动化测试程序（`tests/`） |
-| `dist/` | 发布打包产物（由 `tools\deploy_aurora.ps1` 从 `bin/SPF.asi` 生成 `SPF.asi`、`SPF_Aurora_Plugin.zip`、`SPF_Data_Pack.zip`） |
+| `build/` | 编译中间文件（`obj/`、`gen/`、`imgui/`）、本地调试符号（`symbols/SPF.pdb`）与自动化测试程序（`tests/`） |
+| `dist/` | 发布打包产物（由 `tools\deploy_aurora.ps1` 从 `bin/SPF.asi` 生成单包 `SPF_Aurora_Plugin.zip` 与 `SPF.asi`） |
 | `src/` | 核心 C++17 源码（按 `core/`、`ue/`、`ui/`、`assets/`、`entry/` 分层） |
 | `config/` | 默认外置配置模板（`spf.ini`、`game_profile.ini`、`ue54_offsets.ini`） |
 | `assets/icons/builtin/` | 29 个外置预烘焙 `.dds` 面板图标 |

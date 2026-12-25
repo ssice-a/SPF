@@ -23,14 +23,16 @@ set "SPF_CORE_OBJS=build\obj\spf_ini_parser.obj build\obj\spf_expr_vm.obj build\
 set "SPF_UE_BRIDGE_OBJS=build\obj\spf_ue54_reflection.obj build\obj\spf_ue54_material_bridge.obj build\obj\spf_ue54_physics_bridge.obj build\obj\spf_ue54_live_bridge.obj"
 set "SPF_UE_HOOK_OBJS=build\obj\spf_ue54_discovery.obj build\obj\spf_ue54_hooks.obj build\obj\spf_x64_detour.obj"
 
-echo [1/5] Ensuring static ImGui library...
+echo [1/5] Ensuring static ImGui library and embedded seed blob...
 call tools\scripts\build_imgui.bat %~1
+if %errorlevel% neq 0 goto :failed
+python tools\scripts\generate_embedded_seed.py
 if %errorlevel% neq 0 goto :failed
 
 echo [2/5] Compiling SPF modular production objects (/MT /W4 /WX /std:c++17 — ZERO DX12 hook)...
 cl /nologo /MP /FS /utf-8 /c /O2 /Oi /Gy /Gw /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   /DSPF_BUILD_PRODUCTION=1 ^
-  /Isrc /Ideps\imgui /Ideps\imgui\backends ^
+  /Isrc /Ibuild\gen /Ideps\imgui /Ideps\imgui\backends ^
   /Fo"build\obj\\" ^
   /Fd"build\obj\spf_compile.pdb" ^
   src\core\spf_ini_parser.cpp ^
@@ -38,6 +40,7 @@ cl /nologo /MP /FS /utf-8 /c /O2 /Oi /Gy /Gw /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   src\core\spf_program_compiler.cpp ^
   src\core\spf_state_store.cpp ^
   src\assets\spf_assets.cpp ^
+  src\assets\spf_embedded_seed.cpp ^
   src\assets\spf_iostore_scanner.cpp ^
   src\ui\spf_ui_panel.cpp ^
   src\ui\spf_ui_orchestrator.cpp ^
@@ -61,6 +64,7 @@ link /nologo /DLL /DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO /NODEFAULTLIB:MSVCRT 
   /IMPLIB:"build\symbols\SPF.lib" ^
   %SPF_CORE_OBJS% ^
   build\obj\spf_assets.obj ^
+  build\obj\spf_embedded_seed.obj ^
   build\obj\spf_iostore_scanner.obj ^
   build\obj\spf_ui_panel.obj ^
   build\obj\spf_ui_orchestrator.obj ^
@@ -128,6 +132,7 @@ cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   tests\test_spf_core.cpp ^
   %SPF_CORE_OBJS% ^
   build\obj\spf_assets.obj ^
+  build\obj\spf_embedded_seed.obj ^
   build\obj\spf_iostore_scanner.obj ^
   build\obj\spf_ui_orchestrator.obj ^
   build\obj\spf_ue_adapter.obj ^
@@ -176,6 +181,7 @@ cl /nologo /utf-8 /O2 /Zi /MT /EHsc /std:c++17 /W4 /WX ^
   tests\test_spf_dx12_hook.cpp ^
   %SPF_CORE_OBJS% ^
   build\obj\spf_assets.obj ^
+  build\obj\spf_embedded_seed.obj ^
   build\obj\spf_iostore_scanner.obj ^
   build\obj\spf_ui_panel.obj ^
   build\obj\spf_ui_orchestrator.obj ^
