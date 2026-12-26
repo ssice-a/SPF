@@ -472,7 +472,32 @@ bool LoadGlobalConfig(const std::string& ini_path, GlobalConfig& out_cfg, std::s
         if (pol == "world_first" || pol == "all_active") out_cfg.hotkey_conflict_policy = pol;
     }
     if (const auto* s = doc.FindSection("Paths")) {
-        out_cfg.mods_dir = s->GetString("mods_dir", out_cfg.mods_dir);
+        auto strip_wrapping_quotes = [](std::string_view raw) -> std::string {
+            std::string s = TrimCopy(raw);
+            if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front()) {
+                // Only strip outer quotes when they wrap the ENTIRE string (not `"A" | "B"`!)
+                if (s.find(s.front(), 1) == s.size() - 1) {
+                    s = TrimCopy(std::string_view(s).substr(1, s.size() - 2));
+                }
+            }
+            return s;
+        };
+        auto read_multi_path = [&](const char* key, const std::string& fallback) -> std::string {
+            const auto* e = s->FindFirst(key);
+            if (!e) return fallback;
+            std::string val = strip_wrapping_quotes(e->value);
+            if (!e->multiline.empty()) {
+                for (const auto& ml : e->multiline) {
+                    const std::string t = strip_wrapping_quotes(ml);
+                    if (t.empty()) continue;
+                    if (!val.empty()) val += "|";
+                    val += t;
+                }
+            }
+            return val;
+        };
+        out_cfg.mods_dir = read_multi_path("mods_dir", out_cfg.mods_dir);
+        out_cfg.extra_mods_dirs = read_multi_path("extra_mods_dirs", out_cfg.extra_mods_dirs);
         out_cfg.assets_dir = s->GetString("assets_dir", out_cfg.assets_dir);
         out_cfg.state_file = s->GetString("state_file", out_cfg.state_file);
         out_cfg.ue_offsets_file = s->GetString("ue_offsets_file", out_cfg.ue_offsets_file);
@@ -520,7 +545,43 @@ bool SaveGlobalConfig(const std::string& ini_path, const GlobalConfig& cfg, std:
     ofs << "swallow_reload_key=" << (cfg.swallow_reload_key ? "true" : "false") << "\n";
     ofs << "hotkey_conflict_policy=" << cfg.hotkey_conflict_policy << "\n\n";
     ofs << "[Paths]\n";
-    ofs << "mods_dir=" << cfg.mods_dir << "\n";
+    auto write_path_val = [&](const std::string& val) {
+        bool has_unquoted_semi = false;
+        bool in_q = false;
+        for (char ch : val) {
+            if (ch == '"') in_q = !in_q;
+            else if (!in_q && ch == ';') {
+                has_unquoted_semi = true;
+                break;
+            }
+        }
+        if (has_unquoted_semi) {
+            // Normalize unquoted ';' multi-paths to canonical '|' so ParseIniText never treats ';' as a comment
+            // and individually quoted items are never mangled.
+            std::string norm;
+            norm.reserve(val.size());
+            bool q = false;
+            for (char ch : val) {
+                if (ch == '"') {
+                    q = !q;
+                    norm.push_back(ch);
+                } else if (!q && ch == ';') {
+                    norm.push_back('|');
+                } else {
+                    norm.push_back(ch);
+                }
+            }
+            ofs << norm;
+        } else {
+            ofs << val;
+        }
+    };
+    ofs << "mods_dir=";
+    write_path_val(cfg.mods_dir);
+    ofs << "\n";
+    ofs << "extra_mods_dirs=";
+    write_path_val(cfg.extra_mods_dirs);
+    ofs << "\n";
     ofs << "assets_dir=" << cfg.assets_dir << "\n";
     ofs << "state_file=" << cfg.state_file << "\n";
     ofs << "ue_offsets_file=" << cfg.ue_offsets_file << "\n";

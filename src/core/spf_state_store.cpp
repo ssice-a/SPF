@@ -284,6 +284,67 @@ void SpfStateStore::SyncSharedChangeIntoScopes(int idx, const ExprEvalContext& e
     }
 }
 
+void SpfStateStore::SetGlobalPaused(bool paused) {
+    if (global_paused_ == paused) return;
+    global_paused_ = paused;
+    ExprEvalContext env;
+    if (!paused) {
+        for (size_t i = 0; i < programs_.size(); ++i) {
+            const auto& prog = programs_[i];
+            auto& st = states_[i];
+            bool any_changed = false;
+            std::vector<size_t> bfs_q;
+            for (size_t a = 0; a < prog.animations.size(); ++a) {
+                if (!prog.animations[a].HasCurveTracks() && prog.animations[a].auto_play) {
+                    if (!st.anim_states[a].playing) any_changed = true;
+                    st.anim_states[a].playing = true;
+                    st.anim_states[a].time_sec = 0.0;
+                    if (prog.animations[a].when_expr.IsEmpty()) bfs_q.push_back(a);
+                }
+            }
+            // Mirror PublishGeneration unconditional sync_anim BFS so companion UI & anim.<id>.playing stay synced!
+            for (size_t qi = 0; qi < bfs_q.size(); ++qi) {
+                const auto& src = prog.animations[bfs_q[qi]];
+                for (const auto& sid : src.sync_anims) {
+                    auto sit = prog.anim_to_index.find(ToLowerAscii(sid));
+                    if (sit == prog.anim_to_index.end()) {
+                        sit = prog.anim_to_index.find(ToLowerAscii(StripPrefixIgnoreCase(sid, "Animation")));
+                    }
+                    if (sit != prog.anim_to_index.end()) {
+                        const size_t ci = static_cast<size_t>(sit->second);
+                        if (ci < st.anim_states.size() && !prog.animations[ci].HasCurveTracks() && !st.anim_states[ci].playing) {
+                            st.anim_states[ci].playing = true;
+                            st.anim_states[ci].time_sec = 0.0;
+                            any_changed = true;
+                            if (prog.animations[ci].when_expr.IsEmpty()) bfs_q.push_back(ci);
+                        }
+                    }
+                }
+            }
+            if (any_changed && prog.has_anim_state_consumers) {
+                RecomputeEffective(static_cast<int>(i), env, nullptr, /*sample_springs=*/true);
+            }
+        }
+        return;
+    }
+    for (auto index : dynamic_programs_) {
+        if (!programs_[index].interacts.empty()) ResetInteraction(programs_[index].mod_id, {});
+    }
+    for (size_t i = 0; i < programs_.size(); ++i) {
+        bool any_changed = false;
+        for (size_t a = 0; a < programs_[i].animations.size(); ++a) {
+            if (!programs_[i].animations[a].HasCurveTracks()) {
+                if (states_[i].anim_states[a].playing) any_changed = true;
+                states_[i].anim_states[a].playing = false;
+                states_[i].anim_states[a].time_sec = 0.0;
+            }
+        }
+        if (any_changed && programs_[i].has_anim_state_consumers) {
+            RecomputeEffective(static_cast<int>(i), env, nullptr, /*sample_springs=*/true);
+        }
+    }
+}
+
 ReloadReport SpfStateStore::PublishGeneration(std::vector<ModProgram> candidates) {
     ReloadReport report;
     const uint64_t next_gen = generation_.load(std::memory_order_relaxed) + 1u;
@@ -341,6 +402,27 @@ ReloadReport SpfStateStore::PublishGeneration(std::vector<ModProgram> candidates
                     static_cast<size_t>(oit->second) < old_st.anim_states.size()) {
                     st.anim_states[ai].playing = old_st.anim_states[static_cast<size_t>(oit->second)].playing;
                     st.anim_states[ai].time_sec = old_st.anim_states[static_cast<size_t>(oit->second)].time_sec;
+                }
+            }
+        }
+        if (old_idx < 0) {
+            // Propagate initial auto_play across unconditional sync_anim chains (cycle-safe BFS).
+            // Animations gated by when= propagate dynamically in SpfUeRuntime::ApplyComponentState!
+            std::vector<size_t> q;
+            for (size_t ai = 0; ai < cand.animations.size(); ++ai) {
+                if (st.anim_states[ai].playing && cand.animations[ai].when_expr.IsEmpty()) q.push_back(ai);
+            }
+            for (size_t qi = 0; qi < q.size(); ++qi) {
+                const auto& src = cand.animations[q[qi]];
+                for (const auto& sid : src.sync_anims) {
+                    const auto sit = cand.anim_to_index.find(ToLowerAscii(sid));
+                    if (sit != cand.anim_to_index.end()) {
+                        const size_t ci = static_cast<size_t>(sit->second);
+                        if (ci < st.anim_states.size() && !st.anim_states[ci].playing) {
+                            st.anim_states[ci].playing = true;
+                            if (cand.animations[ci].when_expr.IsEmpty()) q.push_back(ci);
+                        }
+                    }
                 }
             }
         }
@@ -1431,7 +1513,13 @@ void SpfStateStore::RebuildKeyIndex() {
         };
         for (const auto& kb : prog.key_bindings) {
             const auto it = overrides.find(kb.section_id);
-            add(it == overrides.end() ? kb.binding : it->second, kb.trigger == KeyTriggerType::Release);
+            const KeyBindingSpec& eff = (it == overrides.end()) ? kb.binding : it->second;
+            if (kb.trigger == KeyTriggerType::Hold) {
+                add(eff, false);
+                add(eff, true);
+            } else {
+                add(eff, kb.trigger == KeyTriggerType::Release);
+            }
         }
         for (const auto& rule : prog.rules) {
             if (rule.event_kind == RuleEventKind::KeyPress || rule.event_kind == RuleEventKind::KeyRelease) {
@@ -1609,48 +1697,101 @@ bool SpfStateStore::SetAnimationPlaying(
         ait = prog.anim_to_index.find(ToLowerAscii(StripPrefixIgnoreCase(anim_id, "Animation")));
     }
     if (ait == prog.anim_to_index.end()) return false;
-    const size_t ai = static_cast<size_t>(ait->second);
-    if (ai >= st.anim_states.size()) return false;
+    const size_t root_ai = static_cast<size_t>(ait->second);
+    if (root_ai >= st.anim_states.size()) return false;
 
-    const bool was_playing = st.anim_states[ai].playing;
-    const double prev_time = st.anim_states[ai].time_sec;
-    st.anim_states[ai].playing = playing;
-    if (reset_time) st.anim_states[ai].time_sec = 0.0;
-    const bool state_changed = (was_playing != playing) || (reset_time && std::fabs(prev_time) > 1e-6);
-    const uint32_t anim_consumer_mask =
-        (state_changed && ai < prog.anim_to_dirty_domains.size()) ? prog.anim_to_dirty_domains[ai] : 0u;
+    // Cycle-safe BFS across sync_anim companion animations.
+    // When starting (playing == true), respect each parent's when_expr gate before activating sync_anim companions!
+    auto anim_when_allows = [&](const AnimationDecl& a) -> bool {
+        if (a.when_expr.IsEmpty()) return true;
+        ExprEvalContext ctx;
+        ctx.vars = st.effective.data();
+        ctx.var_count = st.effective.size();
+        ctx.interacts = st.interact_states.data();
+        ctx.interact_count = st.interact_states.size();
+        ctx.anims = st.anim_states.data();
+        ctx.anim_count = st.anim_states.size();
+        double gv = 0.0;
+        std::string err;
+        return EvalExpression(a.when_expr, ctx, gv, err) && (std::fabs(gv) >= 1e-12);
+    };
+    std::vector<size_t> targets;
+    std::vector<uint8_t> visited(prog.animations.size(), 0u);
+    targets.push_back(root_ai);
+    visited[root_ai] = 1u;
+    for (size_t qi = 0; qi < targets.size(); ++qi) {
+        const auto& cur_anim = prog.animations[targets[qi]];
+        if (playing && !anim_when_allows(cur_anim)) continue;
+        for (const auto& sid : cur_anim.sync_anims) {
+            auto sit = prog.anim_to_index.find(ToLowerAscii(sid));
+            if (sit == prog.anim_to_index.end()) {
+                sit = prog.anim_to_index.find(ToLowerAscii(StripPrefixIgnoreCase(sid, "Animation")));
+            }
+            if (sit == prog.anim_to_index.end()) continue;
+            const size_t next_ai = static_cast<size_t>(sit->second);
+            if (next_ai < st.anim_states.size() && !visited[next_ai]) {
+                if (playing && !anim_when_allows(prog.animations[next_ai])) continue;
+                visited[next_ai] = 1u;
+                targets.push_back(next_ai);
+            }
+        }
+    }
+
+    bool any_state_changed = false;
+    bool any_newly_playing = false;
+    bool any_has_curves = false;
+    uint32_t anim_consumer_mask = 0u;
+    for (size_t ai : targets) {
+        const bool was_playing = st.anim_states[ai].playing;
+        const double prev_time = st.anim_states[ai].time_sec;
+        st.anim_states[ai].playing = playing;
+        if (reset_time) st.anim_states[ai].time_sec = 0.0;
+        const bool sc = (was_playing != playing) || (reset_time && std::fabs(prev_time) > 1e-6);
+        if (sc) {
+            any_state_changed = true;
+            if (ai < prog.anim_to_dirty_domains.size()) {
+                anim_consumer_mask |= prog.anim_to_dirty_domains[ai];
+            }
+        }
+        if (!was_playing && playing) any_newly_playing = true;
+        if (prog.animations[ai].HasCurveTracks()) any_has_curves = true;
+    }
+
     if (!playing) {
         std::vector<int> cleared_vars;
         uint32_t cleared_mask = anim_consumer_mask;
-        for (const auto& tr : prog.animations[ai].tracks) {
-            if (tr.param_index >= 0 && static_cast<size_t>(tr.param_index) < st.has_anim_sample.size()) {
-                if (st.has_anim_sample[static_cast<size_t>(tr.param_index)] != 0) {
-                    cleared_vars.push_back(tr.param_index);
-                }
-                st.has_anim_sample[static_cast<size_t>(tr.param_index)] = 0;
-                if (static_cast<size_t>(tr.param_index) < prog.var_to_dirty_domains.size()) {
-                    cleared_mask |= prog.var_to_dirty_domains[static_cast<size_t>(tr.param_index)];
+        for (size_t ai : targets) {
+            for (const auto& tr : prog.animations[ai].tracks) {
+                if (tr.param_index >= 0 && static_cast<size_t>(tr.param_index) < st.has_anim_sample.size()) {
+                    if (st.has_anim_sample[static_cast<size_t>(tr.param_index)] != 0) {
+                        cleared_vars.push_back(tr.param_index);
+                    }
+                    st.has_anim_sample[static_cast<size_t>(tr.param_index)] = 0;
+                    if (static_cast<size_t>(tr.param_index) < prog.var_to_dirty_domains.size()) {
+                        cleared_mask |= prog.var_to_dirty_domains[static_cast<size_t>(tr.param_index)];
+                    }
                 }
             }
         }
         ExprEvalContext env;
-        if (state_changed && prog.has_anim_state_consumers) {
+        if (any_state_changed && prog.has_anim_state_consumers) {
             RecomputeEffective(mi, env, nullptr, /*sample_springs=*/true);
         } else if (!cleared_vars.empty()) {
             RecomputeEffectiveIncremental(mi, cleared_vars, env, nullptr, /*sample_springs=*/true);
-        } else if (prog.animations[ai].HasCurveTracks()) {
+        } else if (any_has_curves) {
             RecomputeEffective(mi, env, nullptr, /*sample_springs=*/true);
         }
-        if (out_dirty_cmds && (!cleared_vars.empty() || cleared_mask != 0u || prog.animations[ai].HasCurveTracks())) {
+        if (out_dirty_cmds && (!cleared_vars.empty() || cleared_mask != 0u || any_has_curves)) {
             EmitDirtyCommandsFromMask(prog, cleared_mask, anim_id, source, false, *out_dirty_cmds);
         }
-    } else if (prog.animations[ai].HasCurveTracks() || anim_consumer_mask != 0u || (state_changed && prog.has_anim_state_consumers)) {
+    } else if (any_has_curves || anim_consumer_mask != 0u || (any_state_changed && prog.has_anim_state_consumers)) {
         // Immediately sample t = time_sec on play so indicator tracks & anim.<id>.playing consumers
         // take effect on frame 0 without waiting a tick (idempotent across duplicate PlayAnim calls).
-        const auto& anim = prog.animations[ai];
         std::vector<int> sampled_vars;
         uint32_t sampled_mask = anim_consumer_mask;
-        if (anim.HasCurveTracks()) {
+        for (size_t ai : targets) {
+            const auto& anim = prog.animations[ai];
+            if (!anim.HasCurveTracks()) continue;
             ExprEvalContext ctx;
             ctx.vars = st.effective.data();
             ctx.var_count = st.effective.size();
@@ -1682,7 +1823,7 @@ bool SpfStateStore::SetAnimationPlaying(
                 }
             }
         }
-        if (state_changed && prog.has_anim_state_consumers) {
+        if (any_state_changed && prog.has_anim_state_consumers) {
             ExprEvalContext env;
             RecomputeEffective(mi, env, nullptr, /*sample_springs=*/true);
             if (out_dirty_cmds && sampled_mask != 0u) {
@@ -1694,7 +1835,7 @@ bool SpfStateStore::SetAnimationPlaying(
             if (out_dirty_cmds) {
                 EmitDirtyCommandsFromMask(prog, sampled_mask, anim_id, source, false, *out_dirty_cmds);
             }
-        } else if (!was_playing && !prog.springs.empty()) {
+        } else if (any_newly_playing && !prog.springs.empty()) {
             st.spring_input_dirty = true;
         }
     }
@@ -1941,14 +2082,18 @@ bool SpfStateStore::EvaluateAppearance(
 
     if (want_morph) {
         for (const auto& m : prog.morph_bindings) {
+            auto& target_map =
+                (m.target_component == MeshComponentTarget::Face) ? out_state.face_morph_values
+                : (m.target_component == MeshComponentTarget::Hair) ? out_state.hair_morph_values
+                                                                    : out_state.morph_values;
             if (!m.value_expr.IsEmpty()) {
                 double v = 0.0;
                 std::string err;
                 if (EvalExpression(m.value_expr, ctx, v, err)) {
-                    out_state.morph_values[m.channel] = v;
+                    target_map[m.channel] = v;
                 }
             } else if (m.param_index >= 0) {
-                out_state.morph_values[m.channel] = ctx.vars[static_cast<size_t>(m.param_index)];
+                target_map[m.channel] = ctx.vars[static_cast<size_t>(m.param_index)];
             }
         }
 
@@ -1970,7 +2115,11 @@ bool SpfStateStore::EvaluateAppearance(
                         }
                     }
                 }
-                out_state.anim_vec_vars[av.property_name] = v3;
+                auto& target_vec =
+                    (av.target_component == MeshComponentTarget::Face) ? out_state.face_anim_vec_vars
+                    : (av.target_component == MeshComponentTarget::Hair) ? out_state.hair_anim_vec_vars
+                                                                         : out_state.anim_vec_vars;
+                target_vec[av.property_name] = v3;
             } else {
                 double val = 0.0;
                 if (active) {
@@ -1979,7 +2128,11 @@ bool SpfStateStore::EvaluateAppearance(
                         val = 0.0;
                     }
                 }
-                out_state.anim_vars[av.property_name] = val;
+                auto& target_sc =
+                    (av.target_component == MeshComponentTarget::Face) ? out_state.face_anim_vars
+                    : (av.target_component == MeshComponentTarget::Hair) ? out_state.hair_anim_vars
+                                                                         : out_state.anim_vars;
+                target_sc[av.property_name] = val;
             }
         }
     }
@@ -3065,6 +3218,35 @@ void SpfInputRouter::SetPanelOpen(bool open) { panel_open_.store(open, std::memo
 
 void SpfInputRouter::SetTextInputActive(bool active) { text_input_active_.store(active, std::memory_order_release); }
 
+bool SpfInputRouter::HasActiveHoldForVk(uint32_t vk) const {
+    if (vk == 0 || active_hold_anims_.empty()) return false;
+    for (const auto& h : active_hold_anims_) {
+        if (h.vk == vk) return true;
+    }
+    return false;
+}
+
+void SpfInputRouter::ReleaseAllHoldAnimations(SpfStateStore& store, std::vector<RuntimeCommand>& out_cmds) {
+    if (active_hold_anims_.empty()) return;
+    auto holds = std::move(active_hold_anims_);
+    active_hold_anims_.clear();
+    active_hold_count_.store(0u, std::memory_order_release);
+    for (const auto& h : holds) {
+        store.SetAnimationPlaying(h.mod_id, h.anim_id, false, true, &out_cmds, EventSource::Keyboard);
+        out_cmds.push_back({RuntimeCommand::Kind::StopAnim, h.mod_id, h.anim_id, 0.0, EventSource::Keyboard});
+    }
+}
+
+void SpfInputRouter::ConsumeFocusLostHoldReleases(SpfStateStore& store, std::vector<RuntimeCommand>& out_cmds) {
+    const uint32_t clear_epoch = focus_clear_epoch_.load(std::memory_order_acquire);
+    if (clear_epoch != applied_clear_epoch_) {
+        key_down_.fill(0);
+        key_down_mods_.fill(0);
+        applied_clear_epoch_ = clear_epoch;
+        ReleaseAllHoldAnimations(store, out_cmds);
+    }
+}
+
 bool SpfInputRouter::OverlapsGlobalShortcut(
     const KeyBindingSpec& candidate,
     const KeyBindingSpec& global_key) {
@@ -3092,6 +3274,26 @@ InputDispatchResult SpfInputRouter::OnKeyEvent(
         key_down_.fill(0);
         key_down_mods_.fill(0);
         applied_clear_epoch_ = clear_epoch;
+        ReleaseAllHoldAnimations(store, res.commands);
+    }
+
+    // Always release any active Hold-triggered animation on key-up BEFORE focus/panel/scene gating
+    // so opening the panel, focusing text, Alt-Tabbing, or walking off-screen never leaves Hold stuck!
+    bool released_tracked_hold = false;
+    if (!pressed && !active_hold_anims_.empty()) {
+        for (auto it = active_hold_anims_.begin(); it != active_hold_anims_.end(); ) {
+            if (it->vk == vk) {
+                store.SetAnimationPlaying(it->mod_id, it->anim_id, false, true, &res.commands, EventSource::Keyboard);
+                res.commands.push_back({RuntimeCommand::Kind::StopAnim, it->mod_id,
+                                        it->anim_id, 0.0, EventSource::Keyboard});
+                it = active_hold_anims_.erase(it);
+                released_tracked_hold = true;
+                res.consumed = true;
+            } else {
+                ++it;
+            }
+        }
+        active_hold_count_.store(static_cast<uint32_t>(active_hold_anims_.size()), std::memory_order_release);
     }
 
     const bool is_focused = focused_.load(std::memory_order_acquire);
@@ -3169,6 +3371,30 @@ InputDispatchResult SpfInputRouter::OnKeyEvent(
             const KeyBindingSpec eff = store.GetEffectiveKeyBinding(prog.mod_id, kb.section_id, kb.binding);
             if (!eff.IsBound()) continue;
             if (eff != cur && !(has_alt_release && eff == alt_release)) continue;
+
+            if (kb.trigger == KeyTriggerType::Hold && kb.anim_index >= 0) {
+                const auto& anim = prog.animations[static_cast<size_t>(kb.anim_index)];
+                if (pressed) {
+                    store.SetAnimationPlaying(prog.mod_id, anim.id, true, false, &res.commands, EventSource::Keyboard);
+                    res.commands.push_back({RuntimeCommand::Kind::PlayAnim, prog.mod_id,
+                                            anim.id, 0.0, EventSource::Keyboard});
+                    const bool already_tracked = std::any_of(
+                        active_hold_anims_.begin(), active_hold_anims_.end(),
+                        [&](const ActiveHoldAnim& h) {
+                            return h.vk == vk && h.mod_id == prog.mod_id && h.anim_id == anim.id;
+                        });
+                    if (!already_tracked) {
+                        active_hold_anims_.push_back({vk, prog.mod_id, anim.id});
+                        active_hold_count_.store(static_cast<uint32_t>(active_hold_anims_.size()), std::memory_order_release);
+                    }
+                } else if (!released_tracked_hold) {
+                    store.SetAnimationPlaying(prog.mod_id, anim.id, false, true, &res.commands, EventSource::Keyboard);
+                    res.commands.push_back({RuntimeCommand::Kind::StopAnim, prog.mod_id,
+                                            anim.id, 0.0, EventSource::Keyboard});
+                }
+                res.consumed = true;
+                continue;
+            }
 
             const bool want_press = (kb.trigger != KeyTriggerType::Release);
             if (pressed != want_press) continue;

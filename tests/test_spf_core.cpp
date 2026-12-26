@@ -11490,7 +11490,8 @@ void TestLayeredAdditiveAnimAndMorphCoexistence() {
             float rate,
             float,
             float,
-            PhysicsPhase phase = PhysicsPhase::Auto) override {
+            PhysicsPhase phase = PhysicsPhase::Auto,
+            const std::string& = {}) override {
             (void)comp;
             play_calls.push_back({ue_asset_path, mode, slot_name, phase, loop, rate});
             played_anims.push_back(ue_asset_path);
@@ -11619,7 +11620,8 @@ void TestUnifiedAnimExpressionSpeedWhenAndIkCoupling() {
             float rate,
             float,
             float,
-            PhysicsPhase phase = PhysicsPhase::Auto) override {
+            PhysicsPhase phase = PhysicsPhase::Auto,
+            const std::string& = {}) override {
             play_calls.push_back({ue_asset_path, mode, slot_name, phase, loop, rate});
         }
         void StopCharacterAnimationAsset(UeComponentHandle, const std::string& ue_asset_path, float) override {
@@ -11939,7 +11941,8 @@ void TestOptimalArchPhase1To4HardeningAndComposition() {
             void StopAnimationAsset(UeComponentHandle, const std::string&) override {}
             void PlayCharacterAnimationAsset(
                 UeComponentHandle, const std::string& path, AnimPlayMode, const std::string&,
-                bool, float, float, float, PhysicsPhase = PhysicsPhase::Auto) override {
+                bool, float, float, float, PhysicsPhase = PhysicsPhase::Auto,
+                const std::string& = {}) override {
                 played_anims.push_back(path);
             }
             void StopCharacterAnimationAsset(UeComponentHandle, const std::string& path, float) override {
@@ -16207,6 +16210,606 @@ void TestMultiLanguageI18nGlossaryAndExtensions() {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+void TestNativeActionAndFacialExpressionSystem() {
+    // 1) Compiler validation: component=, section=, stop_on_release=, sync_anim=
+    {
+        const char* valid_ini = R"(
+[Mod]
+format=1
+id=FacialActionCompileTest
+name=FacialActionCompileTest
+type=mod
+
+[TargetMesh]
+meshes=/Game/ArtRes/CharRes/Hero/Rosy/SK_RosyDefault_C_Body01
+
+[MorphFaceSmile]
+component=face
+channel=Face_Smile
+default=0.0
+min=0.0
+max=1.0
+
+[MorphHeadBlink]
+component=head
+channel=Face_Blink
+default=0.0
+
+[MorphHairFluff]
+component=hair
+channel=Hair_Fluff
+default=0.25
+
+[AnimVarFaceWeight]
+component=face
+property=SpfFaceWeight
+value=$morph_face_smile
+
+[AnimationFaceSmile]
+component=face
+asset=/Game/ArtRes/AnimRes/Hero/Rosy/PlotEdit/Facial/AN_Plot_Rosy_ES_Smile
+slot=DefaultSlot
+loop=true
+blend_in=0.15
+blend_out=0.2
+
+[AnimationWave]
+component=body
+asset=/Game/Mods/Rosy/AM_Wave
+slot=DefaultUpperBody
+section=Loop
+key=F7
+modifier=Alt
+stop_on_release=true
+sync_anim=FaceSmile, AnimationFaceSmile
+loop=true
+)";
+        IniDocument doc;
+        ModProgram prog;
+        Check(ParseIniText(valid_ini, "facial_valid.ini", doc) && CompileModProgramFromIni(doc, "", prog),
+              "facial_action_valid_ini_compiles");
+        Check(prog.morph_bindings.size() == 3 &&
+                  prog.morph_bindings[0].target_component == MeshComponentTarget::Face &&
+                  prog.morph_bindings[1].target_component == MeshComponentTarget::Face &&
+                  prog.morph_bindings[2].target_component == MeshComponentTarget::Hair,
+              "facial_action_morph_component_targets_parsed");
+        Check(prog.anim_vars.size() == 1 &&
+                  prog.anim_vars[0].target_component == MeshComponentTarget::Face,
+              "facial_action_animvar_component_target_parsed");
+        Check(prog.animations.size() == 2 &&
+                  prog.animations[0].target_component == MeshComponentTarget::Face &&
+                  prog.animations[1].target_component == MeshComponentTarget::Body &&
+                  prog.animations[1].section_name == "Loop" &&
+                  prog.animations[1].stop_on_release &&
+                  prog.animations[1].sync_anims.size() == 1 &&
+                  EqualsIgnoreCase(prog.animations[1].sync_anims[0], "FaceSmile"),
+              "facial_action_anim_fields_and_dedup_sync_parsed");
+        bool has_hold_kb = false;
+        for (const auto& kb : prog.key_bindings) {
+            if (kb.anim_index == 1 && kb.trigger == KeyTriggerType::Hold) has_hold_kb = true;
+        }
+        Check(has_hold_kb, "facial_action_stop_on_release_registers_hold_trigger");
+    }
+
+    // 2) Negative compiler diagnostics: invalid component, unknown sync_anim, self-referencing sync_anim
+    {
+        auto expect_compile_fail = [](const char* ini_txt, const char* substr, const char* test_name) {
+            IniDocument d;
+            ModProgram p;
+            const bool ok = ParseIniText(ini_txt, "bad.ini", d) && CompileModProgramFromIni(d, "", p);
+            bool found_msg = false;
+            for (const auto& diag : p.diagnostics) {
+                if (diag.message.find(substr) != std::string::npos) found_msg = true;
+            }
+            Check(!ok && found_msg, test_name);
+        };
+        expect_compile_fail(
+            "[Mod]\nformat=1\nid=BadComp1\nname=BadComp1\ntype=mod\n"
+            "[MorphA]\ncomponent=shoulder\nchannel=A\n",
+            "Invalid component target", "facial_action_rejects_invalid_morph_component");
+        expect_compile_fail(
+            "[Mod]\nformat=1\nid=BadComp2\nname=BadComp2\ntype=mod\n"
+            "[AnimVarA]\ncomponent=wing\nproperty=P\nvalue=1.0\n",
+            "Invalid component target", "facial_action_rejects_invalid_animvar_component");
+        expect_compile_fail(
+            "[Mod]\nformat=1\nid=BadComp3\nname=BadComp3\ntype=mod\n"
+            "[AnimationA]\ncomponent=foot\nasset=/Game/A\n",
+            "Invalid component target", "facial_action_rejects_invalid_anim_component");
+        expect_compile_fail(
+            "[Mod]\nformat=1\nid=BadSync1\nname=BadSync1\ntype=mod\n"
+            "[AnimationA]\nasset=/Game/A\nsync_anim=DoesNotExist\n",
+            "Unknown animation referenced in sync_anim", "facial_action_rejects_unknown_sync_anim");
+        expect_compile_fail(
+            "[Mod]\nformat=1\nid=BadSync2\nname=BadSync2\ntype=mod\n"
+            "[AnimationA]\nasset=/Game/A\nsync_anim=A\n",
+            "cannot reference itself", "facial_action_rejects_self_sync_anim");
+    }
+
+    // 3) Full runtime simulation: Sibling Face/Hair routing, Slot isolation, Montage section,
+    //    Hold press/release (modifier-released-first), Cycle-safe sync_anim, LeaderPose fallback,
+    //    ToggleGroup expression switching, F11 pause restore & Body unregister cleanup!
+    constexpr UeComponentHandle kBody = 0x9001ULL;
+    constexpr UeComponentHandle kFace = 0x9002ULL;
+    constexpr UeComponentHandle kHair = 0x9003ULL;
+    struct FacialMockBackend : public IUeEngineBackend {
+        bool face_has_anim_inst = true;
+        struct PlayEv {
+            UeComponentHandle comp = 0;
+            std::string asset;
+            std::string slot;
+            std::string section;
+            bool loop = false;
+        };
+        struct StopEv {
+            UeComponentHandle comp = 0;
+            std::string asset;
+        };
+        std::vector<PlayEv> plays;
+        std::vector<StopEv> stops;
+        std::unordered_map<UeComponentHandle, std::unordered_map<std::string, float>> morphs;
+        std::unordered_map<UeComponentHandle, std::unordered_map<std::string, double>> anim_vars;
+
+        UeComponentHandle ResolveSiblingMeshComponent(UeComponentHandle parent_comp, MeshComponentTarget target) override {
+            if (parent_comp != kBody) return (target == MeshComponentTarget::Body) ? parent_comp : 0;
+            if (target == MeshComponentTarget::Face) return kFace;
+            if (target == MeshComponentTarget::Hair) return kHair;
+            return kBody;
+        }
+        bool HasLiveAnimInstance(UeComponentHandle comp) const override {
+            if (comp == kFace) return face_has_anim_inst;
+            return true;
+        }
+        void SetMaterialSectionVisible(UeComponentHandle, int, int, bool) override {}
+        void SetMorphTargetWeight(UeComponentHandle comp, const std::string& morph_name, float weight) override {
+            morphs[comp][morph_name] = weight;
+        }
+        void SetMaterialScalarParam(UeComponentHandle, int, const std::string&, float) override {}
+        void SetAnimInstanceScalarProperty(UeComponentHandle comp, const std::string& prop_name, double value) override {
+            anim_vars[comp][prop_name] = value;
+        }
+        UeComponentHandle SpawnAndAttachMesh(
+            UeComponentHandle, const std::string&, const std::string&, bool,
+            const std::array<float, 9>&, const std::string&, const std::string&) override { return 0; }
+        void SetAttachmentVisible(UeComponentHandle, bool) override {}
+        void DestroyAttachment(UeComponentHandle) override {}
+        void PlayAnimationAsset(UeComponentHandle, const std::string&, AnimPlayMode, bool, float) override {}
+        void StopAnimationAsset(UeComponentHandle, const std::string&) override {}
+        void PlayCharacterAnimationAsset(
+            UeComponentHandle comp, const std::string& ue_asset_path, AnimPlayMode,
+            const std::string& slot_name, bool loop, float, float, float,
+            PhysicsPhase = PhysicsPhase::Auto, const std::string& section_name = {}) override {
+            plays.push_back({comp, ue_asset_path, slot_name, section_name, loop});
+        }
+        void StopCharacterAnimationAsset(UeComponentHandle comp, const std::string& ue_asset_path, float) override {
+            stops.push_back({comp, ue_asset_path});
+        }
+        UeAnimInstanceHandle CreateSecondaryAnimInstance(UeComponentHandle, const std::string&) override { return 0; }
+        void DestroySecondaryAnimInstance(UeComponentHandle, UeAnimInstanceHandle) override {}
+        void ResetSecondaryDynamics(UeAnimInstanceHandle) override {}
+    };
+
+    const char* rt_ini = R"(
+[Mod]
+format=1
+id=RosyExprRuntimeTest
+name=RosyExprRuntimeTest
+type=mod
+
+[TargetMesh]
+meshes=/Game/ArtRes/CharRes/Hero/Rosy/SK_RosyDefault_C_Body01
+
+[ToggleGroupExpr]
+id=expr
+label=表情
+state.0.label=默认
+state.1.label=微笑
+state.2.label=害羞
+
+[MorphFaceBlush]
+component=face
+channel=Face_Blush
+default=0.4
+
+[MorphHairBangs]
+component=hair
+channel=Hair_Bangs
+default=0.3
+
+[AnimVarFaceAlpha]
+component=face
+property=SpfFaceAlpha
+value=$morph_face_blush
+
+[AnimationExprSmile]
+component=face
+asset=/Game/ArtRes/AnimRes/Hero/Rosy/PlotEdit/Facial/AN_Plot_Rosy_ES_Smile
+slot=DefaultSlot
+loop=true
+auto=true
+when=$group_expr == 1
+
+[AnimationExprShy]
+component=face
+asset=/Game/ArtRes/AnimRes/Hero/Rosy/PlotEdit/Facial/AN_Plot_Rosy_ES_Shy
+slot=DefaultSlot
+loop=true
+auto=true
+when=$group_expr == 2
+
+[AnimationHoldWave]
+component=body
+asset=/Game/Mods/Rosy/AM_Wave
+slot=DefaultSlot
+section=WaveLoop
+key=F7
+modifier=Alt
+stop_on_release=true
+sync_anim=WaveFace
+loop=true
+
+[AnimationWaveFace]
+component=face
+asset=/Game/ArtRes/AnimRes/Hero/Rosy/PlotEdit/Facial/AN_Plot_Rosy_ES_Laugh
+slot=DefaultSlot
+loop=true
+
+[AnimationCycleA]
+component=body
+asset=/Game/Mods/Rosy/AM_CycleA
+slot=DefaultUpperBody
+sync_anim=CycleB
+loop=true
+
+[AnimationCycleB]
+component=face
+asset=/Game/ArtRes/AnimRes/Hero/Rosy/PlotEdit/Facial/AN_Plot_Rosy_EA_Blink
+slot=DefaultUpperBody
+sync_anim=CycleA
+loop=true
+)";
+    IniDocument rdoc;
+    ModProgram rprog;
+    Check(ParseIniText(rt_ini, "rosy_expr_rt.ini", rdoc) && CompileModProgramFromIni(rdoc, "", rprog),
+          "facial_rt_ini_compiles");
+
+    SpfStateStore store;
+    store.PublishGeneration({rprog});
+    FacialMockBackend backend;
+    SpfUeRuntime rt;
+    rt.SetBackend(&backend);
+    ExprEvalContext env;
+
+    // Bind Body mesh -> Frame 0 applies Face/Hair morphs & Face AnimVar to sibling handles!
+    Check(rt.OnComponentMeshBound(
+              kBody,
+              "/Game/ArtRes/CharRes/Hero/Rosy/SK_RosyDefault_C_Body01",
+              "SK_RosyDefault_C_Body01", EntitySource::World, false, false, store, env, true),
+          "facial_rt_body_bound");
+    Check(std::fabs(backend.morphs[kFace]["Face_Blush"] - 0.4f) < 1e-3f &&
+              std::fabs(backend.morphs[kHair]["Hair_Bangs"] - 0.3f) < 1e-3f &&
+              std::fabs(backend.anim_vars[kFace]["SpfFaceAlpha"] - 0.4) < 1e-3 &&
+              backend.morphs[kBody].empty(),
+          "facial_rt_sibling_morphs_and_animvar_routed_to_face_and_hair");
+    Check(backend.plays.empty(), "facial_rt_no_expr_played_when_group_is_0");
+
+    // 3a) Hold-to-play (Alt+F7): press starts Body AM_Wave (section=WaveLoop) + synced Face AN_Plot_Rosy_ES_Laugh
+    //     Both use slot=DefaultSlot on DIFFERENT components (Body vs Face) -> ZERO slot preemption!
+    SpfInputRouter router;
+    const std::unordered_set<std::string> active_mods = {"RosyExprRuntimeTest"};
+    const auto down_res = router.OnKeyEvent(VK_F7, true, kModAlt, store, env, &active_mods);
+    Check(down_res.consumed && !down_res.commands.empty(), "facial_rt_hold_key_down_consumed");
+    rt.ApplyCommands(down_res.commands, store, env);
+    Check(backend.plays.size() == 2 && backend.stops.empty() &&
+              backend.plays[0].comp == kBody &&
+              backend.plays[0].asset == "/Game/Mods/Rosy/AM_Wave" &&
+              backend.plays[0].section == "WaveLoop" &&
+              backend.plays[1].comp == kFace &&
+              backend.plays[1].asset == "/Game/ArtRes/AnimRes/Hero/Rosy/PlotEdit/Facial/AN_Plot_Rosy_ES_Laugh",
+          "facial_rt_hold_press_plays_body_with_section_and_synced_face_without_slot_conflict");
+
+    // Release Alt BEFORE releasing F7 (modifier-released-first!) -> STILL stops BOTH Body and Face cleanly!
+    backend.plays.clear();
+    backend.stops.clear();
+    const auto up_res = router.OnKeyEvent(VK_F7, false, kModNone, store, env, &active_mods);
+    Check(up_res.consumed && !up_res.commands.empty(), "facial_rt_hold_release_alt_first_consumed");
+    rt.ApplyCommands(up_res.commands, store, env);
+    Check(backend.stops.size() == 2 &&
+              backend.stops[0].comp == kBody &&
+              backend.stops[1].comp == kFace,
+          "facial_rt_hold_release_stops_both_body_and_face");
+
+    // 3b) Cycle-safe sync_anim (CycleA <-> CycleB) terminates cleanly on Play and Stop
+    backend.plays.clear();
+    backend.stops.clear();
+    std::vector<RuntimeCommand> cyc_cmds;
+    store.SetAnimationPlaying("RosyExprRuntimeTest", "CycleA", true, false, &cyc_cmds);
+    cyc_cmds.push_back({RuntimeCommand::Kind::PlayAnim, "RosyExprRuntimeTest", "CycleA", 0.0, EventSource::Panel});
+    rt.ApplyCommands(cyc_cmds, store, env);
+    Check(backend.plays.size() == 2 &&
+              backend.plays[0].comp == kBody &&
+              backend.plays[1].comp == kFace,
+          "facial_rt_cycle_sync_play_terminates_and_plays_both");
+    cyc_cmds.clear();
+    store.SetAnimationPlaying("RosyExprRuntimeTest", "CycleA", false, true, &cyc_cmds);
+    cyc_cmds.push_back({RuntimeCommand::Kind::StopAnim, "RosyExprRuntimeTest", "CycleA", 0.0, EventSource::Panel});
+    rt.ApplyCommands(cyc_cmds, store, env);
+    Check(backend.stops.size() == 2, "facial_rt_cycle_sync_stop_terminates_and_stops_both");
+
+    // 3c) ToggleGroup expression switching (0 -> 1 Smile -> 2 Shy -> 0 off)
+    backend.plays.clear();
+    backend.stops.clear();
+    std::vector<RuntimeCommand> expr_cmds;
+    Check(store.SetToggleGroupState("RosyExprRuntimeTest", 0, 1, EventSource::Panel, env, expr_cmds),
+          "facial_rt_expr_set_1");
+    rt.ApplyCommands(expr_cmds, store, env);
+    Check(backend.plays.size() == 1 && backend.plays[0].comp == kFace &&
+              backend.plays[0].asset.find("ES_Smile") != std::string::npos,
+          "facial_rt_expr_1_plays_smile_on_face");
+
+    backend.plays.clear();
+    backend.stops.clear();
+    expr_cmds.clear();
+    store.SetToggleGroupState("RosyExprRuntimeTest", 0, 2, EventSource::Panel, env, expr_cmds);
+    rt.ApplyCommands(expr_cmds, store, env);
+    Check(backend.stops.size() == 1 && backend.stops[0].comp == kFace &&
+              backend.stops[0].asset.find("ES_Smile") != std::string::npos &&
+              backend.plays.size() == 1 && backend.plays[0].comp == kFace &&
+              backend.plays[0].asset.find("ES_Shy") != std::string::npos,
+          "facial_rt_expr_2_stops_smile_and_plays_shy_on_face");
+
+    // 3d) F11 Global Pause cleanly stops Face anim and zeroes Face/Hair morphs & Face AnimVar!
+    backend.stops.clear();
+    store.SetGlobalPaused(true);
+    rt.ResyncAllComponents(store, env);
+    Check(backend.stops.size() == 1 && backend.stops[0].comp == kFace &&
+              std::fabs(backend.morphs[kFace]["Face_Blush"]) < 1e-4f &&
+              std::fabs(backend.morphs[kHair]["Hair_Bangs"]) < 1e-4f &&
+              std::fabs(backend.anim_vars[kFace]["SpfFaceAlpha"]) < 1e-4,
+          "facial_rt_f11_pause_stops_face_anim_and_zeroes_sibling_morphs_and_animvars");
+
+    // 3e) LeaderPose fallback: Face has NO own AnimInstance -> Face anim & AnimVar fall back to Body,
+    //     while Face Morphs STILL write directly to Face component!
+    store.SetGlobalPaused(false);
+    backend.face_has_anim_inst = false;
+    backend.plays.clear();
+    backend.morphs.clear();
+    backend.anim_vars.clear();
+    // F11 unpause automatically restores auto_play expression state (no manual PlayAnim needed!)
+    rt.ResyncAllComponents(store, env);
+    Check(backend.plays.size() == 1 && backend.plays[0].comp == kBody &&
+              backend.plays[0].asset.find("ES_Shy") != std::string::npos &&
+              std::fabs(backend.morphs[kFace]["Face_Blush"] - 0.4f) < 1e-3f &&
+              std::fabs(backend.anim_vars[kBody]["SpfFaceAlpha"] - 0.4) < 1e-3,
+          "facial_rt_leaderpose_fallback_plays_anim_on_body_while_keeping_morph_on_face");
+
+    // 3f) Body unregister cleanly stops active anim and zeroes Face morphs!
+    backend.face_has_anim_inst = true;
+    backend.stops.clear();
+    rt.OnComponentUnregistered(kBody, false);
+    Check(backend.stops.size() == 1 &&
+              std::fabs(backend.morphs[kFace]["Face_Blush"]) < 1e-4f,
+          "facial_rt_unregister_stops_anim_and_zeroes_face_morphs");
+
+    // 4) Pre-release audit regressions:
+    //    - Multi-section Montage (same asset, different sections) MUST NOT self-kill & MUST hand off in-place!
+    //    - Live costume swap (in_ue_lifecycle_hook=true) MUST defer sibling Face anim/morph cleanup & drain cleanly!
+    //    - sync_anim= MUST respect parent when= gate!
+    //    - F11 unpause MUST restore unconditional sync_anim companion & recompute anim.*.playing consumers!
+    //    - stop_on_release=true (Hold) MUST release cleanly on panel open, focus loss, and off-screen!
+    {
+        const char* kAuditIni = R"(
+[Mod]
+format=1
+id=AuditAnimMod
+name=AuditAnimMod
+
+[TargetMesh]
+meshes=/Game/Char/SK_AuditBody
+
+[ParameterPose]
+variable=$pose
+type=int
+default=1
+min=0
+max=2
+
+[ParameterCombat]
+variable=$combat
+type=bool
+default=0
+
+[ParameterDerivedAnimFlag]
+variable=$derived_flag
+type=float
+value=anim.SyncFace.playing
+
+[AnimationPoseA]
+id=PoseA
+asset=/Game/Anim/AM_SharedPoses
+section=PoseA
+loop=true
+auto=true
+when=$pose == 1
+
+[AnimationPoseB]
+id=PoseB
+asset=/Game/Anim/AM_SharedPoses
+section=PoseB
+loop=true
+auto=true
+when=$pose == 2
+
+[AnimationGatedParent]
+id=GatedParent
+asset=/Game/Anim/AM_CombatBody
+when=$combat == 1
+sync_anim=GatedFace
+
+[AnimationGatedFace]
+id=GatedFace
+component=face
+asset=/Game/Anim/AS_CombatFace
+loop=true
+
+[AnimationAutoRoot]
+id=AutoRoot
+asset=/Game/Anim/AM_AutoIdle
+slot=SpfAutoSlot
+loop=true
+auto=true
+sync_anim=SyncFace
+
+[AnimationSyncFace]
+id=SyncFace
+component=face
+asset=/Game/Anim/AS_SyncFace
+slot=SpfFaceSlot
+loop=true
+
+[AnimationHoldEmote]
+id=HoldEmote
+asset=/Game/Anim/AM_HoldWave
+slot=SpfHoldSlot
+key=H
+stop_on_release=true
+
+[MorphFaceTest]
+component=face
+channel=Face_Smile
+default=0.75
+)";
+        IniDocument adoc;
+        ModProgram aprog;
+        Check(ParseIniText(kAuditIni, "AuditAnimMod/mod.ini", adoc) &&
+                  CompileModProgramFromIni(adoc, "AuditAnimMod", aprog),
+              "audit_anim_compile_ok");
+        SpfStateStore astore;
+        astore.PublishGeneration({aprog});
+        SpfUeRuntime art;
+        art.SetBackend(&backend);
+        backend.plays.clear();
+        backend.stops.clear();
+        backend.morphs.clear();
+        backend.face_has_anim_inst = true;
+
+        // 4a) Multi-section Montage: PoseA plays on initial bind and MUST NOT be killed by inactive PoseB!
+        Check(art.OnComponentMeshBound(kBody, "/Game/Char/SK_AuditBody", "SK_AuditBody",
+                                       EntitySource::World, false, false, astore, env, true),
+              "audit_anim_bind_ok");
+        bool pose_a_played = false;
+        for (const auto& p : backend.plays) {
+            if (p.asset == "/Game/Anim/AM_SharedPoses" && p.section == "PoseA") pose_a_played = true;
+        }
+        bool shared_stopped = false;
+        for (const auto& s : backend.stops) {
+            if (s.asset == "/Game/Anim/AM_SharedPoses") shared_stopped = true;
+        }
+        Check(pose_a_played && !shared_stopped, "audit_multisection_pose_a_not_killed_by_pose_b");
+
+        // 4b) Switching $pose 1 -> 2 hands off to PoseB in-place WITHOUT calling StopCharacterAnimationAsset!
+        const int pose_idx = aprog.var_to_index.at("$pose");
+        backend.plays.clear();
+        backend.stops.clear();
+        std::vector<RuntimeCommand> acmds;
+        astore.SetParameterValue("AuditAnimMod", pose_idx, 2.0, EventSource::Panel, env, acmds);
+        art.ApplyCommands(acmds, astore, env);
+        bool pose_b_played = false;
+        for (const auto& p : backend.plays) {
+            if (p.asset == "/Game/Anim/AM_SharedPoses" && p.section == "PoseB") pose_b_played = true;
+        }
+        shared_stopped = false;
+        for (const auto& s : backend.stops) {
+            if (s.asset == "/Game/Anim/AM_SharedPoses") shared_stopped = true;
+        }
+        Check(pose_b_played && !shared_stopped, "audit_multisection_handoff_inplace_without_stop");
+
+        // 4c) Setting $pose = 0 cleanly stops the shared Montage
+        backend.stops.clear();
+        acmds.clear();
+        astore.SetParameterValue("AuditAnimMod", pose_idx, 0.0, EventSource::Panel, env, acmds);
+        art.ApplyCommands(acmds, astore, env);
+        shared_stopped = false;
+        for (const auto& s : backend.stops) {
+            if (s.asset == "/Game/Anim/AM_SharedPoses") shared_stopped = true;
+        }
+        Check(shared_stopped, "audit_multisection_stops_cleanly_when_none_active");
+
+        // 4d) sync_anim= respects parent's when= gate ($combat == 0 -> GatedFace MUST NOT start!)
+        backend.plays.clear();
+        acmds.clear();
+        astore.SetAnimationPlaying("AuditAnimMod", "GatedParent", true, false, &acmds, EventSource::Panel);
+        acmds.push_back({RuntimeCommand::Kind::PlayAnim, "AuditAnimMod", "GatedParent", 0.0, EventSource::Panel});
+        art.ApplyCommands(acmds, astore, env);
+        bool gated_face_played = false;
+        for (const auto& p : backend.plays) {
+            if (p.asset == "/Game/Anim/AS_CombatFace") gated_face_played = true;
+        }
+        const int gface_idx = aprog.anim_to_index.at("gatedface");
+        Check(!gated_face_played && !astore.IsAnimationPlaying("AuditAnimMod", gface_idx),
+              "audit_sync_anim_respects_parent_when_gate");
+
+        // 4e) F11 pause/unpause restores unconditional sync_anim companion & recomputes derived anim.*.playing!
+        const int sface_idx = aprog.anim_to_index.at("syncface");
+        const auto* ast_before = astore.FindState("AuditAnimMod");
+        const int dflag_idx = aprog.var_to_index.at("$derived_flag");
+        Check(ast_before && astore.IsAnimationPlaying("AuditAnimMod", sface_idx) &&
+                  std::fabs(ast_before->effective[static_cast<size_t>(dflag_idx)] - 1.0) < 1e-4,
+              "audit_f11_initial_sync_anim_and_derived_flag");
+        astore.SetGlobalPaused(true);
+        Check(!astore.IsAnimationPlaying("AuditAnimMod", sface_idx) &&
+                  std::fabs(astore.FindState("AuditAnimMod")->effective[static_cast<size_t>(dflag_idx)]) < 1e-4,
+              "audit_f11_pause_clears_sync_anim_and_derived_flag");
+        astore.SetGlobalPaused(false);
+        Check(astore.IsAnimationPlaying("AuditAnimMod", sface_idx) &&
+                  std::fabs(astore.FindState("AuditAnimMod")->effective[static_cast<size_t>(dflag_idx)] - 1.0) < 1e-4,
+              "audit_f11_unpause_restores_sync_anim_and_derived_flag");
+
+        // 4f) Hold (stop_on_release=true) releases cleanly even if panel opens or character goes off-screen!
+        SpfInputRouter arouter;
+        arouter.SetGlobalConfig(GlobalConfig::Defaults());
+        std::unordered_set<std::string> on_screen = {"AuditAnimMod"};
+        std::unordered_set<std::string> empty_screen;
+        const int hold_idx = aprog.anim_to_index.at("holdemote");
+        auto press_res = arouter.OnKeyEvent('H', true, 0, astore, env, &on_screen, &on_screen);
+        Check(press_res.consumed && astore.IsAnimationPlaying("AuditAnimMod", hold_idx) &&
+                  arouter.HasActiveHoldForVk('H'),
+              "audit_hold_press_starts_and_tracks");
+        // Now open panel + character walks off-screen BEFORE key release
+        arouter.SetPanelOpen(true);
+        auto rel_res = arouter.OnKeyEvent('H', false, 0, astore, env, &empty_screen, &empty_screen);
+        Check(rel_res.consumed && !astore.IsAnimationPlaying("AuditAnimMod", hold_idx) &&
+                  !arouter.HasAnyActiveHold(),
+              "audit_hold_release_succeeds_even_with_panel_open_and_offscreen");
+        // Focus loss mid-hold also releases via ConsumeFocusLostHoldReleases
+        arouter.SetPanelOpen(false);
+        arouter.OnKeyEvent('H', true, 0, astore, env, &on_screen, &on_screen);
+        Check(astore.IsAnimationPlaying("AuditAnimMod", hold_idx), "audit_hold_repress_ok");
+        arouter.SetWindowFocused(false);
+        std::vector<RuntimeCommand> focus_cmds;
+        arouter.ConsumeFocusLostHoldReleases(astore, focus_cmds);
+        Check(!astore.IsAnimationPlaying("AuditAnimMod", hold_idx) && !arouter.HasAnyActiveHold() &&
+                  !focus_cmds.empty(),
+              "audit_hold_focus_loss_releases_animation");
+
+        // 4g) Live costume swap (in_ue_lifecycle_hook=true) defers sibling Face anim stop & morph zero,
+        //     and DrainDeferredLifecycleCleanups executes both on the next clean tick!
+        backend.stops.clear();
+        Check(std::fabs(backend.morphs[kFace]["Face_Smile"] - 0.75f) < 1e-3f, "audit_sibling_morph_set");
+        art.OnComponentUnregistered(kBody, /*in_ue_lifecycle_hook=*/true);
+        Check(art.HasDeferredLifecycleCleanups() && backend.stops.empty() &&
+                  std::fabs(backend.morphs[kFace]["Face_Smile"] - 0.75f) < 1e-3f,
+              "audit_lifecycle_hook_defers_sibling_cleanup");
+        art.DrainDeferredLifecycleCleanups();
+        bool face_anim_stopped = false;
+        for (const auto& s : backend.stops) {
+            if (s.comp == kFace && s.asset == "/Game/Anim/AS_SyncFace") face_anim_stopped = true;
+        }
+        Check(!art.HasDeferredLifecycleCleanups() && face_anim_stopped &&
+                  std::fabs(backend.morphs[kFace]["Face_Smile"]) < 1e-4f,
+              "audit_deferred_drain_stops_sibling_anim_and_zeroes_morph");
+    }
+}
+
 void RunTestGuarded(const char* name, void (*fn)()) {
     __try {
         fn();
@@ -16280,6 +16883,7 @@ int main() {
     SPF_RUN_TEST(TestPooledHiddenActorAutoSleepAndWakeup);
     SPF_RUN_TEST(TestEmbeddedSeedPackBootstrapAndUpgrade);
     SPF_RUN_TEST(TestMultiLanguageI18nGlossaryAndExtensions);
+    SPF_RUN_TEST(TestNativeActionAndFacialExpressionSystem);
 #undef SPF_RUN_TEST
 
     std::printf("[SPF Core Tests] PASS=%d  FAIL=%d\n", g_pass, g_fail);

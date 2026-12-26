@@ -160,6 +160,7 @@ struct MorphBindingDecl {
     std::string label;
     LocalizedAlts label_i18n;
     std::string icon;
+    MeshComponentTarget target_component = MeshComponentTarget::Body;
     int param_index = -1;
     CompiledExpression value_expr; // If direct binding expression
 };
@@ -170,6 +171,7 @@ struct MorphBindingDecl {
 struct AnimVarBindingDecl {
     std::string section_id;
     std::string property_name;
+    MeshComponentTarget target_component = MeshComponentTarget::Body;
     bool is_vector = false; // false: scalar/bool (value=), true: FVector/FRotator (vector=x,y,z)
     CompiledExpression when_expr; // When false, writes 0 / (0,0,0) so cutscene/disabled poses stay untouched
     CompiledExpression value_expr;
@@ -373,11 +375,14 @@ struct AnimationDecl {
     LocalizedAlts label_i18n;
     std::string ue_asset_path; // 100% UE native UAnimSequence / UAnimMontage (/Game/...)
     std::string slot_name = "DefaultSlot"; // UE AnimGraph slot name for PlaySlotAnimationAsDynamicMontage
+    std::string section_name;              // Optional starting Montage section (UAnimInstance::Montage_JumpToSection)
+    MeshComponentTarget target_component = MeshComponentTarget::Body;
     AnimPlayMode mode = AnimPlayMode::Full;
     std::vector<std::string> root_bones;
     PhysicsPhase phase = PhysicsPhase::Pre;
     bool loop = false;
     bool auto_play = false;
+    bool stop_on_release = false;   // When true + hotkey bound: Hold trigger (press starts, release stops)
     bool allow_in_cutscene = false; // Default false: never interrupt story Sequencer animations!
     double duration = 1.0; // Cycle duration in seconds (for curve animations)
     double play_rate = 1.0;
@@ -385,6 +390,7 @@ struct AnimationDecl {
     double blend_out = 0.2;
     CompiledExpression speed_expr; // Optional speed=<expr> or speed_variable=$var
     CompiledExpression when_expr;  // Optional gate expression (e.g. when=$switch_anim == 1)
+    std::vector<std::string> sync_anims; // Companion [Animation*] IDs started/stopped alongside this animation
     std::vector<AnimCurveTrackDecl> tracks;
     KeyBindingSpec hotkey;
 

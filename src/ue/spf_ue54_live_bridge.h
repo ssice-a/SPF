@@ -252,6 +252,9 @@ public:
     void RegisterTrackedComponent(UeComponentHandle comp) override;
     void UnregisterTrackedComponent(UeComponentHandle comp) override;
     bool IsComponentAlive(UeComponentHandle comp) const override;
+    UeComponentHandle ResolveSiblingMeshComponent(
+        UeComponentHandle parent_comp, MeshComponentTarget target) override;
+    bool HasLiveAnimInstance(UeComponentHandle comp) const override;
     void SetMaterialSectionVisible(UeComponentHandle comp, int lod, int section_index, bool visible) override;
     bool QueryMaterialSectionVisible(UeComponentHandle comp, int lod, int section_index, bool& out_visible) override;
     bool IsComponentOnScreen(UeComponentHandle comp, EntitySource source, bool& out_on_screen) override;
@@ -399,7 +402,8 @@ public:
         float rate,
         float blend_in,
         float blend_out,
-        PhysicsPhase phase = PhysicsPhase::Auto) override;
+        PhysicsPhase phase = PhysicsPhase::Auto,
+        const std::string& section_name = {}) override;
     void StopCharacterAnimationAsset(
         UeComponentHandle comp,
         const std::string& ue_asset_path,
@@ -1117,8 +1121,15 @@ private:
         UeWeakObjectHandle montage;
         UeWeakObjectHandle anim_inst;
         bool loop = false;
+        std::string section_name;
     };
     std::unordered_map<std::string, ActiveMontageRecord> active_montages_; // "<comp>|<low_asset_path>" -> UAnimMontage + owning UAnimInstance
+    struct CachedSiblingComp {
+        UeWeakObjectHandle parent_weak{};
+        UeWeakObjectHandle sibling_weak{};
+        uint64_t negative_expire_ms = 0; // Non-zero when negatively cached (no Face/Hair sibling on this Actor)
+    };
+    std::unordered_map<uint64_t, CachedSiblingComp> sibling_comp_cache_; // key = (parent_comp << 2) | uint8_t(target)
     std::unordered_map<UeComponentHandle, SavedDisablePpabp> saved_disable_ppabp_;
     std::unordered_map<UeComponentHandle, SavedNeedInitPpabp> saved_need_init_pp_;
     std::atomic<uint32_t> saved_need_init_count_{0};

@@ -336,6 +336,7 @@ LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM 
             self->pointer_capture_mask_.store(0u, std::memory_order_release);
             self->swallowed_button_down_mask_.store(0u, std::memory_order_release);
             for (auto& s : self->swallowed_vk_down_) s.store(0u, std::memory_order_relaxed);
+            if (host.InputRouter().HasAnyActiveHold()) self->RequestGameThreadPump();
             if (host.Panel().IsOpen()) host.OverlayWindow().Wake();
         } else if (msg == WM_ACTIVATE) {
             const bool active = LOWORD(wp) != WA_INACTIVE;
@@ -344,6 +345,7 @@ LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM 
                 self->pointer_capture_mask_.store(0u, std::memory_order_release);
                 self->swallowed_button_down_mask_.store(0u, std::memory_order_release);
                 for (auto& s : self->swallowed_vk_down_) s.store(0u, std::memory_order_relaxed);
+                if (host.InputRouter().HasAnyActiveHold()) self->RequestGameThreadPump();
             }
             if (host.Panel().IsOpen()) host.OverlayWindow().Wake();
         } else if (msg == WM_MOUSEMOVE && self->pointer_tracking_enabled_.load(std::memory_order_acquire)) {

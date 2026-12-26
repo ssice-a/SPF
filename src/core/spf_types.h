@@ -84,6 +84,12 @@ enum class AnimPlayMode : uint8_t {
     MorphOnly = 3,   // Morph curves only (no skeleton pose)
 };
 
+enum class MeshComponentTarget : uint8_t {
+    Body = 0, // Primary bound skeletal mesh component (default)
+    Face = 1, // Sibling Face/Head skeletal mesh component on same Actor
+    Hair = 2, // Sibling Hair skeletal mesh component on same Actor
+};
+
 enum class KeyTriggerType : uint8_t {
     Cycle = 0,
     Press = 1,
@@ -318,6 +324,32 @@ inline AnimPlayMode ParseAnimPlayMode(std::string_view sv) {
     if (s == "additive") return AnimPlayMode::Additive;
     if (s == "morph_only" || s == "morph") return AnimPlayMode::MorphOnly;
     return AnimPlayMode::Full;
+}
+
+inline bool TryParseMeshComponentTarget(std::string_view sv, MeshComponentTarget& out) {
+    const std::string s = ToLowerAscii(TrimCopy(sv));
+    if (s.empty() || s == "body" || s == "self" || s == "default") {
+        out = MeshComponentTarget::Body;
+        return true;
+    }
+    if (s == "face" || s == "head") {
+        out = MeshComponentTarget::Face;
+        return true;
+    }
+    if (s == "hair") {
+        out = MeshComponentTarget::Hair;
+        return true;
+    }
+    return false;
+}
+
+inline const char* MeshComponentTargetName(MeshComponentTarget t) {
+    switch (t) {
+        case MeshComponentTarget::Body: return "body";
+        case MeshComponentTarget::Face: return "face";
+        case MeshComponentTarget::Hair: return "hair";
+    }
+    return "body";
 }
 
 inline const char* EventSourceToString(EventSource s) {

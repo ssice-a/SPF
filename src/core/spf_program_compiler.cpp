@@ -969,6 +969,14 @@ bool CompileModProgramFromIni(
             m.label = sec.GetString("label", m.channel);
             CollectLocalizedAlts(sec, "label", m.label_i18n);
             m.icon = sec.GetString("icon", "morph");
+            if (const auto* ce = sec.FindFirst("component")) {
+                if (!TryParseMeshComponentTarget(ce->value, m.target_component)) {
+                    out_program.diagnostics.push_back({
+                        ce->line, sec.name,
+                        "Invalid component target '" + ce->value + "' in [Morph*] (expected body, face, head, or hair)"});
+                    continue;
+                }
+            }
             const bool has_direct_value = (sec.FindFirst("value") != nullptr);
             if (!has_direct_value || sec.FindFirst("variable") != nullptr) {
                 const std::string slug = SlugifyVarName(m.channel);
@@ -1148,10 +1156,20 @@ bool CompileModProgramFromIni(
             a.mode = ParseAnimPlayMode(sec.GetString("mode", "full"));
             a.slot_name = TrimCopy(sec.GetString("slot", "DefaultSlot"));
             if (a.slot_name.empty()) a.slot_name = "DefaultSlot";
+            a.section_name = TrimCopy(sec.GetString("section", sec.GetString("montage_section")));
+            if (const auto* ce = sec.FindFirst("component")) {
+                if (!TryParseMeshComponentTarget(ce->value, a.target_component)) {
+                    out_program.diagnostics.push_back({
+                        ce->line, sec.name,
+                        "Invalid component target '" + ce->value + "' in [Animation*] (expected body, face, head, or hair)"});
+                    continue;
+                }
+            }
             a.root_bones = SplitTrimmed(sec.GetString("root_bones"), ',');
             a.phase = ParsePhysicsPhase(sec.GetString("phase", "pre"));
             a.loop = sec.GetBool("loop", false);
             a.auto_play = sec.GetBool("auto", sec.GetBool("autoplay", false));
+            a.stop_on_release = sec.GetBool("stop_on_release", false);
             a.allow_in_cutscene = sec.GetBool("allow_in_cutscene", false);
             a.duration = sec.GetDouble("duration", 1.0);
             if (a.duration <= 0.0) a.duration = 1.0;
@@ -1179,7 +1197,9 @@ bool CompileModProgramFromIni(
                 KeyBindingDecl kb;
                 kb.section_id = "anim:" + out_program.animations.back().id;
                 kb.binding = out_program.animations.back().hotkey;
-                kb.trigger = KeyTriggerType::Press;
+                kb.trigger = out_program.animations.back().stop_on_release
+                                 ? KeyTriggerType::Hold
+                                 : KeyTriggerType::Press;
                 kb.anim_index = aidx;
                 out_program.key_bindings.push_back(std::move(kb));
             }
@@ -1638,6 +1658,14 @@ bool CompileModProgramFromIni(
                 out_program.diagnostics.push_back({sec.line, sec.name, "[AnimVar*] missing property name"});
                 continue;
             }
+            if (const auto* ce = sec.FindFirst("component")) {
+                if (!TryParseMeshComponentTarget(ce->value, av.target_component)) {
+                    out_program.diagnostics.push_back({
+                        ce->line, sec.name,
+                        "Invalid component target '" + ce->value + "' in [AnimVar*] (expected body, face, head, or hair)"});
+                    continue;
+                }
+            }
             std::string err;
             if (!CompileExpression(sec.GetString("when"), var_lookup, nullptr, av.when_expr, err, interact_lookup, anim_lookup)) {
                 out_program.diagnostics.push_back({sec.line, sec.name, "AnimVar when expr error: " + err});
@@ -2016,6 +2044,38 @@ bool CompileModProgramFromIni(
                     if (!CompileExpression(we->value, var_lookup, nullptr, anim.when_expr, err, interact_lookup, anim_lookup)) {
                         out_program.diagnostics.push_back({we->line, sec.name, "Animation when expr error: " + err});
                         continue;
+                    }
+                }
+                const auto* sync_entry = sec.FindFirst("sync_anim");
+                if (!sync_entry) sync_entry = sec.FindFirst("sync_anims");
+                if (sync_entry && !TrimCopy(sync_entry->value).empty()) {
+                    for (const auto& tok : SplitTrimmed(sync_entry->value, ',')) {
+                        const std::string low_tok = ToLowerAscii(tok);
+                        auto sit = out_program.anim_to_index.find(low_tok);
+                        if (sit == out_program.anim_to_index.end()) {
+                            sit = out_program.anim_to_index.find(ToLowerAscii(StripPrefixIgnoreCase(tok, "Animation")));
+                        }
+                        if (sit == out_program.anim_to_index.end()) {
+                            out_program.diagnostics.push_back({
+                                sync_entry->line, sec.name,
+                                "Unknown animation referenced in sync_anim: '" + tok + "'"});
+                            continue;
+                        }
+                        if (sit->second == it->second) {
+                            out_program.diagnostics.push_back({
+                                sync_entry->line, sec.name,
+                                "Animation sync_anim cannot reference itself: '" + tok + "'"});
+                            continue;
+                        }
+                        const std::string& canonical_id = out_program.animations[static_cast<size_t>(sit->second)].id;
+                        bool dup = false;
+                        for (const auto& existing : anim.sync_anims) {
+                            if (EqualsIgnoreCase(existing, canonical_id)) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) anim.sync_anims.push_back(canonical_id);
                     }
                 }
 
@@ -2666,7 +2726,7 @@ bool CompileModProgramFromIni(
             }
         }
         for (const auto& anim : out_program.animations) {
-            if (!anim.ue_asset_path.empty()) {
+            if (!anim.ue_asset_path.empty() || !anim.sync_anims.empty()) {
                 mark_expr_dom(anim.speed_expr, kDomAnimations);
                 mark_expr_dom(anim.when_expr, kDomAnimations);
             }

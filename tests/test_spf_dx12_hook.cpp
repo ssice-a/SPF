@@ -595,6 +595,257 @@ int main() {
             mat_host->Shutdown();
             std::filesystem::remove_all(tmp_mat, ec);
         }
+
+        // 6) Multi-Manager Auto-Discovery, Deep Injection Paths, NTFS Junctions, Flat *.spf.ini & Persistent _SPF
+        {
+            const auto tmp_mm = std::filesystem::temp_directory_path() / "spf_multimanager_test";
+            auto cleanup_mm = [&]() {
+                // Remove junctions explicitly first (safe even for cyclic junctions!)
+                RemoveDirectoryW((tmp_mm / L"Game" / L"SilverPalace" / L"Content" / L"Paks" / L"~mods" / L"LinkedVortexMod").c_str());
+                RemoveDirectoryW((tmp_mm / L"Game" / L"SilverPalace" / L"Content" / L"Paks" / L"~mods" / L"CyclicLoop").c_str());
+                std::filesystem::remove_all(tmp_mm, ec);
+            };
+            cleanup_mm();
+
+            const auto game_sp = tmp_mm / "Game" / "SilverPalace";
+            const auto paks = game_sp / "Content" / "Paks";
+            // Deep UE4SS-style plugin install path (5 levels below SilverPalace!)
+            const auto ue4ss_plugin_dir = game_sp / "Binaries" / "Win64" / "ue4ss" / "Mods" / "SPF" / "dlls";
+            const auto external_staging = tmp_mm / "ExternalManagerStaging";
+            const auto junction_source = tmp_mm / "VortexModPool" / "VortexDress";
+            const auto env_mods_dir = tmp_mm / "EnvManagerMods";
+            std::filesystem::create_directories(ue4ss_plugin_dir, ec);
+            std::filesystem::create_directories(paks / "~mods", ec);
+            std::filesystem::create_directories(paks / "Mods", ec);
+            std::filesystem::create_directories(paks / "CustomLauncherMods", ec);
+            std::filesystem::create_directories(paks / "Hotfix", ec);
+            std::filesystem::create_directories(paks / "disabled", ec);
+            std::filesystem::create_directories(external_staging, ec);
+            std::filesystem::create_directories(junction_source, ec);
+            std::filesystem::create_directories(env_mods_dir, ec);
+
+            auto write_manifest = [&](const std::filesystem::path& file_path, const char* id, const char* mesh) {
+                std::filesystem::create_directories(file_path.parent_path(), ec);
+                std::ofstream f(file_path);
+                f << "[Mod]\nformat=1\nid=" << id << "\nname=" << id << "\ntype=mod\ncontrols=ini\n"
+                  << "[TargetBody]\nmeshes=" << mesh << "\n";
+            };
+            auto touch_f = [&](const std::filesystem::path& p) {
+                std::filesystem::create_directories(p.parent_path(), ec);
+                std::ofstream f(p, std::ios::binary);
+                f << "x";
+            };
+
+            // Flat-folder *.spf.ini mods inside ~mods (Vortex/Fluffy flat deploy style)
+            write_manifest(paks / "~mods" / "FlatA.spf.ini", "FlatModA", "/Game/Char/SK_FlatA");
+            write_manifest(paks / "~mods" / "FlatB.spf.ini", "FlatModB", "/Game/Char/SK_FlatB");
+            // Standard subfolder mod under Mods/ and unknown future manager folder CustomLauncherMods/
+            write_manifest(paks / "Mods" / "StandardMod" / "mod.ini", "StdManagerMod", "/Game/Char/SK_Std");
+            write_manifest(paks / "CustomLauncherMods" / "BrandNewMod" / "mod.ini", "UnknownManagerMod", "/Game/Char/SK_Unk");
+            // Disabled conventions that MUST be skipped across managers
+            write_manifest(paks / "disabled" / "MovedOff" / "mod.ini", "SkipDisabledDir", "/Game/Char/SK_SkipA");
+            write_manifest(paks / "~mods" / "disabled" / "InnerOff" / "mod.ini", "SkipNestedDisabledDir", "/Game/Char/SK_SkipB");
+            write_manifest(paks / "~mods" / "disabled-dash" / "mod.ini", "SkipDisabledDash", "/Game/Char/SK_SkipC");
+            write_manifest(paks / "~mods" / "OldSkin.off" / "mod.ini", "SkipOffSuffix", "/Game/Char/SK_SkipD");
+            write_manifest(paks / "~mods" / "OffPakMod" / "mod.ini", "SkipOffPakMod", "/Game/Char/SK_SkipE");
+            touch_f(paks / "~mods" / "OffPakMod" / "Skin_P.pak.off");
+            // Official engine subdir under Content\Paks MUST be skipped
+            write_manifest(paks / "Hotfix" / "ShouldNotScan" / "mod.ini", "SkipOfficialHotfix", "/Game/Char/SK_SkipF");
+            // Mod behind NTFS Directory Junction (Vortex / Symlink manager deploy!)
+            write_manifest(junction_source / "mod.ini", "JunctionVortexMod", "/Game/Char/SK_Vortex");
+            // External staging & env-injected mod dirs
+            write_manifest(external_staging / "ExtMod" / "mod.ini", "ExtraCfgMod", "/Game/Char/SK_Ext");
+            write_manifest(env_mods_dir / "EnvMod" / "mod.ini", "EnvInjectedMod", "/Game/Char/SK_Env");
+
+            // Create real NTFS Directory Junction (works without admin privileges on Windows!) + cyclic junction
+            const std::wstring j_link = (paks / L"~mods" / L"LinkedVortexMod").wstring();
+            const std::wstring j_src = junction_source.wstring();
+            const std::wstring j_cyc = (paks / L"~mods" / L"CyclicLoop").wstring();
+            const std::wstring j_cyc_target = (paks / L"~mods").wstring();
+            const std::wstring cmd1 = L"cmd /c mklink /J \"" + j_link + L"\" \"" + j_src + L"\" >nul 2>&1";
+            const std::wstring cmd2 = L"cmd /c mklink /J \"" + j_cyc + L"\" \"" + j_cyc_target + L"\" >nul 2>&1";
+            const bool made_j1 = (_wsystem(cmd1.c_str()) == 0);
+            const bool made_j2 = (_wsystem(cmd2.c_str()) == 0);
+
+            // Broadened disabled helper checks
+            Check(IsAuroraFolderNameDisabled("disabled") &&
+                      IsAuroraFolderNameDisabled("disabled-skin") &&
+                      IsAuroraFolderNameDisabled("Skin.off") &&
+                      IsOfficialPaksSubdirName("Hotfix") &&
+                      IsOfficialPaksSubdirName("DLC") &&
+                      !IsOfficialPaksSubdirName("~mods") &&
+                      !IsOfficialPaksSubdirName("AuroraMods") &&
+                      IsAuroraModFolderDisabled((paks / "~mods" / "OffPakMod").u8string()),
+                  "mm_broadened_disabled_and_official_subdir_checks");
+
+            // 6a) Fresh non-Aurora install (no AuroraMods present):
+            //     - Deep UE4SS plugin path finds Content\Paks automatically!
+            //     - Persistent data root lands in Content\Paks\_SPF (surviving Plugins\ wipes by ANY manager!)
+            //     - Auto-discovers ~mods, Mods, CustomLauncherMods + NTFS junction + flat *.spf.ini + SPF_MODS_DIR!
+            SetEnvironmentVariableW(L"SPF_MODS_DIR", env_mods_dir.wstring().c_str());
+            {
+                auto mm_host = std::make_unique<SpfRuntimeHost>();
+                Check(mm_host->Initialize(ue4ss_plugin_dir.u8string()), "mm_deep_ue4ss_host_init");
+                Check(!mm_host->PaksRootDir().empty() &&
+                          ToLowerAscii(mm_host->DataRootDir()).find("\\paks\\_spf") != std::string::npos,
+                      "mm_non_aurora_fresh_install_uses_paks_underscore_spf");
+                Check(mm_host->ActiveModDirs().size() >= 4u, "mm_discovered_all_manager_dirs_plus_env");
+                Check(mm_host->Store().FindProgram("FlatModA") != nullptr &&
+                          mm_host->Store().FindProgram("FlatModB") != nullptr &&
+                          mm_host->Store().FindProgram("StdManagerMod") != nullptr &&
+                          mm_host->Store().FindProgram("UnknownManagerMod") != nullptr &&
+                          mm_host->Store().FindProgram("EnvInjectedMod") != nullptr,
+                      "mm_loaded_flat_std_unknown_and_env_manager_mods");
+                if (made_j1) {
+                    Check(mm_host->Store().FindProgram("JunctionVortexMod") != nullptr,
+                          "mm_loaded_mod_through_ntfs_directory_junction");
+                }
+                if (made_j2) {
+                    Check(true, "mm_cyclic_directory_junction_terminated_cleanly");
+                }
+                Check(mm_host->Store().FindProgram("SkipDisabledDir") == nullptr &&
+                          mm_host->Store().FindProgram("SkipNestedDisabledDir") == nullptr &&
+                          mm_host->Store().FindProgram("SkipDisabledDash") == nullptr &&
+                          mm_host->Store().FindProgram("SkipOffSuffix") == nullptr &&
+                          mm_host->Store().FindProgram("SkipOffPakMod") == nullptr &&
+                          mm_host->Store().FindProgram("SkipOfficialHotfix") == nullptr,
+                      "mm_skipped_all_disabled_and_official_paks_subfolders");
+
+                // Add extra_mods_dirs= into spf.ini and reload -> keeps auto-discovered mods AND loads ExternalStaging!
+                GlobalConfig cfg2 = mm_host->Config();
+                cfg2.extra_mods_dirs = external_staging.u8string();
+                cfg2.auto_hot_reload = false;
+                SaveGlobalConfig((paks / "_SPF" / "spf.ini").u8string(), cfg2);
+                mm_host->ReloadConfigAndMods();
+                Check(mm_host->Store().FindProgram("ExtraCfgMod") != nullptr &&
+                          mm_host->Store().FindProgram("StdManagerMod") != nullptr,
+                      "mm_extra_mods_dirs_appends_external_manager_without_breaking_autodiscovery");
+
+                // Also verify BuildPerfSnapshot exposes active_mod_dirs and data_root_dir for Settings UI
+                const auto perf_snap = mm_host->BuildPerfSnapshot();
+                Check(!perf_snap.data_root_dir.empty() && perf_snap.active_mod_dirs.size() >= 5u,
+                      "mm_perf_snapshot_exposes_active_mod_dirs_for_ui");
+
+                mm_host->Shutdown();
+            }
+            SetEnvironmentVariableW(L"SPF_MODS_DIR", nullptr);
+
+            // 6b) Existing Aurora install migration safety:
+            //     If Content\Paks\AuroraMods\_SPF\spf.ini already exists (and Content\Paks\_SPF\spf.ini does not),
+            //     SPF MUST keep reusing AuroraMods\_SPF AND still auto-discover ~mods alongside AuroraMods!
+            std::filesystem::remove_all(paks / "_SPF", ec);
+            std::filesystem::create_directories(paks / "AuroraMods" / "_SPF", ec);
+            write_manifest(paks / "AuroraMods" / "AuroraHero" / "mod.ini", "AuroraHeroMod", "/Game/Char/SK_Aurora");
+            {
+                GlobalConfig acfg = GlobalConfig::Defaults();
+                acfg.auto_hot_reload = false;
+                SaveGlobalConfig((paks / "AuroraMods" / "_SPF" / "spf.ini").u8string(), acfg);
+            }
+            {
+                auto au_host = std::make_unique<SpfRuntimeHost>();
+                const auto aurora_plugins = game_sp / "Binaries" / "Win64" / "Plugins";
+                std::filesystem::create_directories(aurora_plugins, ec);
+                Check(au_host->Initialize(aurora_plugins.u8string()), "mm_existing_aurora_host_init");
+                Check(ToLowerAscii(au_host->DataRootDir()).find("auroramods\\_spf") != std::string::npos,
+                      "mm_existing_aurora_preserves_auroramods_spf_data_root");
+                Check(au_host->Store().FindProgram("AuroraHeroMod") != nullptr &&
+                          au_host->Store().FindProgram("StdManagerMod") != nullptr &&
+                          au_host->Store().FindProgram("FlatModA") != nullptr,
+                      "mm_existing_aurora_also_discovers_other_manager_dirs_simultaneously");
+                au_host->Shutdown();
+            }
+
+            // 6c) Explicit multi-path mods_dir= test (semicolon auto-quoted on save + pipe '|' direct syntax!)
+            {
+                const auto tmp_semi = tmp_mm / "SemiPortable";
+                std::filesystem::create_directories(tmp_semi / "SPF", ec);
+                GlobalConfig scfg = GlobalConfig::Defaults();
+                scfg.mods_dir = external_staging.u8string() + ";" + env_mods_dir.u8string();
+                scfg.auto_hot_reload = false;
+                SaveGlobalConfig((tmp_semi / "SPF" / "spf.ini").u8string(), scfg);
+                auto semi_host = std::make_unique<SpfRuntimeHost>();
+                Check(semi_host->Initialize(tmp_semi.u8string()), "mm_semicolon_mods_dir_init");
+                Check(semi_host->Store().FindProgram("ExtraCfgMod") != nullptr &&
+                          semi_host->Store().FindProgram("EnvInjectedMod") != nullptr &&
+                          semi_host->Store().FindProgram("AuroraHeroMod") == nullptr,
+                      "mm_semicolon_mods_dir_loads_only_listed_roots");
+                semi_host->Shutdown();
+
+                // Also test pipe '|' separated mods_dir directly written in spf.ini
+                {
+                    std::ofstream pini(tmp_semi / "SPF" / "spf.ini");
+                    pini << "[Paths]\nmods_dir=" << external_staging.u8string() << " | " << env_mods_dir.u8string()
+                         << "\n[Runtime]\nauto_hot_reload=false\n";
+                }
+                auto pipe_host = std::make_unique<SpfRuntimeHost>();
+                Check(pipe_host->Initialize(tmp_semi.u8string()), "mm_pipe_mods_dir_init");
+                Check(pipe_host->Store().FindProgram("ExtraCfgMod") != nullptr &&
+                          pipe_host->Store().FindProgram("EnvInjectedMod") != nullptr &&
+                          pipe_host->Store().FindProgram("AuroraHeroMod") == nullptr,
+                      "mm_pipe_mods_dir_loads_only_listed_roots");
+                pipe_host->Shutdown();
+
+                // 6d) Individually-quoted multi-paths ("Path A" | "Path B") + multiline "Copy as path" entries
+                {
+                    std::ofstream qini(tmp_semi / "SPF" / "spf.ini");
+                    qini << "[Paths]\nmods_dir=\"" << external_staging.u8string() << "\" | \""
+                         << env_mods_dir.u8string() << "\"\n"
+                         << "extra_mods_dirs=\n"
+                         << "    \"" << (paks / "~mods").u8string() << "\"\n"
+                         << "[Runtime]\nauto_hot_reload=false\n";
+                }
+                auto qhost = std::make_unique<SpfRuntimeHost>();
+                Check(qhost->Initialize(tmp_semi.u8string()), "mm_quoted_multipath_init");
+                Check(qhost->Store().FindProgram("ExtraCfgMod") != nullptr &&
+                          qhost->Store().FindProgram("EnvInjectedMod") != nullptr &&
+                          qhost->Store().FindProgram("FlatModA") != nullptr,
+                      "mm_quoted_multipath_and_multiline_copy_as_path_work");
+                qhost->Shutdown();
+
+                // 6e) Broken flat *.spf.ini sorting before a valid sibling MUST NOT hijack the sibling's mod_id!
+                {
+                    const auto flat_dir = tmp_mm / "FlatRollbackTest";
+                    std::filesystem::create_directories(flat_dir, ec);
+                    {
+                        std::ofstream bad(flat_dir / "00_Broken.spf.ini");
+                        bad << "not_a_valid_section_line_without_header\n";
+                    }
+                    write_manifest(flat_dir / "ZZ_Good.spf.ini", "GoodFlatMod", "/Game/Char/SK_GoodFlat");
+                    const auto tmp_flat_host = tmp_mm / "FlatHostPortable";
+                    std::filesystem::create_directories(tmp_flat_host / "SPF", ec);
+                    GlobalConfig fcfg = GlobalConfig::Defaults();
+                    fcfg.mods_dir = flat_dir.u8string();
+                    fcfg.auto_hot_reload = false;
+                    SaveGlobalConfig((tmp_flat_host / "SPF" / "spf.ini").u8string(), fcfg);
+                    auto fhost = std::make_unique<SpfRuntimeHost>();
+                    Check(fhost->Initialize(tmp_flat_host.u8string()), "mm_flat_broken_sibling_init");
+                    Check(fhost->Store().FindProgram("GoodFlatMod") != nullptr,
+                          "mm_flat_broken_sibling_does_not_hijack_valid_mod");
+                    fhost->Shutdown();
+                }
+
+                // 6f) Self/ancestor junction inside Content\Paks is rejected by AutoDetectModDirs
+                {
+                    const auto self_junc = paks / "BadSelfLoop";
+                    std::string jcmd = "cmd /c mklink /J \"" + self_junc.u8string() + "\" \"" + paks.u8string() + "\" >nul 2>&1";
+                    if (std::system(jcmd.c_str()) == 0) {
+                        auto jhost = std::make_unique<SpfRuntimeHost>();
+                        const auto aurora_plugins = game_sp / "Binaries" / "Win64" / "Plugins";
+                        Check(jhost->Initialize(aurora_plugins.u8string()), "mm_self_junction_init");
+                        const auto dirs = jhost->ActiveModDirs();
+                        bool contains_self_junc = false;
+                        for (const auto& d : dirs) {
+                            if (ToLowerAscii(d).find("badselfloop") != std::string::npos) contains_self_junc = true;
+                        }
+                        Check(!contains_self_junc, "mm_self_junction_to_paks_rejected");
+                        jhost->Shutdown();
+                        std::filesystem::remove(self_junc, ec);
+                    }
+                }
+            }
+
+            cleanup_mm();
+        }
     }
 
     if (hwnd) DestroyWindow(hwnd);

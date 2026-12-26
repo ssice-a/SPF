@@ -80,7 +80,8 @@ struct GlobalConfig {
     KeyBindingSpec reload_controls_key;     // Default: F10 (non-swallowing by default for Aurora compatibility)
     KeyBindingSpec toggle_global_pause_key; // Default: F11
 
-    std::string mods_dir;
+    std::string mods_dir;        // Empty / "auto" = auto-discover all manager folders under Content\Paks\; supports '|'-separated (or quoted ';'-separated) multi-paths
+    std::string extra_mods_dirs; // Optional '|'-separated (or multiline / quoted ';') extra mod roots scanned in addition to auto-discovered roots
     std::string assets_dir = "SPF\\assets";
     std::string state_file = "SPF\\state.ini";
     std::string ue_offsets_file = "SPF\\ue54_offsets.ini";

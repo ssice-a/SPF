@@ -55,19 +55,29 @@ bool InspectIoStoreUtocArchive(
     const std::string& folder_name_utf8,
     DiscoveredPakArchiveInfo& out_info);
 
-// Returns true if a single folder name matches Aurora's disabled naming convention
-// (prefixed with DISABLED_ or suffixed with .disabled, case-insensitive).
+// Returns true if a single folder name matches a disabled mod folder naming convention
+// across common mod managers (exact "disabled", prefixed with DISABLED_/DISABLED-/DISABLED ,
+// or suffixed with .disabled / .off, case-insensitive).
 bool IsAuroraFolderNameDisabled(std::string_view folder_name);
+inline bool IsModFolderNameDisabled(std::string_view folder_name) {
+    return IsAuroraFolderNameDisabled(folder_name);
+}
 
-// Returns true if Aurora Loader has disabled this mod folder (e.g. folder prefixed with DISABLED_ / ending
-// in .disabled, OR folder / nested subfolders contain *.pak.disabled / *.utoc.disabled with zero active *.pak files).
+// Returns true if a Content\Paks subdirectory name belongs to official game / non-mod engine folders
+// (e.g. DLC, Hotfix, Patch, Optional, Localization, Movies, Saved, Logs, Cache, Backup).
+bool IsOfficialPaksSubdirName(std::string_view folder_name);
+
+// Returns true if a mod manager has disabled this mod folder (e.g. folder disabled by name,
+// OR folder / nested subfolders contain *.pak.disabled / *.pak.off / *.utoc.disabled with zero active *.pak files).
 // Pure logic-only folders with only mod.ini (no .pak and no .disabled archives) return false (enabled).
 bool IsAuroraModFolderDisabled(const std::string& dir_utf8);
 
 // Returns true if an AnimBlueprint asset path belongs to a legacy ModHub toggle bridge (NOT a physics PPABP).
 bool IsModHubBridgeAbpPath(std::string_view path);
 
-// Recursively scan mods_dir subdirectories (skipping _*/.*/disabled subtrees) for folders containing .utoc archives and NO mod.ini yet.
+// Recursively scan a single mods_dir (or multiple manager roots, following NTFS junctions/symlinks safely
+// and skipping _*/.*/disabled subtrees & official pakchunk*.utoc) for folders containing .utoc archives and NO mod.ini yet.
 std::vector<DiscoveredPakArchiveInfo> ScanAuroraModsPurePaks(const std::string& mods_dir_utf8);
+std::vector<DiscoveredPakArchiveInfo> ScanModDirsPurePaks(const std::vector<std::string>& mods_dirs_utf8);
 
 } // namespace spf

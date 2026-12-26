@@ -88,8 +88,14 @@ struct SectionAppearanceState {
     std::vector<TextureOverrideItem> mat_textures;
     std::vector<MaterialOpacityOverrideItem> mat_opacities;
     std::unordered_map<std::string, double> morph_values;
+    std::unordered_map<std::string, double> face_morph_values;
+    std::unordered_map<std::string, double> hair_morph_values;
     std::unordered_map<std::string, double> anim_vars;
+    std::unordered_map<std::string, double> face_anim_vars;
+    std::unordered_map<std::string, double> hair_anim_vars;
     std::unordered_map<std::string, std::array<float, 3>> anim_vec_vars;
+    std::unordered_map<std::string, std::array<float, 3>> face_anim_vec_vars;
+    std::unordered_map<std::string, std::array<float, 3>> hair_anim_vec_vars;
     std::unordered_map<std::string, bool> physics_enabled;
     std::unordered_map<std::string, bool> attachment_visible;
     std::unordered_map<std::string, double> attachment_speed;
@@ -103,8 +109,14 @@ struct SectionAppearanceState {
         if (!mat_textures.empty()) mat_textures.clear();
         if (!mat_opacities.empty()) mat_opacities.clear();
         if (!morph_values.empty()) morph_values.clear();
+        if (!face_morph_values.empty()) face_morph_values.clear();
+        if (!hair_morph_values.empty()) hair_morph_values.clear();
         if (!anim_vars.empty()) anim_vars.clear();
+        if (!face_anim_vars.empty()) face_anim_vars.clear();
+        if (!hair_anim_vars.empty()) hair_anim_vars.clear();
         if (!anim_vec_vars.empty()) anim_vec_vars.clear();
+        if (!face_anim_vec_vars.empty()) face_anim_vec_vars.clear();
+        if (!hair_anim_vec_vars.empty()) hair_anim_vec_vars.clear();
         if (!physics_enabled.empty()) physics_enabled.clear();
         if (!attachment_visible.empty()) attachment_visible.clear();
         if (!attachment_speed.empty()) attachment_speed.clear();
@@ -233,22 +245,7 @@ class SpfStateStore {
 public:
     uint64_t Generation() const { return generation_.load(std::memory_order_acquire); }
     bool IsGlobalPaused() const { return global_paused_; }
-    void SetGlobalPaused(bool paused) {
-        if (global_paused_ == paused) return;
-        global_paused_ = paused;
-        if (!paused) return;
-        for (auto index : dynamic_programs_) {
-            if (!programs_[index].interacts.empty()) ResetInteraction(programs_[index].mod_id, {});
-        }
-        for (size_t i = 0; i < programs_.size(); ++i) {
-            for (size_t a = 0; a < programs_[i].animations.size(); ++a) {
-                if (!programs_[i].animations[a].HasCurveTracks()) {
-                    states_[i].anim_states[a].playing = false;
-                    states_[i].anim_states[a].time_sec = 0.0;
-                }
-            }
-        }
-    }
+    void SetGlobalPaused(bool paused);
 
     // Publish a brand-new set of candidate programs (F10 generation semantics):
     //   - Invalid candidate programs keep the previous valid program intact (rollback per mod)

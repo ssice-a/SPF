@@ -45,7 +45,9 @@ public:
           focus_clear_epoch_(o.focus_clear_epoch_.load(std::memory_order_acquire)),
           applied_clear_epoch_(o.applied_clear_epoch_),
           key_down_(o.key_down_),
-          key_down_mods_(o.key_down_mods_) {}
+          key_down_mods_(o.key_down_mods_),
+          active_hold_anims_(o.active_hold_anims_),
+          active_hold_count_(o.active_hold_count_.load(std::memory_order_acquire)) {}
     SpfInputRouter& operator=(const SpfInputRouter& o) {
         if (this != &o) {
             cfg_ = o.cfg_;
@@ -56,6 +58,8 @@ public:
             applied_clear_epoch_ = o.applied_clear_epoch_;
             key_down_ = o.key_down_;
             key_down_mods_ = o.key_down_mods_;
+            active_hold_anims_ = o.active_hold_anims_;
+            active_hold_count_.store(o.active_hold_count_.load(std::memory_order_acquire), std::memory_order_release);
         }
         return *this;
     }
@@ -67,6 +71,11 @@ public:
     bool IsWindowFocused() const { return focused_.load(std::memory_order_acquire); }
     bool IsPanelOpen() const { return panel_open_.load(std::memory_order_acquire); }
     bool IsTextInputActive() const { return text_input_active_.load(std::memory_order_acquire); }
+    bool HasAnyActiveHold() const { return active_hold_count_.load(std::memory_order_acquire) != 0; }
+    bool HasActiveHoldForVk(uint32_t vk) const;
+    // Releases any active KeyTriggerType::Hold animations when focus is lost, panel opens, or pausing.
+    void ReleaseAllHoldAnimations(SpfStateStore& store, std::vector<RuntimeCommand>& out_cmds);
+    void ConsumeFocusLostHoldReleases(SpfStateStore& store, std::vector<RuntimeCommand>& out_cmds);
 
     // Process a physical key transition (vk = Win32 VK_*, pressed = true on down, false on up).
     // active_mod_ids limits character-mod hotkeys to mods present/rendered in current scene;
@@ -97,6 +106,13 @@ private:
     uint32_t applied_clear_epoch_ = 0;
     std::array<uint8_t, 256> key_down_{};
     std::array<uint8_t, 256> key_down_mods_{};
+    struct ActiveHoldAnim {
+        uint32_t vk = 0;
+        std::string mod_id;
+        std::string anim_id;
+    };
+    std::vector<ActiveHoldAnim> active_hold_anims_;
+    std::atomic<uint32_t> active_hold_count_{0};
 };
 
 } // namespace spf

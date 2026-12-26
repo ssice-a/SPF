@@ -1161,6 +1161,60 @@ bool SpfUeRuntime::OnComponentMeshBound(
     return true;
 }
 
+namespace {
+
+std::vector<const AnimationDecl*> ExpandAnimWithSyncs(
+    const ModProgram& prog, const std::string& root_anim_id) {
+    std::vector<const AnimationDecl*> out;
+    auto find_anim_idx = [&](const std::string& key) -> int {
+        const std::string low = ToLowerAscii(key);
+        auto it = prog.anim_to_index.find(low);
+        if (it != prog.anim_to_index.end()) return it->second;
+        if (low.size() > 9 && low.compare(0, 9, "animation") == 0) {
+            it = prog.anim_to_index.find(low.substr(9));
+            if (it != prog.anim_to_index.end()) return it->second;
+        }
+        return -1;
+    };
+    const int root_idx = find_anim_idx(root_anim_id);
+    if (root_idx < 0 || static_cast<size_t>(root_idx) >= prog.animations.size()) return out;
+    std::vector<size_t> q;
+    std::vector<uint8_t> visited(prog.animations.size(), 0u);
+    const size_t root_i = static_cast<size_t>(root_idx);
+    q.push_back(root_i);
+    visited[root_i] = 1u;
+    for (size_t qi = 0; qi < q.size(); ++qi) {
+        const auto& cur = prog.animations[q[qi]];
+        out.push_back(&cur);
+        for (const auto& sid : cur.sync_anims) {
+            const int next_idx = find_anim_idx(sid);
+            if (next_idx < 0) continue;
+            const size_t next_i = static_cast<size_t>(next_idx);
+            if (next_i < prog.animations.size() && !visited[next_i]) {
+                visited[next_i] = 1u;
+                q.push_back(next_i);
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+UeComponentHandle SpfUeRuntime::ResolveTargetMeshComp(
+    UeComponentHandle body_comp,
+    MeshComponentTarget target,
+    bool require_anim_instance) const {
+    if (target == MeshComponentTarget::Body || !backend_ || body_comp == 0) return body_comp;
+    const UeComponentHandle sib = backend_->ResolveSiblingMeshComponent(body_comp, target);
+    if (sib == 0) return require_anim_instance ? body_comp : 0;
+    if (require_anim_instance && !backend_->HasLiveAnimInstance(sib)) {
+        // Face01/Hair01 uses LeaderPose with no own AnimInstance: fall back cleanly to Body AnimInstance!
+        return body_comp;
+    }
+    return sib;
+}
+
 void SpfUeRuntime::OnComponentUnregistered(UeComponentHandle comp, bool in_ue_lifecycle_hook) {
     const auto cancelled_slots = transitions_.CancelComponentAndCollectSlots(comp);
     if (!in_ue_lifecycle_hook && backend_ && !cancelled_slots.empty() && backend_->IsComponentAlive(comp)) {
@@ -1174,10 +1228,120 @@ void SpfUeRuntime::OnComponentUnregistered(UeComponentHandle comp, bool in_ue_li
         if (entry.second == comp) entry.second = 0;
     }
     if (auto it = owned_animations_.find(comp); it != owned_animations_.end()) {
-        if (!in_ue_lifecycle_hook && backend_ && backend_->IsComponentAlive(comp)) {
-            for (const auto& a : it->second) backend_->StopCharacterAnimationAsset(comp, a.path, a.blend_out);
+        if (backend_) {
+            for (const auto& a : it->second) {
+                const UeComponentHandle tc = a.target_comp ? a.target_comp : comp;
+                if (tc == 0) continue;
+                if (!in_ue_lifecycle_hook) {
+                    if (backend_->IsComponentAlive(tc)) {
+                        backend_->StopCharacterAnimationAsset(tc, a.path, a.blend_out);
+                    }
+                } else if (tc != comp) {
+                    // Defer sibling Face/Hair montage stop to next clean GameThread tick (zero ProcessEvent in OnRegister!).
+                    pending_sibling_anim_stops_.push_back({tc, a.path, a.blend_out});
+                }
+            }
         }
         owned_animations_.erase(it);
+    }
+    SiblingTargetHandles prev_sib{};
+    if (auto sit = last_sibling_targets_.find(comp); sit != last_sibling_targets_.end()) {
+        prev_sib = sit->second;
+        last_sibling_targets_.erase(sit);
+    }
+    if (backend_) {
+        if (auto lit = last_applied_by_mod_.find(comp); lit != last_applied_by_mod_.end()) {
+            if (!in_ue_lifecycle_hook) {
+                UeComponentHandle face_mcomp = prev_sib.face_morph_comp;
+                UeComponentHandle hair_mcomp = prev_sib.hair_morph_comp;
+                UeComponentHandle face_acomp = prev_sib.face_anim_comp;
+                UeComponentHandle hair_acomp = prev_sib.hair_anim_comp;
+                bool face_m_probed = (face_mcomp != 0), hair_m_probed = (hair_mcomp != 0);
+                bool face_a_probed = (face_acomp != 0), hair_a_probed = (hair_acomp != 0);
+                const bool body_alive = backend_->IsComponentAlive(comp);
+                for (const auto& [_, mod_state] : lit->second) {
+                    if (body_alive && !mod_state.face_morph_values.empty()) {
+                        if (!face_m_probed) { face_mcomp = ResolveTargetMeshComp(comp, MeshComponentTarget::Face, false); face_m_probed = true; }
+                        if (face_mcomp != 0 && backend_->IsComponentAlive(face_mcomp)) {
+                            for (const auto& [mn, w] : mod_state.face_morph_values) {
+                                if (std::fabs(w) > 1e-4) backend_->SetMorphTargetWeight(face_mcomp, mn, 0.0f);
+                            }
+                        }
+                    }
+                    if (body_alive && !mod_state.hair_morph_values.empty()) {
+                        if (!hair_m_probed) { hair_mcomp = ResolveTargetMeshComp(comp, MeshComponentTarget::Hair, false); hair_m_probed = true; }
+                        if (hair_mcomp != 0 && backend_->IsComponentAlive(hair_mcomp)) {
+                            for (const auto& [mn, w] : mod_state.hair_morph_values) {
+                                if (std::fabs(w) > 1e-4) backend_->SetMorphTargetWeight(hair_mcomp, mn, 0.0f);
+                            }
+                        }
+                    }
+                    if (body_alive && (!mod_state.face_anim_vars.empty() || !mod_state.face_anim_vec_vars.empty())) {
+                        if (!face_a_probed) { face_acomp = ResolveTargetMeshComp(comp, MeshComponentTarget::Face, true); face_a_probed = true; }
+                        if (face_acomp != 0 && face_acomp != comp && backend_->IsComponentAlive(face_acomp)) {
+                            for (const auto& [pn, v] : mod_state.face_anim_vars) {
+                                if (std::fabs(v) > 1e-4) backend_->SetAnimInstanceScalarProperty(face_acomp, pn, 0.0);
+                            }
+                            for (const auto& [pn, _v] : mod_state.face_anim_vec_vars) {
+                                backend_->SetAnimInstanceVectorProperty(face_acomp, pn, 0.0f, 0.0f, 0.0f);
+                            }
+                        }
+                    }
+                    if (body_alive && (!mod_state.hair_anim_vars.empty() || !mod_state.hair_anim_vec_vars.empty())) {
+                        if (!hair_a_probed) { hair_acomp = ResolveTargetMeshComp(comp, MeshComponentTarget::Hair, true); hair_a_probed = true; }
+                        if (hair_acomp != 0 && hair_acomp != comp && backend_->IsComponentAlive(hair_acomp)) {
+                            for (const auto& [pn, v] : mod_state.hair_anim_vars) {
+                                if (std::fabs(v) > 1e-4) backend_->SetAnimInstanceScalarProperty(hair_acomp, pn, 0.0);
+                            }
+                            for (const auto& [pn, _v] : mod_state.hair_anim_vec_vars) {
+                                backend_->SetAnimInstanceVectorProperty(hair_acomp, pn, 0.0f, 0.0f, 0.0f);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Live costume swap inside OnRegister / SetSkinnedAssetAndUpdate: queue deferred sibling resets
+                // using already-cached sibling handles (zero ProcessEvent re-entrancy!).
+                auto queue_sibling_reset = [&](UeComponentHandle sib,
+                                               const std::unordered_map<std::string, double>& morphs,
+                                               const std::unordered_map<std::string, double>& sc_vars,
+                                               const std::unordered_map<std::string, std::array<float, 3>>& vec_vars) {
+                    if (sib == 0 || sib == comp) return;
+                    DeferredSiblingZeroReset req;
+                    req.target_comp = sib;
+                    for (const auto& [mn, w] : morphs) {
+                        if (std::fabs(w) > 1e-4) req.morph_names.push_back(mn);
+                    }
+                    for (const auto& [pn, v] : sc_vars) {
+                        if (std::fabs(v) > 1e-4) req.scalar_var_names.push_back(pn);
+                    }
+                    for (const auto& [pn, v3] : vec_vars) {
+                        if (std::fabs(v3[0]) > 1e-4f || std::fabs(v3[1]) > 1e-4f || std::fabs(v3[2]) > 1e-4f) {
+                            req.vec_var_names.push_back(pn);
+                        }
+                    }
+                    if (!req.morph_names.empty() || !req.scalar_var_names.empty() || !req.vec_var_names.empty()) {
+                        pending_sibling_zero_resets_.push_back(std::move(req));
+                    }
+                };
+                static const std::unordered_map<std::string, double> kEmptyMap;
+                static const std::unordered_map<std::string, std::array<float, 3>> kEmptyVecMap;
+                for (const auto& [_, mod_state] : lit->second) {
+                    if (!mod_state.face_morph_values.empty()) {
+                        queue_sibling_reset(prev_sib.face_morph_comp, mod_state.face_morph_values, kEmptyMap, kEmptyVecMap);
+                    }
+                    if (!mod_state.hair_morph_values.empty()) {
+                        queue_sibling_reset(prev_sib.hair_morph_comp, mod_state.hair_morph_values, kEmptyMap, kEmptyVecMap);
+                    }
+                    if (!mod_state.face_anim_vars.empty() || !mod_state.face_anim_vec_vars.empty()) {
+                        queue_sibling_reset(prev_sib.face_anim_comp, kEmptyMap, mod_state.face_anim_vars, mod_state.face_anim_vec_vars);
+                    }
+                    if (!mod_state.hair_anim_vars.empty() || !mod_state.hair_anim_vec_vars.empty()) {
+                        queue_sibling_reset(prev_sib.hair_anim_comp, kEmptyMap, mod_state.hair_anim_vars, mod_state.hair_anim_vec_vars);
+                    }
+                }
+            }
+        }
     }
     if (!in_ue_lifecycle_hook) {
         DestroyAllAttachments(comp);
@@ -1697,26 +1861,41 @@ void SpfUeRuntime::ApplyCommands(
         } else if (cmd.kind == RuntimeCommand::Kind::PlayAnim || cmd.kind == RuntimeCommand::Kind::StopAnim) {
             const ModProgram* prog = store.FindProgram(cmd.mod_id);
             if (!prog) continue;
-            const auto ait = prog->anim_to_index.find(ToLowerAscii(cmd.target_id));
-            if (ait == prog->anim_to_index.end()) continue;
-            const auto& anim = prog->animations[static_cast<size_t>(ait->second)];
-            if (anim.ue_asset_path.empty()) continue; // Curve-only animations are stepped by SpfStateStore::StepCurveAnimations!
+            const auto expanded_anims = ExpandAnimWithSyncs(*prog, cmd.target_id);
+            if (expanded_anims.empty()) continue;
             const ModRuntimeState* st = store.FindState(prog->mod_id);
-            float rate = static_cast<float>(anim.play_rate);
-            if (!anim.speed_expr.IsEmpty() && st) {
+            auto eval_when_for_comp = [&](const AnimationDecl& anim, const UeRegisteredComponent& reg) -> bool {
+                if (anim.when_expr.IsEmpty() || !st) return true;
                 ExprEvalContext actx = env_ctx;
+                reg.PopulateTargetContext(actx);
                 actx.vars = st->effective.data();
                 actx.var_count = st->effective.size();
                 actx.interacts = st->interact_states.data();
                 actx.interact_count = st->interact_states.size();
                 actx.anims = st->anim_states.data();
                 actx.anim_count = st->anim_states.size();
-                double sv = anim.play_rate;
+                double gv = 0.0;
                 std::string err;
-                if (EvalExpression(anim.speed_expr, actx, sv, err) && std::isfinite(sv) && sv > 0.0) {
-                    rate = static_cast<float>(std::clamp(sv, 0.05, 10.0));
+                return EvalExpression(anim.when_expr, actx, gv, err) && (std::fabs(gv) >= 1e-12);
+            };
+            auto eval_rate = [&](const AnimationDecl& anim) -> float {
+                float rate = static_cast<float>(anim.play_rate);
+                if (!anim.speed_expr.IsEmpty() && st) {
+                    ExprEvalContext actx = env_ctx;
+                    actx.vars = st->effective.data();
+                    actx.var_count = st->effective.size();
+                    actx.interacts = st->interact_states.data();
+                    actx.interact_count = st->interact_states.size();
+                    actx.anims = st->anim_states.data();
+                    actx.anim_count = st->anim_states.size();
+                    double sv = anim.play_rate;
+                    std::string err;
+                    if (EvalExpression(anim.speed_expr, actx, sv, err) && std::isfinite(sv) && sv > 0.0) {
+                        rate = static_cast<float>(std::clamp(sv, 0.05, 10.0));
+                    }
                 }
-            }
+                return rate;
+            };
             for (const auto& [comp, reg] : components_) {
                 if (!reg.HasMod(cmd.mod_id)) continue;
                 if (cmd.interaction_only) {
@@ -1725,52 +1904,111 @@ void SpfUeRuntime::ApplyCommands(
                 }
                 if (cmd.kind == RuntimeCommand::Kind::PlayAnim) {
                     if (store.IsGlobalPaused() || reg.is_poseable_mesh ||
-                        (reg.source == EntitySource::Ui && !cfg_.sync_ui_preview_with_world) ||
-                        ((reg.source == EntitySource::Cutscene || env_ctx.game_in_cutscene) && !anim.allow_in_cutscene)) continue;
-                    if (!anim.when_expr.IsEmpty() && st) {
-                        ExprEvalContext actx = env_ctx;
-                        reg.PopulateTargetContext(actx);
-                        actx.vars = st->effective.data();
-                        actx.var_count = st->effective.size();
-                        actx.interacts = st->interact_states.data();
-                        actx.interact_count = st->interact_states.size();
-                        actx.anims = st->anim_states.data();
-                        actx.anim_count = st->anim_states.size();
-                        double gv = 0.0;
-                        std::string err;
-                        if (!EvalExpression(anim.when_expr, actx, gv, err) || std::fabs(gv) < 1e-12) continue;
+                        (reg.source == EntitySource::Ui && !cfg_.sync_ui_preview_with_world)) continue;
+                    // Gate root animation FIRST: if root's cutscene/when= fails for this component,
+                    // never trigger its sync_anim companions either!
+                    const AnimationDecl& root_anim = *expanded_anims.front();
+                    if (((reg.source == EntitySource::Cutscene || env_ctx.game_in_cutscene) && !root_anim.allow_in_cutscene) ||
+                        !eval_when_for_comp(root_anim, reg)) {
+                        continue;
                     }
-                    auto& list = owned_animations_[comp];
-                    // Preempt any conflicting OwnedAnimation currently occupying the same AnimGraph slot_name!
-                    for (auto pit = list.begin(); pit != list.end(); ) {
-                        if (pit->path != anim.ue_asset_path && EqualsIgnoreCase(pit->slot_name, anim.slot_name)) {
-                            backend_->StopCharacterAnimationAsset(comp, pit->path, pit->blend_out);
-                            pit = list.erase(pit);
-                        } else {
-                            ++pit;
+                    // Build batch of eligible animations (BFS respecting intermediate parent when_expr gates)
+                    std::vector<const AnimationDecl*> batch;
+                    std::unordered_set<std::string> batch_ids;
+                    auto find_anim_ptr = [&](const std::string& key) -> const AnimationDecl* {
+                        const std::string low = ToLowerAscii(key);
+                        auto it = prog->anim_to_index.find(low);
+                        if (it == prog->anim_to_index.end() && low.size() > 9 && low.compare(0, 9, "animation") == 0) {
+                            it = prog->anim_to_index.find(low.substr(9));
+                        }
+                        if (it == prog->anim_to_index.end()) return nullptr;
+                        const size_t idx = static_cast<size_t>(it->second);
+                        return idx < prog->animations.size() ? &prog->animations[idx] : nullptr;
+                    };
+                    batch.push_back(&root_anim);
+                    batch_ids.insert(root_anim.id);
+                    for (size_t bi = 0; bi < batch.size(); ++bi) {
+                        for (const auto& sid : batch[bi]->sync_anims) {
+                            const AnimationDecl* next_a = find_anim_ptr(sid);
+                            if (!next_a || !batch_ids.insert(next_a->id).second) continue;
+                            if ((reg.source == EntitySource::Cutscene || env_ctx.game_in_cutscene) && !next_a->allow_in_cutscene) continue;
+                            if (!eval_when_for_comp(*next_a, reg)) continue;
+                            batch.push_back(next_a);
                         }
                     }
-                    auto it = std::find_if(list.begin(), list.end(), [&](const OwnedAnimation& a) {
-                        return a.path == anim.ue_asset_path;
-                    });
-                    OwnedAnimation owned{prog->mod_id, anim.id, anim.ue_asset_path, anim.slot_name,
-                                         static_cast<float>(anim.blend_out), rate};
-                    if (it == list.end()) list.push_back(std::move(owned));
-                    else *it = std::move(owned);
-                    backend_->PlayCharacterAnimationAsset(
-                        comp, anim.ue_asset_path, anim.mode, anim.slot_name, anim.loop,
-                        rate, static_cast<float>(anim.blend_in), static_cast<float>(anim.blend_out), anim.phase);
+
+                    for (const AnimationDecl* anim_ptr : batch) {
+                        const auto& anim = *anim_ptr;
+                        if (anim.ue_asset_path.empty()) continue;
+                        const UeComponentHandle target_comp =
+                            ResolveTargetMeshComp(comp, anim.target_component, true);
+                        if (target_comp == 0) continue;
+                        const float rate = eval_rate(anim);
+                        auto& list = owned_animations_[comp];
+                        // Stop any stale entry for this exact (mod_id, id) that previously played on a DIFFERENT target_comp
+                        for (auto pit = list.begin(); pit != list.end(); ) {
+                            const UeComponentHandle pit_comp = pit->target_comp ? pit->target_comp : comp;
+                            if (pit->mod_id == prog->mod_id && pit->id == anim.id && pit_comp != target_comp) {
+                                if (backend_->IsComponentAlive(pit_comp)) {
+                                    backend_->StopCharacterAnimationAsset(pit_comp, pit->path, pit->blend_out);
+                                }
+                                pit = list.erase(pit);
+                            } else {
+                                ++pit;
+                            }
+                        }
+                        // Preempt ONLY conflicting OwnedAnimation on the same (target_comp, slot_name):
+                        //   - Exempt same Montage asset (allows in-place Montage_JumpToSection without blend pop!)
+                        //   - Exempt active co-synced partners in this exact batch (prevents self-preemption on LeaderPose fallback!)
+                        for (auto pit = list.begin(); pit != list.end(); ) {
+                            const UeComponentHandle pit_comp = pit->target_comp ? pit->target_comp : comp;
+                            const bool same_montage = (pit->path == anim.ue_asset_path);
+                            const bool same_sync_batch = (pit->mod_id == prog->mod_id && batch_ids.count(pit->id) > 0);
+                            if (pit_comp == target_comp &&
+                                EqualsIgnoreCase(pit->slot_name, anim.slot_name) &&
+                                !same_montage && !same_sync_batch) {
+                                if (backend_->IsComponentAlive(pit_comp)) {
+                                    backend_->StopCharacterAnimationAsset(pit_comp, pit->path, pit->blend_out);
+                                }
+                                pit = list.erase(pit);
+                            } else {
+                                ++pit;
+                            }
+                        }
+                        auto it = std::find_if(list.begin(), list.end(), [&](const OwnedAnimation& a) {
+                            const UeComponentHandle ac = a.target_comp ? a.target_comp : comp;
+                            return ac == target_comp && a.path == anim.ue_asset_path &&
+                                   EqualsIgnoreCase(a.slot_name, anim.slot_name);
+                        });
+                        OwnedAnimation owned{prog->mod_id, anim.id, anim.ue_asset_path, anim.slot_name,
+                                             anim.section_name, target_comp,
+                                             static_cast<float>(anim.blend_out), rate};
+                        if (it == list.end()) list.push_back(std::move(owned));
+                        else *it = std::move(owned);
+                        backend_->PlayCharacterAnimationAsset(
+                            target_comp, anim.ue_asset_path, anim.mode, anim.slot_name, anim.loop,
+                            rate, static_cast<float>(anim.blend_in), static_cast<float>(anim.blend_out),
+                            anim.phase, anim.section_name);
+                    }
                 } else {
-                    auto playing = owned_animations_.find(comp);
-                    if (playing == owned_animations_.end()) continue;
-                    auto& list = playing->second;
-                    auto it = std::find_if(list.begin(), list.end(), [&](const OwnedAnimation& a) {
-                        return a.path == anim.ue_asset_path;
-                    });
-                    if (it == list.end()) continue;
-                    list.erase(it);
-                    if (list.empty()) owned_animations_.erase(playing);
-                    backend_->StopCharacterAnimationAsset(comp, anim.ue_asset_path, static_cast<float>(anim.blend_out));
+                    for (const AnimationDecl* anim_ptr : expanded_anims) {
+                        const auto& anim = *anim_ptr;
+                        if (anim.ue_asset_path.empty()) continue;
+                        auto playing = owned_animations_.find(comp);
+                        if (playing == owned_animations_.end()) break;
+                        auto& list = playing->second;
+                        // Match strictly by (mod_id, id, path) so multi-section / stacked animations never kill each other!
+                        auto it = std::find_if(list.begin(), list.end(), [&](const OwnedAnimation& a) {
+                            return a.mod_id == prog->mod_id && a.id == anim.id && a.path == anim.ue_asset_path;
+                        });
+                        if (it == list.end()) continue;
+                        const UeComponentHandle stop_comp = it->target_comp ? it->target_comp : comp;
+                        list.erase(it);
+                        if (list.empty()) owned_animations_.erase(playing);
+                        if (stop_comp != 0 && backend_->IsComponentAlive(stop_comp)) {
+                            backend_->StopCharacterAnimationAsset(stop_comp, anim.ue_asset_path, static_cast<float>(anim.blend_out));
+                        }
+                    }
                 }
             }
         }
@@ -2133,6 +2371,8 @@ void SpfUeRuntime::DrainDeferredLifecycleCleanups() {
     if (!backend_) {
         pending_destroy_attachments_.clear();
         pending_ppabp_restores_.clear();
+        pending_sibling_anim_stops_.clear();
+        pending_sibling_zero_resets_.clear();
         return;
     }
     if (!pending_destroy_attachments_.empty()) {
@@ -2153,6 +2393,78 @@ void SpfUeRuntime::DrainDeferredLifecycleCleanups() {
             // Only restore original OverridePostProcessAnimBP if the newly bound mesh did NOT mount its own author PPABP!
             if (!anim_chain_.HasPrimaryAuthorLayer(item.comp) && backend_->IsComponentAlive(item.comp)) {
                 backend_->DestroySecondaryAnimInstance(item.comp, item.anim_inst);
+            }
+        }
+    }
+    if (!pending_sibling_anim_stops_.empty()) {
+        std::vector<DeferredSiblingAnimStop> to_stop;
+        to_stop.swap(pending_sibling_anim_stops_);
+        for (const auto& item : to_stop) {
+            if (item.target_comp == 0 || !backend_->IsComponentAlive(item.target_comp)) continue;
+            bool reowned = false;
+            for (const auto& [_, olist] : owned_animations_) {
+                for (const auto& oa : olist) {
+                    if (oa.target_comp == item.target_comp && oa.path == item.path) {
+                        reowned = true;
+                        break;
+                    }
+                }
+                if (reowned) break;
+            }
+            if (!reowned) {
+                backend_->StopCharacterAnimationAsset(item.target_comp, item.path, item.blend_out);
+            }
+        }
+    }
+    if (!pending_sibling_zero_resets_.empty()) {
+        std::vector<DeferredSiblingZeroReset> to_zero;
+        to_zero.swap(pending_sibling_zero_resets_);
+        for (const auto& item : to_zero) {
+            if (item.target_comp == 0 || !backend_->IsComponentAlive(item.target_comp)) continue;
+            auto is_morph_reowned = [&](const std::string& mname) -> bool {
+                for (const auto& [owner_comp, sib] : last_sibling_targets_) {
+                    if (sib.face_morph_comp != item.target_comp && sib.hair_morph_comp != item.target_comp) continue;
+                    const auto lit = last_applied_by_mod_.find(owner_comp);
+                    if (lit == last_applied_by_mod_.end()) continue;
+                    for (const auto& [_, ms] : lit->second) {
+                        if (sib.face_morph_comp == item.target_comp && ms.face_morph_values.count(mname) > 0) return true;
+                        if (sib.hair_morph_comp == item.target_comp && ms.hair_morph_values.count(mname) > 0) return true;
+                    }
+                }
+                return false;
+            };
+            auto is_sc_reowned = [&](const std::string& pname) -> bool {
+                for (const auto& [owner_comp, sib] : last_sibling_targets_) {
+                    if (sib.face_anim_comp != item.target_comp && sib.hair_anim_comp != item.target_comp) continue;
+                    const auto lit = last_applied_by_mod_.find(owner_comp);
+                    if (lit == last_applied_by_mod_.end()) continue;
+                    for (const auto& [_, ms] : lit->second) {
+                        if (sib.face_anim_comp == item.target_comp && ms.face_anim_vars.count(pname) > 0) return true;
+                        if (sib.hair_anim_comp == item.target_comp && ms.hair_anim_vars.count(pname) > 0) return true;
+                    }
+                }
+                return false;
+            };
+            auto is_vec_reowned = [&](const std::string& pname) -> bool {
+                for (const auto& [owner_comp, sib] : last_sibling_targets_) {
+                    if (sib.face_anim_comp != item.target_comp && sib.hair_anim_comp != item.target_comp) continue;
+                    const auto lit = last_applied_by_mod_.find(owner_comp);
+                    if (lit == last_applied_by_mod_.end()) continue;
+                    for (const auto& [_, ms] : lit->second) {
+                        if (sib.face_anim_comp == item.target_comp && ms.face_anim_vec_vars.count(pname) > 0) return true;
+                        if (sib.hair_anim_comp == item.target_comp && ms.hair_anim_vec_vars.count(pname) > 0) return true;
+                    }
+                }
+                return false;
+            };
+            for (const auto& mn : item.morph_names) {
+                if (!is_morph_reowned(mn)) backend_->SetMorphTargetWeight(item.target_comp, mn, 0.0f);
+            }
+            for (const auto& pn : item.scalar_var_names) {
+                if (!is_sc_reowned(pn)) backend_->SetAnimInstanceScalarProperty(item.target_comp, pn, 0.0);
+            }
+            for (const auto& pn : item.vec_var_names) {
+                if (!is_vec_reowned(pn)) backend_->SetAnimInstanceVectorProperty(item.target_comp, pn, 0.0f, 0.0f, 0.0f);
             }
         }
     }
@@ -2894,10 +3206,17 @@ void SpfUeRuntime::ResyncAllComponents(const SpfStateStore& store, const ExprEva
             if (eligible) {
                 for (const auto& mid : reg.matched_mod_ids) {
                     const auto* prog = store.FindProgram(mid);
-                    if (prog && std::any_of(prog->animations.begin(), prog->animations.end(),
+                    if (prog && prog->mod_id == a->mod_id &&
+                        std::any_of(prog->animations.begin(), prog->animations.end(),
                         [&](const AnimationDecl& decl) {
-                            return decl.id == a->id && decl.ue_asset_path == a->path &&
-                                   (decl.allow_in_cutscene || (!env_ctx.game_in_cutscene && reg.source != EntitySource::Cutscene));
+                            if (decl.id != a->id || decl.ue_asset_path != a->path) return false;
+                            if (!decl.allow_in_cutscene && (env_ctx.game_in_cutscene || reg.source == EntitySource::Cutscene)) {
+                                return false;
+                            }
+                            const UeComponentHandle resolved_tc =
+                                ResolveTargetMeshComp(it->first, decl.target_component, true);
+                            const UeComponentHandle cur_tc = a->target_comp ? a->target_comp : it->first;
+                            return resolved_tc == cur_tc;
                         })) {
                         keep = true;
                         break;
@@ -2905,7 +3224,10 @@ void SpfUeRuntime::ResyncAllComponents(const SpfStateStore& store, const ExprEva
                 }
             }
             if (keep) { ++a; continue; }
-            backend_->StopCharacterAnimationAsset(it->first, a->path, a->blend_out);
+            const UeComponentHandle stop_comp = a->target_comp ? a->target_comp : it->first;
+            if (stop_comp != 0 && backend_->IsComponentAlive(stop_comp)) {
+                backend_->StopCharacterAnimationAsset(stop_comp, a->path, a->blend_out);
+            }
             a = list.erase(a);
         }
         if (list.empty()) it = owned_animations_.erase(it);
@@ -2991,12 +3313,50 @@ void SpfUeRuntime::ResyncAllComponents(const SpfStateStore& store, const ExprEva
                     for (const auto& [mname, _m] : mod_state.morph_values) {
                         backend_->SetMorphTargetWeight(comp, mname, 0.0f);
                     }
+                    if (!mod_state.face_morph_values.empty()) {
+                        if (UeComponentHandle fc = ResolveTargetMeshComp(comp, MeshComponentTarget::Face, false);
+                            fc != 0 && backend_->IsComponentAlive(fc)) {
+                            for (const auto& [mname, _m] : mod_state.face_morph_values) {
+                                backend_->SetMorphTargetWeight(fc, mname, 0.0f);
+                            }
+                        }
+                    }
+                    if (!mod_state.hair_morph_values.empty()) {
+                        if (UeComponentHandle hc = ResolveTargetMeshComp(comp, MeshComponentTarget::Hair, false);
+                            hc != 0 && backend_->IsComponentAlive(hc)) {
+                            for (const auto& [mname, _m] : mod_state.hair_morph_values) {
+                                backend_->SetMorphTargetWeight(hc, mname, 0.0f);
+                            }
+                        }
+                    }
                     if (!reg.is_poseable_mesh) {
                         for (const auto& [pname, _a] : mod_state.anim_vars) {
                             backend_->SetAnimInstanceScalarProperty(comp, pname, 0.0);
                         }
                         for (const auto& [pname, _v] : mod_state.anim_vec_vars) {
                             backend_->SetAnimInstanceVectorProperty(comp, pname, 0.0f, 0.0f, 0.0f);
+                        }
+                        if (!mod_state.face_anim_vars.empty() || !mod_state.face_anim_vec_vars.empty()) {
+                            if (UeComponentHandle fc = ResolveTargetMeshComp(comp, MeshComponentTarget::Face, true);
+                                fc != 0 && backend_->IsComponentAlive(fc)) {
+                                for (const auto& [pname, _a] : mod_state.face_anim_vars) {
+                                    backend_->SetAnimInstanceScalarProperty(fc, pname, 0.0);
+                                }
+                                for (const auto& [pname, _v] : mod_state.face_anim_vec_vars) {
+                                    backend_->SetAnimInstanceVectorProperty(fc, pname, 0.0f, 0.0f, 0.0f);
+                                }
+                            }
+                        }
+                        if (!mod_state.hair_anim_vars.empty() || !mod_state.hair_anim_vec_vars.empty()) {
+                            if (UeComponentHandle hc = ResolveTargetMeshComp(comp, MeshComponentTarget::Hair, true);
+                                hc != 0 && backend_->IsComponentAlive(hc)) {
+                                for (const auto& [pname, _a] : mod_state.hair_anim_vars) {
+                                    backend_->SetAnimInstanceScalarProperty(hc, pname, 0.0);
+                                }
+                                for (const auto& [pname, _v] : mod_state.hair_anim_vec_vars) {
+                                    backend_->SetAnimInstanceVectorProperty(hc, pname, 0.0f, 0.0f, 0.0f);
+                                }
+                            }
                         }
                     }
                 }
@@ -3476,219 +3836,287 @@ void SpfUeRuntime::ApplyComponentState(
     }
 
     // 2) Morph targets (Diff-Only! Zero-alloc in-place fast path for single-mod; cooperative max-magnitude composite when stacked!)
+    //    Supports Body + optional sibling Face/Hair targets with zero overhead when unused.
     if (dirty_mask & kDirtyMorphs) {
         ScopedUsAccum morph_timer(tick_perf_.morph_us);
         const bool multi_mod = reg.matched_mod_ids.size() > 1;
-        if (!multi_mod) {
-            for (const auto& [mname, w] : app.morph_values) {
-                auto [it, ins] = state.morph_values.try_emplace(mname, w);
-                bool changed = false;
-                if (!has_prev) {
-                    if (std::fabs(w) > 1e-4) {
-                        changed = true;
-                    } else if (had_prior && !ins && std::fabs(it->second) > 1e-4) {
-                        changed = true;
-                    }
-                } else {
-                    changed = (ins || std::fabs(it->second - w) > 1e-4);
-                }
-                it->second = w;
-                if (changed) {
-                    backend_->SetMorphTargetWeight(reg.component, mname, static_cast<float>(w));
-                }
-            }
-            if (state.morph_values.size() != app.morph_values.size()) {
-                for (auto it = state.morph_values.begin(); it != state.morph_values.end(); ) {
-                    if (app.morph_values.find(it->first) == app.morph_values.end()) {
-                        if (std::fabs(it->second) > 1e-4) {
-                            backend_->SetMorphTargetWeight(reg.component, it->first, 0.0f);
+        auto apply_morph_target = [&](UeComponentHandle target_comp,
+                                      std::unordered_map<std::string, double>& state_map,
+                                      std::unordered_map<std::string, double>& app_map,
+                                      std::unordered_map<std::string, double> SectionAppearanceState::*member_ptr) {
+            if (target_comp == 0 || (app_map.empty() && state_map.empty())) return;
+            if (!multi_mod) {
+                for (const auto& [mname, w] : app_map) {
+                    auto [it, ins] = state_map.try_emplace(mname, w);
+                    bool changed = false;
+                    if (!has_prev) {
+                        if (std::fabs(w) > 1e-4) {
+                            changed = true;
+                        } else if (had_prior && !ins && std::fabs(it->second) > 1e-4) {
+                            changed = true;
                         }
-                        it = state.morph_values.erase(it);
                     } else {
-                        ++it;
+                        changed = (ins || std::fabs(it->second - w) > 1e-4);
+                    }
+                    it->second = w;
+                    if (changed) {
+                        backend_->SetMorphTargetWeight(target_comp, mname, static_cast<float>(w));
+                    }
+                }
+                if (state_map.size() != app_map.size()) {
+                    for (auto it = state_map.begin(); it != state_map.end(); ) {
+                        if (app_map.find(it->first) == app_map.end()) {
+                            if (std::fabs(it->second) > 1e-4) {
+                                backend_->SetMorphTargetWeight(target_comp, it->first, 0.0f);
+                            }
+                            it = state_map.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+            } else {
+                const auto prev_morphs = std::move(state_map);
+                state_map = std::move(app_map);
+                auto composite_morph = [&](const std::string& mname) -> double {
+                    double best = 0.0;
+                    for (const auto& mid : reg.matched_mod_ids) {
+                        const auto mit = mod_map.find(mid);
+                        if (mit == mod_map.end()) continue;
+                        const auto& mm = (mit->second).*member_ptr;
+                        const auto mv = mm.find(mname);
+                        if (mv != mm.end() && std::fabs(mv->second) >= std::fabs(best)) {
+                            best = mv->second;
+                        }
+                    }
+                    return best;
+                };
+                for (const auto& [mname, w] : state_map) {
+                    const auto pm = prev_morphs.find(mname);
+                    const bool mod_changed = !has_prev
+                                                 ? (std::fabs(w) > 1e-4 || (had_prior && pm != prev_morphs.end() && std::fabs(pm->second) > 1e-4))
+                                                 : (pm == prev_morphs.end() || std::fabs(pm->second - w) > 1e-4);
+                    if (mod_changed) {
+                        backend_->SetMorphTargetWeight(target_comp, mname, static_cast<float>(composite_morph(mname)));
+                    }
+                }
+                for (const auto& [mname, old_w] : prev_morphs) {
+                    if (state_map.find(mname) == state_map.end() && std::fabs(old_w) > 1e-4) {
+                        backend_->SetMorphTargetWeight(target_comp, mname, static_cast<float>(composite_morph(mname)));
                     }
                 }
             }
-        } else {
-            const auto prev_morphs = std::move(state.morph_values);
-            state.morph_values = std::move(app.morph_values);
-            auto composite_morph = [&](const std::string& mname) -> double {
-                double best = 0.0;
-                for (const auto& mid : reg.matched_mod_ids) {
-                    const auto mit = mod_map.find(mid);
-                    if (mit == mod_map.end()) continue;
-                    const auto mv = mit->second.morph_values.find(mname);
-                    if (mv != mit->second.morph_values.end() && std::fabs(mv->second) >= std::fabs(best)) {
-                        best = mv->second;
-                    }
-                }
-                return best;
-            };
-            for (const auto& [mname, w] : state.morph_values) {
-                const auto pm = prev_morphs.find(mname);
-                const bool mod_changed = !has_prev
-                                             ? (std::fabs(w) > 1e-4 || (had_prior && pm != prev_morphs.end() && std::fabs(pm->second) > 1e-4))
-                                             : (pm == prev_morphs.end() || std::fabs(pm->second - w) > 1e-4);
-                if (mod_changed) {
-                    backend_->SetMorphTargetWeight(reg.component, mname, static_cast<float>(composite_morph(mname)));
-                }
+        };
+
+        apply_morph_target(reg.component, state.morph_values, app.morph_values, &SectionAppearanceState::morph_values);
+        if (!app.face_morph_values.empty() || !state.face_morph_values.empty()) {
+            const UeComponentHandle face_comp = ResolveTargetMeshComp(reg.component, MeshComponentTarget::Face, false);
+            if (face_comp != 0 && face_comp != reg.component) {
+                last_sibling_targets_[reg.component].face_morph_comp = face_comp;
             }
-            for (const auto& [mname, old_w] : prev_morphs) {
-                if (state.morph_values.find(mname) == state.morph_values.end() && std::fabs(old_w) > 1e-4) {
-                    backend_->SetMorphTargetWeight(reg.component, mname, static_cast<float>(composite_morph(mname)));
-                }
+            apply_morph_target(face_comp, state.face_morph_values, app.face_morph_values, &SectionAppearanceState::face_morph_values);
+        }
+        if (!app.hair_morph_values.empty() || !state.hair_morph_values.empty()) {
+            const UeComponentHandle hair_comp = ResolveTargetMeshComp(reg.component, MeshComponentTarget::Hair, false);
+            if (hair_comp != 0 && hair_comp != reg.component) {
+                last_sibling_targets_[reg.component].hair_morph_comp = hair_comp;
             }
+            apply_morph_target(hair_comp, state.hair_morph_values, app.hair_morph_values, &SectionAppearanceState::hair_morph_values);
         }
     }
 
     // 3) Native UE AnimInstance / PostProcessAnimInstance variables ([AnimVar*], Diff-Only + single-lock batch push!)
+    //    Supports Body + optional sibling Face/Hair targets (falls back cleanly to Body when Face uses LeaderPose).
     if ((dirty_mask & kDirtyAnimVars) && !reg.is_poseable_mesh) {
         ScopedUsAccum anim_var_timer(tick_perf_.anim_var_us);
-        anim_scalar_batch_scratch_.clear();
-        anim_vec_batch_scratch_.clear();
-        std::vector<std::string> dropped_av_names;
-        std::vector<std::string> dropped_avv_names;
         const bool multi_mod = reg.matched_mod_ids.size() > 1;
-        if (!multi_mod) {
-            for (const auto& [pname, val] : app.anim_vars) {
-                auto [it, ins] = state.anim_vars.try_emplace(pname, val);
-                const bool changed = !has_prev || refresh_vars || ins || std::fabs(it->second - val) > 1e-4;
-                it->second = val;
-                if (changed) {
-                    anim_scalar_batch_scratch_.push_back({&it->first, val});
-                }
-            }
-            if (state.anim_vars.size() != app.anim_vars.size()) {
-                for (auto it = state.anim_vars.begin(); it != state.anim_vars.end(); ) {
-                    if (app.anim_vars.find(it->first) == app.anim_vars.end()) {
-                        if (std::fabs(it->second) > 1e-4) dropped_av_names.push_back(it->first);
-                        it = state.anim_vars.erase(it);
-                    } else {
-                        ++it;
+        auto apply_anim_vars_target = [&](UeComponentHandle target_comp,
+                                          std::unordered_map<std::string, double>& state_sc,
+                                          std::unordered_map<std::string, double>& app_sc,
+                                          std::unordered_map<std::string, std::array<float, 3>>& state_vec,
+                                          std::unordered_map<std::string, std::array<float, 3>>& app_vec,
+                                          std::unordered_map<std::string, double> SectionAppearanceState::*sc_ptr,
+                                          std::unordered_map<std::string, std::array<float, 3>> SectionAppearanceState::*vec_ptr) {
+            if (target_comp == 0 ||
+                (app_sc.empty() && state_sc.empty() && app_vec.empty() && state_vec.empty())) return;
+            anim_scalar_batch_scratch_.clear();
+            anim_vec_batch_scratch_.clear();
+            std::vector<std::string> dropped_av_names;
+            std::vector<std::string> dropped_avv_names;
+            if (!multi_mod) {
+                for (const auto& [pname, val] : app_sc) {
+                    auto [it, ins] = state_sc.try_emplace(pname, val);
+                    const bool changed = !has_prev || refresh_vars || ins || std::fabs(it->second - val) > 1e-4;
+                    it->second = val;
+                    if (changed) {
+                        anim_scalar_batch_scratch_.push_back({&it->first, val});
                     }
                 }
-                for (const auto& dn : dropped_av_names) {
-                    anim_scalar_batch_scratch_.push_back({&dn, 0.0});
-                }
-            }
-            for (const auto& [pname, v3] : app.anim_vec_vars) {
-                auto [it, ins] = state.anim_vec_vars.try_emplace(pname, v3);
-                const bool changed = !has_prev || refresh_vars || ins ||
-                                     std::fabs(it->second[0] - v3[0]) > 1e-4f ||
-                                     std::fabs(it->second[1] - v3[1]) > 1e-4f ||
-                                     std::fabs(it->second[2] - v3[2]) > 1e-4f;
-                it->second = v3;
-                if (changed) {
-                    anim_vec_batch_scratch_.push_back({&it->first, v3});
-                }
-            }
-            if (state.anim_vec_vars.size() != app.anim_vec_vars.size()) {
-                for (auto it = state.anim_vec_vars.begin(); it != state.anim_vec_vars.end(); ) {
-                    if (app.anim_vec_vars.find(it->first) == app.anim_vec_vars.end()) {
-                        if (std::fabs(it->second[0]) > 1e-4f || std::fabs(it->second[1]) > 1e-4f ||
-                            std::fabs(it->second[2]) > 1e-4f) {
-                            dropped_avv_names.push_back(it->first);
-                        }
-                        it = state.anim_vec_vars.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-                for (const auto& dn : dropped_avv_names) {
-                    anim_vec_batch_scratch_.push_back({&dn, {0.0f, 0.0f, 0.0f}});
-                }
-            }
-            if (!anim_scalar_batch_scratch_.empty() || !anim_vec_batch_scratch_.empty()) {
-                backend_->SetAnimInstancePropsBatch(
-                    reg.component, anim_scalar_batch_scratch_, anim_vec_batch_scratch_);
-            }
-        } else {
-            const auto prev_av = std::move(state.anim_vars);
-            const auto prev_avv = std::move(state.anim_vec_vars);
-            state.anim_vars = std::move(app.anim_vars);
-            state.anim_vec_vars = std::move(app.anim_vec_vars);
-            auto composite_av = [&](const std::string& pname) -> double {
-                double best = 0.0;
-                for (const auto& mid : reg.matched_mod_ids) {
-                    const auto mit = mod_map.find(mid);
-                    if (mit == mod_map.end()) continue;
-                    const auto av = mit->second.anim_vars.find(pname);
-                    if (av != mit->second.anim_vars.end() && std::fabs(av->second) >= std::fabs(best)) {
-                        best = av->second;
-                    }
-                }
-                return best;
-            };
-            auto composite_avv = [&](const std::string& pname) -> std::array<float, 3> {
-                std::array<float, 3> best{0.0f, 0.0f, 0.0f};
-                float best_n2 = -1.0f;
-                for (const auto& mid : reg.matched_mod_ids) {
-                    const auto mit = mod_map.find(mid);
-                    if (mit == mod_map.end()) continue;
-                    const auto av = mit->second.anim_vec_vars.find(pname);
-                    if (av != mit->second.anim_vec_vars.end()) {
-                        const auto& c = av->second;
-                        const float n2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
-                        if (n2 >= best_n2) {
-                            best_n2 = n2;
-                            best = c;
+                if (state_sc.size() != app_sc.size()) {
+                    for (auto it = state_sc.begin(); it != state_sc.end(); ) {
+                        if (app_sc.find(it->first) == app_sc.end()) {
+                            if (std::fabs(it->second) > 1e-4) dropped_av_names.push_back(it->first);
+                            it = state_sc.erase(it);
+                        } else {
+                            ++it;
                         }
                     }
+                    for (const auto& dn : dropped_av_names) {
+                        anim_scalar_batch_scratch_.push_back({&dn, 0.0});
+                    }
                 }
-                return best;
-            };
-            for (const auto& [pname, val] : state.anim_vars) {
-                bool changed = !has_prev || refresh_vars;
-                if (has_prev && !refresh_vars) {
-                    const auto pa = prev_av.find(pname);
-                    changed = (pa == prev_av.end() || std::fabs(pa->second - val) > 1e-4);
+                for (const auto& [pname, v3] : app_vec) {
+                    auto [it, ins] = state_vec.try_emplace(pname, v3);
+                    const bool changed = !has_prev || refresh_vars || ins ||
+                                         std::fabs(it->second[0] - v3[0]) > 1e-4f ||
+                                         std::fabs(it->second[1] - v3[1]) > 1e-4f ||
+                                         std::fabs(it->second[2] - v3[2]) > 1e-4f;
+                    it->second = v3;
+                    if (changed) {
+                        anim_vec_batch_scratch_.push_back({&it->first, v3});
+                    }
                 }
-                if (changed) {
-                    anim_scalar_batch_scratch_.push_back({&pname, composite_av(pname)});
+                if (state_vec.size() != app_vec.size()) {
+                    for (auto it = state_vec.begin(); it != state_vec.end(); ) {
+                        if (app_vec.find(it->first) == app_vec.end()) {
+                            if (std::fabs(it->second[0]) > 1e-4f || std::fabs(it->second[1]) > 1e-4f ||
+                                std::fabs(it->second[2]) > 1e-4f) {
+                                dropped_avv_names.push_back(it->first);
+                            }
+                            it = state_vec.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    for (const auto& dn : dropped_avv_names) {
+                        anim_vec_batch_scratch_.push_back({&dn, {0.0f, 0.0f, 0.0f}});
+                    }
+                }
+                if (!anim_scalar_batch_scratch_.empty() || !anim_vec_batch_scratch_.empty()) {
+                    backend_->SetAnimInstancePropsBatch(
+                        target_comp, anim_scalar_batch_scratch_, anim_vec_batch_scratch_);
+                }
+            } else {
+                const auto prev_av = std::move(state_sc);
+                const auto prev_avv = std::move(state_vec);
+                state_sc = std::move(app_sc);
+                state_vec = std::move(app_vec);
+                auto composite_av = [&](const std::string& pname) -> double {
+                    double best = 0.0;
+                    for (const auto& mid : reg.matched_mod_ids) {
+                        const auto mit = mod_map.find(mid);
+                        if (mit == mod_map.end()) continue;
+                        const auto& sm = (mit->second).*sc_ptr;
+                        const auto av = sm.find(pname);
+                        if (av != sm.end() && std::fabs(av->second) >= std::fabs(best)) {
+                            best = av->second;
+                        }
+                    }
+                    return best;
+                };
+                auto composite_avv = [&](const std::string& pname) -> std::array<float, 3> {
+                    std::array<float, 3> best{0.0f, 0.0f, 0.0f};
+                    float best_n2 = -1.0f;
+                    for (const auto& mid : reg.matched_mod_ids) {
+                        const auto mit = mod_map.find(mid);
+                        if (mit == mod_map.end()) continue;
+                        const auto& vm = (mit->second).*vec_ptr;
+                        const auto av = vm.find(pname);
+                        if (av != vm.end()) {
+                            const auto& c = av->second;
+                            const float n2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+                            if (n2 >= best_n2) {
+                                best_n2 = n2;
+                                best = c;
+                            }
+                        }
+                    }
+                    return best;
+                };
+                for (const auto& [pname, val] : state_sc) {
+                    bool changed = !has_prev || refresh_vars;
+                    if (has_prev && !refresh_vars) {
+                        const auto pa = prev_av.find(pname);
+                        changed = (pa == prev_av.end() || std::fabs(pa->second - val) > 1e-4);
+                    }
+                    if (changed) {
+                        anim_scalar_batch_scratch_.push_back({&pname, composite_av(pname)});
+                    }
+                }
+                for (const auto& [pname, old_v] : prev_av) {
+                    if (state_sc.find(pname) == state_sc.end() && std::fabs(old_v) > 1e-4) {
+                        anim_scalar_batch_scratch_.push_back({&pname, composite_av(pname)});
+                    }
+                }
+                for (const auto& [pname, v3] : state_vec) {
+                    bool changed = !has_prev || refresh_vars;
+                    if (has_prev && !refresh_vars) {
+                        const auto pv = prev_avv.find(pname);
+                        changed = (pv == prev_avv.end() ||
+                                   std::fabs(pv->second[0] - v3[0]) > 1e-4f ||
+                                   std::fabs(pv->second[1] - v3[1]) > 1e-4f ||
+                                   std::fabs(pv->second[2] - v3[2]) > 1e-4f);
+                    }
+                    if (changed) {
+                        anim_vec_batch_scratch_.push_back({&pname, composite_avv(pname)});
+                    }
+                }
+                for (const auto& [pname, old_v] : prev_avv) {
+                    if (state_vec.find(pname) == state_vec.end() &&
+                        (std::fabs(old_v[0]) > 1e-4f || std::fabs(old_v[1]) > 1e-4f || std::fabs(old_v[2]) > 1e-4f)) {
+                        anim_vec_batch_scratch_.push_back({&pname, composite_avv(pname)});
+                    }
+                }
+                if (!anim_scalar_batch_scratch_.empty() || !anim_vec_batch_scratch_.empty()) {
+                    backend_->SetAnimInstancePropsBatch(
+                        target_comp, anim_scalar_batch_scratch_, anim_vec_batch_scratch_);
                 }
             }
-            for (const auto& [pname, old_v] : prev_av) {
-                if (state.anim_vars.find(pname) == state.anim_vars.end() && std::fabs(old_v) > 1e-4) {
-                    anim_scalar_batch_scratch_.push_back({&pname, composite_av(pname)});
-                }
+        };
+
+        apply_anim_vars_target(
+            reg.component, state.anim_vars, app.anim_vars, state.anim_vec_vars, app.anim_vec_vars,
+            &SectionAppearanceState::anim_vars, &SectionAppearanceState::anim_vec_vars);
+        if (!app.face_anim_vars.empty() || !state.face_anim_vars.empty() ||
+            !app.face_anim_vec_vars.empty() || !state.face_anim_vec_vars.empty()) {
+            const UeComponentHandle face_comp = ResolveTargetMeshComp(reg.component, MeshComponentTarget::Face, true);
+            if (face_comp != 0 && face_comp != reg.component) {
+                last_sibling_targets_[reg.component].face_anim_comp = face_comp;
             }
-            for (const auto& [pname, v3] : state.anim_vec_vars) {
-                bool changed = !has_prev || refresh_vars;
-                if (has_prev && !refresh_vars) {
-                    const auto pv = prev_avv.find(pname);
-                    changed = (pv == prev_avv.end() ||
-                               std::fabs(pv->second[0] - v3[0]) > 1e-4f ||
-                               std::fabs(pv->second[1] - v3[1]) > 1e-4f ||
-                               std::fabs(pv->second[2] - v3[2]) > 1e-4f);
-                }
-                if (changed) {
-                    anim_vec_batch_scratch_.push_back({&pname, composite_avv(pname)});
-                }
+            apply_anim_vars_target(
+                face_comp, state.face_anim_vars, app.face_anim_vars, state.face_anim_vec_vars, app.face_anim_vec_vars,
+                &SectionAppearanceState::face_anim_vars, &SectionAppearanceState::face_anim_vec_vars);
+        }
+        if (!app.hair_anim_vars.empty() || !state.hair_anim_vars.empty() ||
+            !app.hair_anim_vec_vars.empty() || !state.hair_anim_vec_vars.empty()) {
+            const UeComponentHandle hair_comp = ResolveTargetMeshComp(reg.component, MeshComponentTarget::Hair, true);
+            if (hair_comp != 0 && hair_comp != reg.component) {
+                last_sibling_targets_[reg.component].hair_anim_comp = hair_comp;
             }
-            for (const auto& [pname, old_v] : prev_avv) {
-                if (state.anim_vec_vars.find(pname) == state.anim_vec_vars.end() &&
-                    (std::fabs(old_v[0]) > 1e-4f || std::fabs(old_v[1]) > 1e-4f || std::fabs(old_v[2]) > 1e-4f)) {
-                    anim_vec_batch_scratch_.push_back({&pname, composite_avv(pname)});
-                }
-            }
-            if (!anim_scalar_batch_scratch_.empty() || !anim_vec_batch_scratch_.empty()) {
-                backend_->SetAnimInstancePropsBatch(
-                    reg.component, anim_scalar_batch_scratch_, anim_vec_batch_scratch_);
-            }
+            apply_anim_vars_target(
+                hair_comp, state.hair_anim_vars, app.hair_anim_vars, state.hair_anim_vec_vars, app.hair_anim_vec_vars,
+                &SectionAppearanceState::hair_anim_vars, &SectionAppearanceState::hair_anim_vec_vars);
         }
     }
 
-    // 3b) Skeletal animation reconciliation (initial bind, PPABP remount, live speed_variable, and when= gate changes!)
-    if (!prog.animations.empty() && !reg.is_poseable_mesh && (anims_dirty || refresh_vars || !has_prev) &&
+    // 3b) Skeletal animation reconciliation (initial bind, PPABP remount, live speed_variable, sync_anim, and when= gate changes!)
+    if (!prog.animations.empty() && !reg.is_poseable_mesh &&
+        (anims_dirty || refresh_vars || !had_prior || (force_apply && (dirty_mask & kDirtyAnimations))) &&
         !store.IsGlobalPaused() && (reg.source != EntitySource::Ui || cfg_.sync_ui_preview_with_world)) {
         const auto* mst = store.FindState(prog.mod_id);
-        for (size_t ai = 0; ai < prog.animations.size(); ++ai) {
+        const size_t nanims = prog.animations.size();
+        std::vector<uint8_t> cutscene_ok_v(nanims, 0u);
+        std::vector<uint8_t> when_ok_v(nanims, 0u);
+        std::vector<uint8_t> is_playing_v(nanims, 0u);
+        std::vector<uint8_t> should_play_v(nanims, 0u);
+        std::vector<size_t> bfs_q;
+
+        for (size_t ai = 0; ai < nanims; ++ai) {
             const auto& anim = prog.animations[ai];
-            if (anim.ue_asset_path.empty()) continue;
-            const bool is_playing_state = store.IsAnimationPlaying(prog.mod_id, static_cast<int>(ai));
-            const bool cutscene_ok =
-                !((reg.source == EntitySource::Cutscene || env_ctx.game_in_cutscene) && !anim.allow_in_cutscene);
-            bool when_ok = true;
+            is_playing_v[ai] = store.IsAnimationPlaying(prog.mod_id, static_cast<int>(ai)) ? 1u : 0u;
+            cutscene_ok_v[ai] =
+                !((reg.source == EntitySource::Cutscene || env_ctx.game_in_cutscene) && !anim.allow_in_cutscene) ? 1u : 0u;
+            bool wok = true;
             if (!anim.when_expr.IsEmpty() && mst) {
                 ExprEvalContext actx = ctx;
                 actx.vars = mst->effective.data();
@@ -3699,32 +4127,93 @@ void SpfUeRuntime::ApplyComponentState(
                 actx.anim_count = mst->anim_states.size();
                 double gv = 0.0;
                 std::string err;
-                when_ok = EvalExpression(anim.when_expr, actx, gv, err) && (std::fabs(gv) >= 1e-12);
+                wok = EvalExpression(anim.when_expr, actx, gv, err) && (std::fabs(gv) >= 1e-12);
             }
-            const bool should_play = anim.loop && is_playing_state && cutscene_ok && when_ok;
-            if (!should_play) {
-                if (!cutscene_ok || !when_ok || !is_playing_state) {
-                    if (auto playing = owned_animations_.find(reg.component); playing != owned_animations_.end()) {
-                        auto& list = playing->second;
-                        auto oit = std::find_if(list.begin(), list.end(), [&](const OwnedAnimation& a) {
-                            return a.path == anim.ue_asset_path;
-                        });
-                        if (oit != list.end()) {
-                            list.erase(oit);
-                            if (list.empty()) owned_animations_.erase(playing);
-                            backend_->StopCharacterAnimationAsset(
-                                reg.component, anim.ue_asset_path, static_cast<float>(anim.blend_out));
-                        }
-                    }
+            when_ok_v[ai] = wok ? 1u : 0u;
+            const bool loop_or_controller = anim.loop || (anim.ue_asset_path.empty() && !anim.sync_anims.empty());
+            if (loop_or_controller && is_playing_v[ai] && cutscene_ok_v[ai] && when_ok_v[ai]) {
+                should_play_v[ai] = 1u;
+                bfs_q.push_back(ai);
+            }
+        }
+        // Cycle-safe propagation of active looping/when-gated animations to their sync_anim companions
+        for (size_t qi = 0; qi < bfs_q.size(); ++qi) {
+            const auto& src = prog.animations[bfs_q[qi]];
+            for (const auto& sid : src.sync_anims) {
+                const std::string low_sid = ToLowerAscii(sid);
+                auto sit = prog.anim_to_index.find(low_sid);
+                if (sit == prog.anim_to_index.end() && low_sid.size() > 9 && low_sid.compare(0, 9, "animation") == 0) {
+                    sit = prog.anim_to_index.find(low_sid.substr(9));
                 }
-                continue;
+                if (sit == prog.anim_to_index.end()) continue;
+                const size_t ci = static_cast<size_t>(sit->second);
+                if (ci < nanims && !should_play_v[ci] && cutscene_ok_v[ci] && when_ok_v[ci] &&
+                    (prog.animations[ci].loop || prog.animations[ci].ue_asset_path.empty())) {
+                    should_play_v[ci] = 1u;
+                    bfs_q.push_back(ci);
+                }
             }
+        }
+
+        // Pre-resolve target_comp for all should_play animations so Pass 1 (stops) can preserve shared Montage
+        // instances for smooth in-place Montage_JumpToSection handoff in Pass 2!
+        std::vector<UeComponentHandle> resolved_targets(nanims, 0);
+        std::unordered_set<std::string> active_should_ids;
+        for (size_t ai = 0; ai < nanims; ++ai) {
+            if (!should_play_v[ai]) continue;
+            const auto& anim = prog.animations[ai];
+            active_should_ids.insert(anim.id);
+            if (anim.ue_asset_path.empty()) continue;
             const bool uses_ppabp =
                 anim.mode == AnimPlayMode::LayeredBone || anim.mode == AnimPlayMode::Additive ||
                 anim.phase == PhysicsPhase::Post || ToLowerAscii(anim.slot_name).rfind("spf", 0) == 0;
-            if (uses_ppabp && !prog.physics_layers.empty() && !allow_live_reinit) {
-                continue; // Wait for VerifyAndHealLatePhysics to mount ABP_<ModId>_PP first!
+            if (uses_ppabp && !prog.physics_layers.empty() && !allow_live_reinit) continue;
+            resolved_targets[ai] = ResolveTargetMeshComp(reg.component, anim.target_component, true);
+        }
+
+        // Pass 1: Stop inactive animations (strictly matching mod_id + id + path so sibling sections never kill each other!)
+        for (size_t ai = 0; ai < nanims; ++ai) {
+            const auto& anim = prog.animations[ai];
+            if (anim.ue_asset_path.empty() || should_play_v[ai]) continue;
+            if (!cutscene_ok_v[ai] || !when_ok_v[ai] || !is_playing_v[ai]) {
+                if (auto playing = owned_animations_.find(reg.component); playing != owned_animations_.end()) {
+                    auto& list = playing->second;
+                    auto oit = std::find_if(list.begin(), list.end(), [&](const OwnedAnimation& a) {
+                        return a.mod_id == prog.mod_id && a.id == anim.id && a.path == anim.ue_asset_path;
+                    });
+                    if (oit != list.end()) {
+                        const UeComponentHandle stop_comp = oit->target_comp ? oit->target_comp : reg.component;
+                        // Check if Pass 2 will immediately jump/reuse this exact (stop_comp, path, slot_name)
+                        bool handed_off = false;
+                        for (size_t aj = 0; aj < nanims; ++aj) {
+                            if (should_play_v[aj] && resolved_targets[aj] == stop_comp &&
+                                prog.animations[aj].ue_asset_path == anim.ue_asset_path &&
+                                EqualsIgnoreCase(prog.animations[aj].slot_name, oit->slot_name)) {
+                                handed_off = true;
+                                break;
+                            }
+                        }
+                        if (!handed_off) {
+                            list.erase(oit);
+                            if (list.empty()) owned_animations_.erase(playing);
+                            if (stop_comp != 0 && backend_->IsComponentAlive(stop_comp)) {
+                                backend_->StopCharacterAnimationAsset(
+                                    stop_comp, anim.ue_asset_path, static_cast<float>(anim.blend_out));
+                            }
+                        }
+                    }
+                }
             }
+        }
+
+        // Pass 2: Start / section-jump / rate-update active animations
+        for (size_t ai = 0; ai < nanims; ++ai) {
+            if (!should_play_v[ai]) continue;
+            const auto& anim = prog.animations[ai];
+            if (anim.ue_asset_path.empty()) continue;
+            const UeComponentHandle target_comp = resolved_targets[ai];
+            if (target_comp == 0) continue;
+
             float rate = static_cast<float>(anim.play_rate);
             if (!anim.speed_expr.IsEmpty() && mst) {
                 ExprEvalContext actx = ctx;
@@ -3741,30 +4230,64 @@ void SpfUeRuntime::ApplyComponentState(
                 }
             }
             auto& list = owned_animations_[reg.component];
-            // Preempt conflicting OwnedAnimation on the same AnimGraph slot_name!
+            // Stop any stale entry for this exact (mod_id, id) that previously played on a DIFFERENT target_comp
             for (auto pit = list.begin(); pit != list.end(); ) {
-                if (pit->path != anim.ue_asset_path && EqualsIgnoreCase(pit->slot_name, anim.slot_name)) {
-                    backend_->StopCharacterAnimationAsset(reg.component, pit->path, pit->blend_out);
+                const UeComponentHandle pit_comp = pit->target_comp ? pit->target_comp : reg.component;
+                if (pit->mod_id == prog.mod_id && pit->id == anim.id && pit_comp != target_comp) {
+                    if (backend_->IsComponentAlive(pit_comp)) {
+                        backend_->StopCharacterAnimationAsset(pit_comp, pit->path, pit->blend_out);
+                    }
+                    pit = list.erase(pit);
+                } else {
+                    ++pit;
+                }
+            }
+            // Preempt ONLY conflicting OwnedAnimation on the same (target_comp, slot_name):
+            //   - Exempt same Montage asset (allows smooth in-place Montage_JumpToSection!)
+            //   - Exempt active co-synced partners in this exact tick (prevents self-preemption on LeaderPose fallback!)
+            for (auto pit = list.begin(); pit != list.end(); ) {
+                const UeComponentHandle pit_comp = pit->target_comp ? pit->target_comp : reg.component;
+                const bool same_montage = (pit->path == anim.ue_asset_path);
+                const bool co_active = (pit->mod_id == prog.mod_id && active_should_ids.count(pit->id) > 0);
+                if (pit_comp == target_comp &&
+                    EqualsIgnoreCase(pit->slot_name, anim.slot_name) &&
+                    !same_montage && !co_active) {
+                    if (backend_->IsComponentAlive(pit_comp)) {
+                        backend_->StopCharacterAnimationAsset(pit_comp, pit->path, pit->blend_out);
+                    }
                     pit = list.erase(pit);
                 } else {
                     ++pit;
                 }
             }
             auto oit = std::find_if(list.begin(), list.end(), [&](const OwnedAnimation& a) {
-                return a.path == anim.ue_asset_path;
+                const UeComponentHandle ac = a.target_comp ? a.target_comp : reg.component;
+                return ac == target_comp && a.path == anim.ue_asset_path &&
+                       EqualsIgnoreCase(a.slot_name, anim.slot_name);
             });
-            if (oit != list.end() && !refresh_vars && std::fabs(oit->last_rate - rate) < 1e-4f) {
-                continue; // Already playing at this exact rate on the live AnimInstance!
+            if (oit != list.end() && !refresh_vars &&
+                oit->mod_id == prog.mod_id && oit->id == anim.id &&
+                std::fabs(oit->last_rate - rate) < 1e-4f &&
+                EqualsIgnoreCase(oit->section_name, anim.section_name)) {
+                continue; // Already playing this exact animation, rate & section on the live AnimInstance!
             }
             if (oit == list.end()) {
                 list.push_back(OwnedAnimation{prog.mod_id, anim.id, anim.ue_asset_path, anim.slot_name,
+                                              anim.section_name, target_comp,
                                               static_cast<float>(anim.blend_out), rate});
             } else {
+                oit->mod_id = prog.mod_id;
+                oit->id = anim.id;
+                oit->slot_name = anim.slot_name;
+                oit->section_name = anim.section_name;
+                oit->target_comp = target_comp;
+                oit->blend_out = static_cast<float>(anim.blend_out);
                 oit->last_rate = rate;
             }
             backend_->PlayCharacterAnimationAsset(
-                reg.component, anim.ue_asset_path, anim.mode, anim.slot_name, anim.loop,
-                rate, static_cast<float>(anim.blend_in), static_cast<float>(anim.blend_out), anim.phase);
+                target_comp, anim.ue_asset_path, anim.mode, anim.slot_name, anim.loop,
+                rate, static_cast<float>(anim.blend_in), static_cast<float>(anim.blend_out),
+                anim.phase, anim.section_name);
         }
     }
 

@@ -113,7 +113,6 @@ const char* InnerTabName(SpfModInnerTab t) {
         case SpfModInnerTab::MaterialSlots: return "materials";
         case SpfModInnerTab::Parameters: return "parameters";
         case SpfModInnerTab::Animations: return "animations";
-        case SpfModInnerTab::Hotkeys: return "hotkeys";
     }
     return "appearance";
 }
@@ -122,7 +121,6 @@ SpfModInnerTab ParseInnerTabName(std::string_view s) {
     if (EqualsIgnoreCase(s, "materials")) return SpfModInnerTab::MaterialSlots;
     if (EqualsIgnoreCase(s, "parameters")) return SpfModInnerTab::Parameters;
     if (EqualsIgnoreCase(s, "animations")) return SpfModInnerTab::Animations;
-    if (EqualsIgnoreCase(s, "hotkeys")) return SpfModInnerTab::Hotkeys;
     return SpfModInnerTab::Appearance;
 }
 
@@ -670,8 +668,6 @@ void SpfModHubPanel::Render(
             }
         }
     }
-    // Strictly mods-only scope: never enter unmanaged live-mesh mode.
-    char_select_live_mesh_mode_ = false;
 
     // 2) Header Bar
     ImGui::SetCursorScreenPos(ImVec2(wp.x + 1.5f, wp.y + 1.5f));
@@ -721,22 +717,13 @@ void SpfModHubPanel::Render(
                 RenderPhysicsDiagnosticsCard(*physics_diags, game_profile, resources, s);
             }
         }
-    } else if (char_select_live_mesh_mode_) {
-        if (mat_inspector) {
-            RenderLiveMaterialEditorView(*mat_inspector, game_profile, resources, s, out_events);
-        } else {
-            RenderSectionHeader(L("材质槽与透明度", "Material Slots & Opacity"), "fx", resources, s);
-            ImGui::TextColored(palette_.text_muted, "%s",
-                L("正在读取在场角色网格，可点击左侧「刷新」按钮。",
-                  "Reading active scene meshes. Click 'Refresh' on the left sidebar."));
-        }
     } else {
         const ModProgram* prog = store.FindProgram(selected_mod_id_);
         const ModRuntimeState* st = store.FindState(selected_mod_id_);
         if (!prog || !st || prog->kind != ModKind::CharacterMod) {
             ImGui::TextColored(palette_.text_muted, "%s",
-                L("未加载角色 Mod。请将含 mod.ini 的角色 Mod 放入 AuroraMods 目录后按 F10 重载。",
-                  "No character mods loaded. Place character mods with mod.ini under AuroraMods (or import third-party Paks in Settings) and press F10."));
+                L("未加载角色 Mod。请将含 mod.ini 的角色 Mod 放入已识别的 Mod 目录（如 AuroraMods / ~mods / Mods）后按 F10 重载。",
+                  "No character mods loaded. Place character mods with mod.ini in any detected mod folder (e.g. AuroraMods / ~mods / Mods) or import Paks in Settings, then press F10."));
         } else {
             const auto cit = entity_counts.find(prog->mod_id);
             const EntityCountSummary counts = (cit != entity_counts.end()) ? cit->second : EntityCountSummary{};
@@ -767,24 +754,21 @@ void SpfModHubPanel::Render(
                                     !prog->physics_layers.empty() || !prog->physics_profiles.empty() ||
                                     !prog->interacts.empty() || !prog->material_overrides.empty();
             const bool has_anims = !prog->animations.empty();
-            const bool has_hotkeys = !prog->key_bindings.empty();
 
             auto tab_avail = [&](SpfModInnerTab t) {
                 if (t == SpfModInnerTab::Appearance) return has_appearance;
                 if (t == SpfModInnerTab::MaterialSlots) return has_material_slots;
                 if (t == SpfModInnerTab::Parameters) return has_params;
-                if (t == SpfModInnerTab::Animations) return has_anims;
-                return has_hotkeys;
+                return has_anims;
             };
             if (!tab_avail(inner_tab_)) {
                 if (has_appearance) inner_tab_ = SpfModInnerTab::Appearance;
                 else if (has_material_slots) inner_tab_ = SpfModInnerTab::MaterialSlots;
                 else if (has_params) inner_tab_ = SpfModInnerTab::Parameters;
                 else if (has_anims) inner_tab_ = SpfModInnerTab::Animations;
-                else if (has_hotkeys) inner_tab_ = SpfModInnerTab::Hotkeys;
             }
 
-            RenderModInnerTabBar(*prog, has_appearance, has_material_slots, has_params, has_anims, has_hotkeys, s, out_events);
+            RenderModInnerTabBar(*prog, has_appearance, has_material_slots, has_params, has_anims, s, out_events);
 
             if (inner_tab_ == SpfModInnerTab::Appearance) {
                 if (!prog->toggle_groups.empty()) {
@@ -890,8 +874,6 @@ void SpfModHubPanel::Render(
                 if (!prog->animations.empty()) {
                     RenderAnimations(*prog, store, resources, s, out_events);
                 }
-            } else if (inner_tab_ == SpfModInnerTab::Hotkeys) {
-                RenderModHotkeysTab(*prog, store, resources, s);
             }
         }
     }
@@ -1065,7 +1047,7 @@ void SpfModHubPanel::RenderHeaderBar(
             }
         }
         if (ImGui::IsItemHovered()) {
-            ShowWrappedTooltip(L("切换界面语言 (中文 / English，更多选项见设置)", "Switch UI language (中文 / English; see Settings for Auto)"), s);
+            ShowWrappedTooltip(L("切换界面语言（点击轮换，完整语言列表与自动检测见设置）", "Switch UI language (click to cycle; see Settings for full list & Auto)"), s);
         }
     }
 
@@ -1297,7 +1279,6 @@ void SpfModHubPanel::RenderModTabButton(
             nav_tab_ = SpfNavTab::GlobalPhysics;
         } else {
             selected_mod_id_ = prog.mod_id;
-            char_select_live_mesh_mode_ = false;
             nav_tab_ = SpfNavTab::CharacterMods;
         }
     }
@@ -1484,7 +1465,7 @@ void SpfModHubPanel::RenderSidebar(
     if (char_mod_cnt == 0) {
         ImGui::TextWrapped("%s", only_live_chars_
             ? L("当前场景暂无在场角色 Mod。", "No active character mods in the current scene.")
-            : L("mods 目录下暂未发现角色 Mod。", "No character mods found in AuroraMods."));
+            : L("Mod 目录下暂未发现角色 Mod。", "No character mods found in detected mod directories."));
     }
 
     if (selected_mod_id_ != prev_sel) {
@@ -1657,7 +1638,6 @@ void SpfModHubPanel::RenderModInnerTabBar(
     bool has_material_slots,
     bool has_params,
     bool has_anims,
-    bool has_hotkeys,
     float s,
     std::vector<UiPanelEvent>& out_events) {
     struct TabItem {
@@ -1670,7 +1650,6 @@ void SpfModHubPanel::RenderModInnerTabBar(
         {SpfModInnerTab::MaterialSlots, L("材质槽", "Materials"),  has_material_slots},
         {SpfModInnerTab::Parameters,    L("参数", "Parameters"),   has_params},
         {SpfModInnerTab::Animations,    L("动画", "Animations"),   has_anims},
-        {SpfModInnerTab::Hotkeys,       L("按键", "Hotkeys"),      has_hotkeys},
     };
     int vis_count = 0;
     for (const auto& t : tabs) if (t.visible) ++vis_count;
@@ -3447,75 +3426,6 @@ void SpfModHubPanel::RenderLiveMaterialEditorView(
     }
 }
 
-void SpfModHubPanel::RenderModHotkeysTab(
-    const ModProgram& prog,
-    const SpfStateStore& store,
-    SpfResourceManager& resources,
-    float s) {
-    RenderSectionHeader(L("本 Mod 快捷键", "Mod Hotkeys"), "accessory", resources, s);
-    const float avail_w = ImGui::GetContentRegionAvail().x;
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float rh = 44.0f * s;
-    int row_id = 0;
-    for (const auto& kb : prog.key_bindings) {
-        const KeyBindingSpec eff = store.GetEffectiveKeyBinding(prog.mod_id, kb.section_id, kb.binding);
-        ImGui::PushID(8600 + row_id++);
-        const ImVec2 p0 = ImGui::GetCursorScreenPos();
-        const ImVec2 p1(p0.x + avail_w, p0.y + rh);
-        const float cy = p0.y + rh * 0.5f;
-
-        dl->AddRectFilled(p0, p1, ToCol32(palette_.row_card_bg), 8.0f * s);
-        dl->AddRect(p0, p1, ToCol32(palette_.row_card_border), 8.0f * s, 0, 1.0f);
-
-        std::string row_label = kb.section_id;
-        if (kb.toggle_group_index >= 0 &&
-            static_cast<size_t>(kb.toggle_group_index) < prog.toggle_groups.size()) {
-            const auto& tg = prog.toggle_groups[static_cast<size_t>(kb.toggle_group_index)];
-            row_label = ResolveModLabel(tg.label, &tg.label_i18n);
-        } else if (kb.anim_index >= 0 &&
-                   static_cast<size_t>(kb.anim_index) < prog.animations.size()) {
-            const auto& an = prog.animations[static_cast<size_t>(kb.anim_index)];
-            row_label = ResolveModLabel(an.label, &an.label_i18n);
-        } else if (kb.ui_widget_index >= 0 &&
-                   static_cast<size_t>(kb.ui_widget_index) < prog.ui_widgets.size()) {
-            row_label = prog.ui_widgets[static_cast<size_t>(kb.ui_widget_index)].id;
-        }
-        const ImVec2 tts = ImGui::CalcTextSize(row_label.c_str());
-        dl->AddText(ImVec2(p0.x + 14.0f * s, cy - tts.y * 0.5f), ToCol32(palette_.text_primary), row_label.c_str());
-
-        const char* rb_lbl = L("改键", "Rebind");
-        const float bw = std::max(56.0f * s, ImGui::CalcTextSize(rb_lbl).x + 18.0f * s);
-        const float bh = 26.0f * s;
-        float rx = p1.x - 12.0f * s - bw;
-        ImGui::SetCursorScreenPos(ImVec2(rx, cy - bh * 0.5f));
-        if (DrawGlassButton(
-                "##ModHkRebind", rb_lbl, ImVec2(bw, bh), 6.0f * s,
-                ToCol32(palette_.pill_btn_idle_bg), ToCol32(palette_.pill_btn_hover_bg),
-                ToCol32(palette_.pill_btn_active_bg), ToCol32(palette_.pill_outline),
-                ToCol32(palette_.text_primary))) {
-            rebind_open_ = true;
-            rebind_mod_id_ = prog.mod_id;
-            rebind_binding_id_ = kb.section_id;
-            rebind_label_ = ResolveModLabel(prog.display_name, &prog.display_name_i18n) + " · " + row_label;
-            std::snprintf(rebind_key_buf_, sizeof(rebind_key_buf_), "%s", eff.display_name.c_str());
-            rebind_alt_ = (eff.modifiers & kModAlt) != 0;
-            rebind_ctrl_ = (eff.modifiers & kModCtrl) != 0;
-            rebind_shift_ = (eff.modifiers & kModShift) != 0;
-        }
-        const std::string key_str = eff.IsBound() ? eff.display_name : std::string(L("未绑定", "Unbound"));
-        const ImVec2 kts = ImGui::CalcTextSize(key_str.c_str());
-        const float kw = std::max(54.0f * s, kts.x + 16.0f * s);
-        const float kh = 22.0f * s;
-        rx -= (10.0f * s + kw);
-        DrawHotkeyPillAt(dl, ImVec2(rx, cy - kh * 0.5f), ImVec2(rx + kw, cy + kh * 0.5f),
-                         key_str, 5.0f * s, palette_);
-
-        ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 6.0f * s));
-        ImGui::Dummy(ImVec2(0.0f, 0.0f));
-        ImGui::PopID();
-    }
-}
-
 void SpfModHubPanel::RenderHotkeysOverview(
     const SpfStateStore& store,
     const SpfInputRouter& input_router,
@@ -4131,13 +4041,13 @@ void SpfModHubPanel::RenderSettingsTab(
             L("文件改动自动热重载", "Auto Hot-Reload on File Change"),
             L("已启用", "Enabled"), L("仅手动 F10", "Manual (F10)"),
             config.auto_hot_reload,
-            L("自动监听 AuroraMods、_SPF\\logic 与 spf.ini 的文件变更，300ms 防抖后自动热重载；关闭后仅按 F10 手动重载。",
-              "Automatically watches AuroraMods, _SPF\\logic, and spf.ini for edits and hot-reloads after a 300ms debounce."))) {
+            L("自动监听全部已识别的 Mod 目录（如 AuroraMods / ~mods / Mods）、_SPF\\logic 与 spf.ini 的文件变更，300ms 防抖后自动热重载；关闭后仅按 F10 手动重载。",
+              "Automatically watches all detected mod directories (AuroraMods / ~mods / Mods, etc.), _SPF\\logic, and spf.ini for edits and hot-reloads after a 300ms debounce."))) {
         config.auto_hot_reload = !config.auto_hot_reload;
         out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
     }
 
-    // 3.3) Compact Global Keys Hint + Save Settings Button
+    // 3.3) Compact Global Keys Hint + Active Mod Directories Readout (multi-manager visibility!)
     {
         char hk_buf[224];
         std::snprintf(
@@ -4149,17 +4059,48 @@ void SpfModHubPanel::RenderSettingsTab(
             config.toggle_global_pause_key.IsBound() ? config.toggle_global_pause_key.display_name.c_str() : "F11",
             config.force_asi_panel_key.IsBound() ? config.force_asi_panel_key.display_name.c_str() : "Ctrl+Ins");
         ImGui::TextColored(muted_col, "%s", hk_buf);
-        ImGui::Dummy(ImVec2(0.0f, 4.0f * s));
-    }
 
-    const char* save_cfg_lbl = L("保存当前设置 (spf.ini)", "Save Settings (spf.ini)");
-    const float save_cfg_w = std::max(174.0f * s, ImGui::CalcTextSize(save_cfg_lbl).x + 24.0f * s);
-    if (DrawGlassButton(
-            "##SaveGlobalCfg", save_cfg_lbl, ImVec2(save_cfg_w, 30.0f * s), 7.0f * s,
-            ToCol32(palette_.tab_selected_bg), ToCol32(palette_.pill_btn_active_bg),
-            ToCol32(palette_.pill_btn_active_bg), ToCol32(palette_.tab_selected_border),
-            ToCol32(palette_.text_primary))) {
-        out_events.push_back({UiPanelEvent::Kind::SaveGlobalConfig, {}, -1, 0, 0.0, {}, {}});
+        if (perf_snapshot) {
+            std::string dir_names;
+            for (size_t di = 0; di < perf_snapshot->active_mod_dirs.size(); ++di) {
+                const std::string& p = perf_snapshot->active_mod_dirs[di];
+                const size_t sl = p.find_last_of("\\/");
+                const std::string base = (sl != std::string::npos && sl + 1 < p.size()) ? p.substr(sl + 1) : p;
+                if (di > 0) dir_names += ", ";
+                dir_names += base;
+            }
+            std::string md_text;
+            if (!perf_snapshot->active_mod_dirs.empty()) {
+                char hdr[96];
+                std::snprintf(
+                    hdr, sizeof(hdr),
+                    L("已识别 Mod 目录 (%zu): ", "Detected Mod Dirs (%zu): "),
+                    perf_snapshot->active_mod_dirs.size());
+                md_text = hdr;
+                md_text += dir_names;
+            } else {
+                md_text = L("未定位到 Mod 目录（可在 spf.ini 配置 extra_mods_dirs 或环境变量 SPF_MODS_DIR）",
+                            "No mod directories detected (configure extra_mods_dirs in spf.ini or SPF_MODS_DIR)");
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, muted_col);
+            ImGui::TextWrapped("%s", md_text.c_str());
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(440.0f * s);
+                ImGui::TextUnformatted(L("当前扫描的 Mod 目录（自动识别多管理器目录，支持 NTFS 软链接/联接）：",
+                                         "Active scanned mod directories (auto-detects multi-manager folders & NTFS junctions/symlinks):"));
+                for (const auto& d : perf_snapshot->active_mod_dirs) {
+                    ImGui::BulletText("%s", d.c_str());
+                }
+                if (!perf_snapshot->data_root_dir.empty()) {
+                    ImGui::Separator();
+                    ImGui::Text(L("配置与数据目录 (_SPF): %s", "Config & Data Dir (_SPF): %s"), perf_snapshot->data_root_dir.c_str());
+                }
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+        }
     }
 
     // ========================================================================

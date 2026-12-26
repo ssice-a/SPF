@@ -140,7 +140,8 @@ public:
     uint32_t MinGroundTraceIntervalMs() const { return min_ground_trace_interval_ms_; }
     void StepNiagaraGroundTraces(double dt);
     bool HasDeferredLifecycleCleanups() const {
-        return !pending_destroy_attachments_.empty() || !pending_ppabp_restores_.empty();
+        return !pending_destroy_attachments_.empty() || !pending_ppabp_restores_.empty() ||
+               !pending_sibling_anim_stops_.empty() || !pending_sibling_zero_resets_.empty();
     }
     void DrainDeferredLifecycleCleanups();
 
@@ -249,6 +250,10 @@ private:
         const std::vector<GlobalAttachmentEvaluation>& evals);
 
     void DestroyAllAttachments(UeComponentHandle comp);
+    UeComponentHandle ResolveTargetMeshComp(
+        UeComponentHandle body_comp,
+        MeshComponentTarget target,
+        bool require_anim_instance) const;
     void RecountActiveGroundTraces();
     void RunSingleGroundTrace(UeComponentHandle parent_comp, UeAttachmentRuntimeRecord& rec, bool force_push);
 
@@ -260,8 +265,28 @@ private:
         UeComponentHandle comp = 0;
         UeAnimInstanceHandle anim_inst = 0;
     };
+    struct DeferredSiblingAnimStop {
+        UeComponentHandle target_comp = 0;
+        std::string path;
+        float blend_out = 0.2f;
+    };
+    struct DeferredSiblingZeroReset {
+        UeComponentHandle target_comp = 0;
+        std::vector<std::string> morph_names;
+        std::vector<std::string> scalar_var_names;
+        std::vector<std::string> vec_var_names;
+    };
+    struct SiblingTargetHandles {
+        UeComponentHandle face_morph_comp = 0;
+        UeComponentHandle hair_morph_comp = 0;
+        UeComponentHandle face_anim_comp = 0;
+        UeComponentHandle hair_anim_comp = 0;
+    };
     std::vector<DeferredDestroyAttachment> pending_destroy_attachments_;
     std::vector<DeferredPpabpRestore> pending_ppabp_restores_;
+    std::vector<DeferredSiblingAnimStop> pending_sibling_anim_stops_;
+    std::vector<DeferredSiblingZeroReset> pending_sibling_zero_resets_;
+    std::unordered_map<UeComponentHandle, SiblingTargetHandles> last_sibling_targets_;
     size_t active_ground_trace_count_ = 0;
     uint32_t min_ground_trace_interval_ms_ = 50u;
     size_t ground_trace_cursor_ = 0;
@@ -308,6 +333,8 @@ private:
         std::string id;
         std::string path;
         std::string slot_name;
+        std::string section_name;
+        UeComponentHandle target_comp = 0; // Body or resolved sibling Face/Hair component
         float blend_out = 0.2f;
         float last_rate = -1.0f;
     };

@@ -3162,6 +3162,233 @@ void SpfUe54LiveBridge::PlayChildSingleNodeAnimation(
     }
 }
 
+UeComponentHandle SpfUe54LiveBridge::ResolveSiblingMeshComponent(
+    UeComponentHandle parent_comp, MeshComponentTarget target) {
+    if (target == MeshComponentTarget::Body) return parent_comp;
+    if (parent_comp == 0 || !IsComponentAlive(parent_comp)) return 0;
+
+    void* parent_ptr = reinterpret_cast<void*>(parent_comp);
+    const uint64_t cache_key = (static_cast<uint64_t>(parent_comp) << 2) | static_cast<uint64_t>(target);
+    const uint64_t now_ms = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        if (auto it = sibling_comp_cache_.find(cache_key); it != sibling_comp_cache_.end()) {
+            if (refl_.ResolveWeak(it->second.parent_weak) == parent_ptr) {
+                if (it->second.negative_expire_ms != 0) {
+                    if (now_ms < it->second.negative_expire_ms) {
+                        return 0; // Short-TTL negative cache hit: avoids 60Hz BFS on single-mesh actors!
+                    }
+                } else if (void* sib = refl_.ResolveWeak(it->second.sibling_weak)) {
+                    return reinterpret_cast<UeComponentHandle>(sib);
+                }
+            }
+            sibling_comp_cache_.erase(it);
+        }
+    }
+
+    // Resolve owning AActor* (Outer fast-path verified against RootComponent, GetOwner fallback)
+    void* owner_actor = nullptr;
+    if (void* outer = refl_.GetObjectOuter(parent_ptr); IsFastUserPtr(outer) && refl_.IsObjectAlive(outer)) {
+        uint32_t root_off = off_actor_root_comp_;
+        if (root_off == UINT32_MAX) {
+            if (refl_.FindPropertyOffset(outer, "RootComponent", root_off, nullptr, false)) {
+                off_actor_root_comp_ = root_off;
+            }
+        }
+        if (root_off != UINT32_MAX) {
+            void* root_cand = nullptr;
+            if (SafeReadPtrRaw(static_cast<const uint8_t*>(outer) + root_off, root_cand) &&
+                IsFastUserPtr(root_cand) && refl_.IsObjectAlive(root_cand) &&
+                refl_.GetObjectOuter(root_cand) == outer) {
+                owner_actor = outer;
+            }
+        }
+    }
+    if (!owner_actor) {
+        InvokeReflectedFunction(
+            parent_ptr, "GetOwner", nullptr,
+            [&](const void* buf, const std::vector<ReflectedParamInfo>& ps) {
+                for (const auto& p : ps) {
+                    if (p.is_return_param) {
+                        owner_actor = Ue54ReflectionReader::ReadPtrParam(buf, p);
+                        break;
+                    }
+                }
+            });
+        if (!IsFastUserPtr(owner_actor) || !refl_.IsObjectAlive(owner_actor)) owner_actor = nullptr;
+    }
+
+    auto is_skeletal_mesh_comp = [&](const void* sc) -> bool {
+        const void* cur = refl_.GetObjectClass(sc);
+        const uint32_t super_off = refl_.Profile().ustruct_super;
+        for (int depth = 0; cur && depth < 32 && IsFastUserPtr(cur); ++depth) {
+            const std::string cname = refl_.GetObjectName(cur);
+            if (cname == "SkeletalMeshComponent" || cname.find("SkeletalMeshComponent") != std::string::npos) {
+                return true;
+            }
+            if (super_off == 0) break;
+            void* next = nullptr;
+            if (!SafeReadPtrRaw(static_cast<const uint8_t*>(cur) + super_off, next) || next == cur) break;
+            cur = next;
+        }
+        return false;
+    };
+    auto extract_short_asset = [](const std::string& full_low) -> std::string_view {
+        std::string_view sv(full_low);
+        if (const size_t sl = sv.find_last_of('/'); sl != std::string_view::npos) sv = sv.substr(sl + 1);
+        if (const size_t dt = sv.find_last_of('.'); dt != std::string_view::npos) sv = sv.substr(dt + 1);
+        return sv;
+    };
+
+    // Keep all C++ containers OUTSIDE SEH; guard ONLY raw memory reads via SafeReadPtrRaw / SafeReadMemRaw!
+    void* best_sib = nullptr;
+    int best_score = 0;
+    std::unordered_set<void*> visited;
+    std::vector<void*> stack;
+    stack.reserve(24u);
+
+    if (owner_actor) {
+        uint32_t root_off = off_actor_root_comp_;
+        if (root_off == UINT32_MAX) {
+            if (refl_.FindPropertyOffset(owner_actor, "RootComponent", root_off, nullptr, false)) {
+                off_actor_root_comp_ = root_off;
+            }
+        }
+        if (root_off != UINT32_MAX) {
+            void* root = nullptr;
+            if (SafeReadPtrRaw(static_cast<const uint8_t*>(owner_actor) + root_off, root) &&
+                IsFastUserPtr(root) && refl_.IsObjectAlive(root) && visited.insert(root).second) {
+                stack.push_back(root);
+            }
+        }
+    }
+    if (visited.insert(parent_ptr).second) stack.push_back(parent_ptr);
+
+    size_t walked = 0;
+    while (!stack.empty() && walked < 128u) {
+        void* sc = stack.back();
+        stack.pop_back();
+        ++walked;
+        if (!IsFastUserPtr(sc) || !refl_.IsObjectAlive(sc)) continue;
+
+        if (sc != parent_ptr && is_skeletal_mesh_comp(sc)) {
+            const std::string comp_low = ToLowerAscii(refl_.GetObjectName(sc));
+            const std::string mesh_low = ResolveMeshAssetLowPathFast(sc);
+            const std::string_view mesh_short = extract_short_asset(mesh_low);
+            const auto has_tok = [](std::string_view s, const char* tok) {
+                return !s.empty() && s.find(tok) != std::string_view::npos;
+            };
+            int score = 0;
+            if (target == MeshComponentTarget::Face) {
+                const bool has_face = has_tok(mesh_short, "face") || has_tok(comp_low, "face");
+                const bool has_head = has_tok(mesh_short, "head") || has_tok(comp_low, "head");
+                const bool excluded =
+                    has_tok(mesh_short, "weapon") || has_tok(comp_low, "weapon") ||
+                    has_tok(mesh_short, "hair") || has_tok(comp_low, "hair") ||
+                    has_tok(mesh_short, "hat") || has_tok(comp_low, "hat");
+                const bool is_body = has_tok(mesh_short, "body") || has_tok(comp_low, "body");
+                if (has_face && !is_body && !excluded) score = 40;
+                else if (has_face && !excluded) score = 30;
+                else if (has_head && !is_body && !excluded) score = 20;
+            } else if (target == MeshComponentTarget::Hair) {
+                const bool has_hair = has_tok(mesh_short, "hair") || has_tok(comp_low, "hair");
+                const bool excluded =
+                    has_tok(mesh_short, "weapon") || has_tok(comp_low, "weapon") ||
+                    has_tok(mesh_short, "body") || has_tok(mesh_short, "face");
+                if (has_hair && !excluded) score = 40;
+                else if (has_tok(comp_low, "hair")) score = 20;
+            }
+            if (score > 0 && !mesh_short.empty()) score += 5;
+            if (score > best_score) {
+                best_score = score;
+                best_sib = sc;
+            }
+        }
+
+        if (off_scene_attach_children_ == UINT32_MAX) {
+            uint32_t off = 0;
+            if (refl_.FindPropertyOffset(sc, "AttachChildren", off, nullptr, false)) {
+                off_scene_attach_children_ = off;
+            }
+        }
+        if (off_scene_attach_children_ != UINT32_MAX) {
+            UeTArray<void*> children{};
+            if (SafeReadMemRaw(static_cast<const uint8_t*>(sc) + off_scene_attach_children_, &children, sizeof(children)) &&
+                IsFastUserPtr(children.data) && children.num > 0 && children.num <= 128 &&
+                children.num <= children.max) {
+                for (int32_t ci = 0; ci < children.num; ++ci) {
+                    void* ch = nullptr;
+                    if (SafeReadPtrRaw(reinterpret_cast<const uint8_t*>(children.data) + static_cast<size_t>(ci) * sizeof(void*), ch) &&
+                        IsFastUserPtr(ch) && refl_.IsObjectAlive(ch) && visited.insert(ch).second) {
+                        stack.push_back(ch);
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(cache_mu_);
+        if (sibling_comp_cache_.size() >= 512u) {
+            size_t dropped = 0;
+            const size_t target_drop = sibling_comp_cache_.size() / 2u;
+            for (auto it = sibling_comp_cache_.begin(); it != sibling_comp_cache_.end() && dropped < target_drop; ) {
+                it = sibling_comp_cache_.erase(it);
+                ++dropped;
+            }
+        }
+        if (best_sib) {
+            sibling_comp_cache_[cache_key] = {refl_.MakeWeak(parent_ptr), refl_.MakeWeak(best_sib), 0};
+            return reinterpret_cast<UeComponentHandle>(best_sib);
+        }
+        sibling_comp_cache_[cache_key] = {refl_.MakeWeak(parent_ptr), {}, now_ms + 2000u};
+    }
+    return 0;
+}
+
+bool SpfUe54LiveBridge::HasLiveAnimInstance(UeComponentHandle comp) const {
+    if (comp == 0 || !IsComponentAlive(comp)) return false;
+    void* obj = reinterpret_cast<void*>(comp);
+    const CachedCompAnimLayout lay = GetOrBuildCompAnimLayout(obj);
+    // A follower mesh driven by LeaderPoseComponent skips ticking its own AnimInstance/PPABP in UE 5.4!
+    if (lay.leader_pose_off != UINT32_MAX) {
+        int32_t l_idx = -1;
+        int32_t l_ser = 0;
+        if (SafeReadInt32Raw(static_cast<const uint8_t*>(obj) + lay.leader_pose_off, l_idx) &&
+            SafeReadInt32Raw(static_cast<const uint8_t*>(obj) + lay.leader_pose_off + 4u, l_ser) &&
+            l_idx >= 0 && l_ser > 0) {
+            return false;
+        }
+    }
+    // Only EAnimationMode::AnimationBlueprint (0) supports AnimGraph slots & PlaySlotAnimationAsDynamicMontage.
+    if (lay.anim_mode_off != UINT32_MAX) {
+        uint8_t mode = 0;
+        if (SafeReadMemRaw(static_cast<const uint8_t*>(obj) + lay.anim_mode_off, &mode, sizeof(mode)) &&
+            mode != 0u) {
+            return false;
+        }
+    }
+    if (lay.main_inst_off != UINT32_MAX) {
+        void* main_inst = nullptr;
+        if (SafeReadPtrRaw(static_cast<const uint8_t*>(obj) + lay.main_inst_off, main_inst) &&
+            IsFastUserPtr(main_inst) && refl_.IsObjectAlive(main_inst)) {
+            return true;
+        }
+    }
+    if (lay.pp_inst_off != UINT32_MAX) {
+        void* pp_inst = nullptr;
+        if (SafeReadPtrRaw(static_cast<const uint8_t*>(obj) + lay.pp_inst_off, pp_inst) &&
+            IsFastUserPtr(pp_inst) && refl_.IsObjectAlive(pp_inst)) {
+            return true;
+        }
+    }
+    if (lay.main_inst_off == UINT32_MAX && lay.pp_inst_off == UINT32_MAX) {
+        auto* self = const_cast<SpfUe54LiveBridge*>(this);
+        return self->GetMainAnimInstance(comp) != nullptr || self->GetPostProcessAnimInstance(comp) != nullptr;
+    }
+    return false;
+}
+
 void SpfUe54LiveBridge::PlayCharacterAnimationAsset(
     UeComponentHandle comp,
     const std::string& ue_asset_path,
@@ -3171,11 +3398,12 @@ void SpfUe54LiveBridge::PlayCharacterAnimationAsset(
     float rate,
     float blend_in,
     float blend_out,
-    PhysicsPhase phase) {
+    PhysicsPhase phase,
+    const std::string& section_name) {
     if (comp == 0 || ue_asset_path.empty()) return;
-    EnsureMorphTargetCompatibleOnComponent(comp);
     void* anim_asset = ResolveObjectByPath(ue_asset_path, false);
     if (!anim_asset) return;
+    EnsureMorphTargetCompatibleOnComponent(comp);
 
     // Native UE 5.4 character animation overlay: NEVER calls USkeletalMeshComponent::PlayAnimation
     // (which switches AnimationMode to SingleNode and kills the game's movement/combat/cutscene AnimBP!).
@@ -3194,19 +3422,38 @@ void SpfUe54LiveBridge::PlayCharacterAnimationAsset(
     void* anim_inst = prefer_ppabp ? (pp_inst ? pp_inst : main_inst) : (main_inst ? main_inst : pp_inst);
     if (!anim_inst) return;
 
+    auto jump_to_section = [&](void* inst, void* montage) {
+        if (section_name.empty() || !inst || !montage) return;
+        const UeFName sec_fn = refl_.MakeFName(section_name);
+        if (sec_fn.IsNone()) return;
+        InvokeReflectedFunction(inst, "Montage_JumpToSection", [&](void* buf, const std::vector<ReflectedParamInfo>& ps) {
+            for (const auto& p : ps) {
+                if (ParamNameMatches(p.name, {"SectionName"})) {
+                    if (p.element_size >= sizeof(UeFName)) {
+                        std::memcpy(static_cast<uint8_t*>(buf) + p.offset, &sec_fn, sizeof(UeFName));
+                    }
+                } else if (ParamNameMatches(p.name, {"Montage"})) {
+                    Ue54ReflectionReader::WritePtrParam(buf, p, montage);
+                }
+            }
+        });
+    };
+
     const std::string cls_name = refl_.GetClassName(anim_asset);
     const std::string mkey = std::to_string(comp) + "|" + ToLowerAscii(NormalizeUePath(ue_asset_path));
 
     // If this looping animation is already actively playing on the EXACT same live UAnimInstance,
-    // update its play rate in-place without restarting/popping the loop!
+    // update its play rate (and Montage section if changed) in-place without restarting/popping the loop!
     if (loop) {
         void* existing_montage = nullptr;
         void* existing_inst = nullptr;
+        std::string existing_section;
         {
             std::lock_guard<std::mutex> lk(cache_mu_);
             if (auto it = active_montages_.find(mkey); it != active_montages_.end()) {
                 existing_montage = refl_.ResolveWeak(it->second.montage);
                 existing_inst = refl_.ResolveWeak(it->second.anim_inst);
+                existing_section = it->second.section_name;
             }
         }
         if (existing_montage && existing_inst == anim_inst) {
@@ -3238,6 +3485,13 @@ void SpfUe54LiveBridge::PlayCharacterAnimationAsset(
                         }
                     }
                 });
+                if (!section_name.empty() && !EqualsIgnoreCase(existing_section, section_name)) {
+                    jump_to_section(anim_inst, existing_montage);
+                    std::lock_guard<std::mutex> lk(cache_mu_);
+                    if (auto it = active_montages_.find(mkey); it != active_montages_.end()) {
+                        it->second.section_name = section_name;
+                    }
+                }
                 return;
             }
         }
@@ -3263,6 +3517,7 @@ void SpfUe54LiveBridge::PlayCharacterAnimationAsset(
                 }
             }) && accepted) {
             played_montage = anim_asset;
+            jump_to_section(anim_inst, played_montage);
         }
     } else {
         const UeFName slot_fn = refl_.MakeFName(slot_name.empty() ? "DefaultSlot" : slot_name);
@@ -3301,7 +3556,7 @@ void SpfUe54LiveBridge::PlayCharacterAnimationAsset(
 
     if (played_montage) {
         std::lock_guard<std::mutex> lk(cache_mu_);
-        active_montages_[mkey] = ActiveMontageRecord{refl_.MakeWeak(played_montage), refl_.MakeWeak(anim_inst), loop};
+        active_montages_[mkey] = ActiveMontageRecord{refl_.MakeWeak(played_montage), refl_.MakeWeak(anim_inst), loop, section_name};
         TrackCompMontageKeyLocked(comp, mkey);
     }
 }

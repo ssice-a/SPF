@@ -79,6 +79,8 @@ struct SpfPerfSnapshot {
     int32_t gobjects_count = 0;
     bool morph_compat_tripped = false;
     bool physics_bridge_tripped = false;
+    std::string data_root_dir;
+    std::vector<std::string> active_mod_dirs;
 };
 
 struct LiveMeshListEntry {
@@ -191,7 +193,6 @@ enum class SpfModInnerTab : uint8_t {
     MaterialSlots = 1,
     Parameters = 2,
     Animations = 3,
-    Hotkeys = 4,
 };
 
 // 1:1 WBP_ModHub Faithful Frosted-Glass ImGui Panel:
@@ -252,7 +253,6 @@ public:
     }
     void SelectMod(const std::string& mod_id) {
         selected_mod_id_ = mod_id;
-        char_select_live_mesh_mode_ = false;
     }
     const std::string& SelectedModId() const { return selected_mod_id_; }
     SpfNavTab ActiveNavTab() const { return nav_tab_; }
@@ -331,15 +331,8 @@ private:
         bool has_material_slots,
         bool has_params,
         bool has_anims,
-        bool has_hotkeys,
         float s,
         std::vector<UiPanelEvent>& out_events);
-
-    void RenderModHotkeysTab(
-        const ModProgram& prog,
-        const SpfStateStore& store,
-        SpfResourceManager& resources,
-        float s);
 
     void RenderModTabButton(
         const ModProgram& prog,
@@ -540,7 +533,6 @@ private:
     SpfModInnerTab inner_tab_ = SpfModInnerTab::Appearance;
     std::string selected_mod_id_;
     std::string selected_physics_mod_id_;
-    bool char_select_live_mesh_mode_ = false; // true = standalone live mesh/third-party Pak selected in unified Character sidebar
     UeComponentHandle selected_live_mesh_comp_ = 0;
     bool live_mat_sync_same_asset_ = true;
     bool live_mat_show_advanced_ = false;

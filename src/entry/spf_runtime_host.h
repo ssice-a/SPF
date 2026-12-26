@@ -103,7 +103,7 @@ public:
     bool NeedsFallbackDiscovery() const {
         return discovery_interval_ms_.load(std::memory_order_acquire) != 0;
     }
-    SpfPerfSnapshot BuildPerfSnapshot() const;
+    SpfPerfSnapshot BuildPerfSnapshot(bool include_paths = true) const;
 
     // Called from GameThread tick: drains queued UI/input commands and applies UE appearance safely.
     void OnGameThreadTick(const ExprEvalContext& env_ctx);
@@ -170,6 +170,12 @@ public:
     SpfUe54ClassVTableHooker& UeVTableHooker() { return ue_vtable_hooker_; }
     SpfWin32InputHook& Win32Input() { return win32_input_; }
     const GlobalConfig& Config() const { return config_; }
+    const std::string& DataRootDir() const { return data_root_dir_; }
+    const std::string& PaksRootDir() const { return paks_root_dir_; }
+    std::vector<std::string> ActiveModDirs() const {
+        std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
+        return active_mod_dirs_;
+    }
     GlobalConfig GetConfigSnapshot() const {
         std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
         return config_;
@@ -178,6 +184,9 @@ public:
 private:
     std::string ResolveDataPath(const std::string& maybe_rel) const;
     std::string ResolvePluginPath(const std::string& maybe_rel) const;
+    std::string AutoDetectPaksRootDir() const;
+    std::vector<std::string> AutoDetectModDirs() const;
+    std::vector<std::string> ResolveAllModScanDirs(const GlobalConfig& cfg) const;
     std::string AutoDetectAuroraModsDir() const;
     void SyncLiveBridgeBindings();
     void ActivateVerifiedBridge(const Ue54SymbolVerificationReport& report);
@@ -200,11 +209,12 @@ private:
         GlobalConfig config = GlobalConfig::Defaults();
         bool has_game_profile = false;
         GameProfileConfig game_profile{};
+        std::vector<std::string> mod_scan_dirs;
         std::vector<ModProgram> candidates;
         std::unordered_map<std::string, std::string> dir_to_mod_id;
     };
     std::vector<ModProgram> ScanAndCompileModCandidates(
-        const std::string& mods_dir,
+        const std::vector<std::string>& mods_dirs,
         const std::string& custom_dir,
         const std::string& logic_dir,
         std::unordered_map<std::string, std::string>& io_dir_to_mod_id,
@@ -212,7 +222,7 @@ private:
     ReloadReport CommitCompiledCandidatesLocked(
         std::vector<ModProgram> candidates,
         const std::unordered_map<std::string, std::string>* updated_dir_map = nullptr);
-    void PrepareBackgroundReload();
+    void PrepareBackgroundReload(std::vector<std::string>* out_scan_dirs = nullptr);
     ReloadReport CommitStagedReloadOnGameThreadLocked();
     void RefreshMaterialInspectorSnapshotOnGameThread(
         UeComponentHandle preferred_comp = 0,
@@ -237,7 +247,9 @@ private:
     bool ExportDiagnosticsSnapshotLocked();
 
     std::string plugin_root_dir_;
-    std::string data_root_dir_; // Aurora-safe persistent dir: <AuroraMods>\_SPF or portable <PluginDir>\SPF
+    std::string paks_root_dir_; // Auto-discovered <Game>\...\Content\Paks (dual-anchored on plugin dir + game exe)
+    std::string data_root_dir_; // Manager-safe persistent dir: <AuroraMods>\_SPF, <Paks>\_SPF, or portable <PluginDir>\SPF
+    std::vector<std::string> active_mod_dirs_; // Currently resolved/scanned mod manager roots (deduplicated)
     std::string config_ini_path_;
     std::string state_file_path_;
     std::string offsets_ini_path_;
@@ -371,7 +383,7 @@ private:
     std::mutex bg_io_mu_;
     std::string pending_diag_dump_path_;
     std::string pending_diag_dump_text_;
-    std::string bg_pak_scan_mods_dir_;
+    std::vector<std::string> bg_pak_scan_mods_dirs_;
     std::vector<DiscoveredPakArchiveInfo> staged_pak_scan_results_;
     mutable std::mutex self_cfg_stamp_mu_;
     std::pair<uint64_t, int64_t> self_cfg_stamp_{0, 0};

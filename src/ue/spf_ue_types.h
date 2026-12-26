@@ -246,6 +246,14 @@ public:
     virtual void RegisterTrackedComponent(UeComponentHandle /*comp*/) {}
     virtual void UnregisterTrackedComponent(UeComponentHandle /*comp*/) {}
     virtual bool IsComponentAlive(UeComponentHandle /*comp*/) const { return true; }
+    // Resolve sibling Face/Head or Hair USkeletalMeshComponent on the same owning AActor (weak-handle cached).
+    virtual UeComponentHandle ResolveSiblingMeshComponent(
+        UeComponentHandle parent_comp, MeshComponentTarget target) {
+        return (target == MeshComponentTarget::Body) ? parent_comp : 0;
+    }
+    // Fast check whether a skeletal mesh component owns a live Main or PostProcess AnimInstance
+    // (allows component=face animations to transparently fall back to Body when Face uses LeaderPose).
+    virtual bool HasLiveAnimInstance(UeComponentHandle /*comp*/) const { return true; }
 
     // Appearance operations (GameThread only)
     virtual void SetMaterialSectionVisible(UeComponentHandle comp, int lod_index, int section_index, bool visible) = 0;
@@ -457,7 +465,8 @@ public:
         float rate,
         float /*blend_in*/,
         float /*blend_out*/,
-        PhysicsPhase /*phase*/ = PhysicsPhase::Auto) {
+        PhysicsPhase /*phase*/ = PhysicsPhase::Auto,
+        const std::string& /*section_name*/ = {}) {
         PlayAnimationAsset(comp, ue_asset_path, mode, loop, rate);
     }
     virtual void StopCharacterAnimationAsset(

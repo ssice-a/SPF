@@ -200,6 +200,7 @@ void SpfUe54LiveBridge::ResetFastCaches() {
     morph_missing_logged_keys_.clear();
     anim_var_diag_logged_comps_.clear();
     anim_var_matched_logged_comps_.clear();
+    sibling_comp_cache_.clear();
     need_init_reinit_attempted_.clear();
     prehook_need_init_logged_.clear();
     prehook_bone_match_cache_.clear();
@@ -341,7 +342,7 @@ void SpfUe54LiveBridge::TrackCompMontageKeyLocked(UeComponentHandle comp, const 
 size_t SpfUe54LiveBridge::TrackedCacheEntryCount() const {
     std::lock_guard<std::mutex> lk(cache_mu_);
     return component_weaks_.size() + mid_cache_.size() + mid_owner_map_.size() +
-           saved_slot_materials_.size() + active_montages_.size() + comp_anim_cache_.size() +
+           saved_slot_materials_.size() + active_montages_.size() + sibling_comp_cache_.size() + comp_anim_cache_.size() +
            comp_cache_index_.size() + pe_unbound_neg_cache_.size() + morph_compat_ready_comps_.size() +
            morph_mat_u32_backups_.size() + morph_mat_bit_backups_.size() +
            morph_lod_scu_backups_.size() + morph_comp_scu_backups_.size() +
@@ -361,6 +362,8 @@ void SpfUe54LiveBridge::EvictComponentCaches(UeComponentHandle comp) {
         RebuildTrackedCompsBloomLocked();
     }
     comp_anim_cache_.erase(comp);
+    sibling_comp_cache_.erase((static_cast<uint64_t>(comp) << 2) | static_cast<uint64_t>(MeshComponentTarget::Face));
+    sibling_comp_cache_.erase((static_cast<uint64_t>(comp) << 2) | static_cast<uint64_t>(MeshComponentTarget::Hair));
     pe_unbound_neg_cache_.erase(ptr);
     if (morph_compat_ready_comps_.erase(comp) > 0) {
         RebuildMorphCompatBloomLocked();
@@ -693,6 +696,20 @@ size_t SpfUe54LiveBridge::PurgeStaleCaches(bool is_map_transition) {
     for (auto it = active_montages_.begin(); it != active_montages_.end(); ) {
         if (!refl_.ResolveWeak(it->second.montage) || !refl_.ResolveWeak(it->second.anim_inst)) {
             it = active_montages_.erase(it);
+            ++evicted;
+        } else {
+            ++it;
+        }
+    }
+    const uint64_t purge_now_ms = GetTickCount64();
+    for (auto it = sibling_comp_cache_.begin(); it != sibling_comp_cache_.end(); ) {
+        const bool parent_ok = refl_.ResolveWeak(it->second.parent_weak) != nullptr;
+        const bool is_neg = (it->second.negative_expire_ms != 0);
+        const bool entry_ok = parent_ok &&
+            (is_neg ? (purge_now_ms < it->second.negative_expire_ms)
+                    : (refl_.ResolveWeak(it->second.sibling_weak) != nullptr));
+        if (!entry_ok) {
+            it = sibling_comp_cache_.erase(it);
             ++evicted;
         } else {
             ++it;

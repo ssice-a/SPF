@@ -170,25 +170,299 @@ std::string SpfRuntimeHost::ResolveDataPath(const std::string& maybe_rel) const 
     return WideToUtf8(full.wstring());
 }
 
-std::string SpfRuntimeHost::AutoDetectAuroraModsDir() const {
-    std::error_code ec;
-    const std::filesystem::path root(Utf8ToWideLocal(plugin_root_dir_));
-    // Covers:
-    //   1) Aurora GUI managed: <Game>\SilverPalace\Binaries\Win64\Plugins\SPF.asi         (.. x3)
-    //   2) Everlight Modules:  <Game>\SilverPalace\Binaries\Win64\Everlight\Modules\SPF.asi (.. x4)
-    //   3) Win64 root:         <Game>\SilverPalace\Binaries\Win64\SPF.asi                  (.. x2)
-    const std::filesystem::path candidates[] = {
-        root / L".." / L".." / L".." / L"Content" / L"Paks" / L"AuroraMods",
-        root / L".." / L".." / L".." / L".." / L"Content" / L"Paks" / L"AuroraMods",
-        root / L".." / L".." / L"Content" / L"Paks" / L"AuroraMods",
-        root / L"AuroraMods",
+namespace {
+
+std::string ReadEnvVarUtf8(const wchar_t* name) {
+    if (!name || !*name) return {};
+    const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0 || needed > 32768u) return {};
+    std::wstring buf(needed, L'\0');
+    const DWORD got = GetEnvironmentVariableW(name, buf.data(), needed);
+    if (got == 0 || got >= needed) return {};
+    buf.resize(got);
+    return WideToUtf8(buf);
+}
+
+std::vector<std::string> SplitMultiPathSpec(std::string_view raw) {
+    std::string trimmed = TrimCopy(raw);
+    // Only strip outer quotes if they wrap the ENTIRE string (not `"Path A" | "Path B"`!)
+    if (trimmed.size() >= 2 &&
+        (trimmed.front() == '"' || trimmed.front() == '\'') &&
+        trimmed.back() == trimmed.front() &&
+        trimmed.find(trimmed.front(), 1) == trimmed.size() - 1) {
+        trimmed = TrimCopy(std::string_view(trimmed).substr(1, trimmed.size() - 2));
+    }
+    std::vector<std::string> out;
+    std::string cur;
+    char in_quote = '\0';
+    auto flush_cur = [&]() {
+        std::string item = TrimCopy(cur);
+        cur.clear();
+        if (item.size() >= 2 &&
+            (item.front() == '"' || item.front() == '\'') &&
+            item.back() == item.front() &&
+            item.find(item.front(), 1) == item.size() - 1) {
+            item = TrimCopy(std::string_view(item).substr(1, item.size() - 2));
+        }
+        if (!item.empty()) out.push_back(std::move(item));
     };
-    for (const auto& c : candidates) {
-        if (std::filesystem::is_directory(c, ec) && !ec) {
-            return WideToUtf8(std::filesystem::weakly_canonical(c, ec).wstring());
+    for (char ch : trimmed) {
+        if (in_quote != '\0') {
+            if (ch == in_quote) in_quote = '\0';
+            cur.push_back(ch);
+        } else if (ch == '"' || ch == '\'') {
+            in_quote = ch;
+            cur.push_back(ch);
+        } else if (ch == ';' || ch == '|') {
+            flush_cur();
+        } else {
+            cur.push_back(ch);
+        }
+    }
+    flush_cur();
+    return out;
+}
+
+std::string CanonicalPathKey(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto c = std::filesystem::canonical(p, ec);
+    if (ec) {
+        ec.clear();
+        c = std::filesystem::weakly_canonical(p, ec);
+    }
+    return ToLowerAscii(WideToUtf8((ec ? p : c).wstring()));
+}
+
+std::string NormalizeExistingDirUtf8(const std::filesystem::path& p) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(p, ec) || ec) return {};
+    auto c = std::filesystem::weakly_canonical(p, ec);
+    return WideToUtf8((ec ? p : c).wstring());
+}
+
+bool IsSpfModManifestFilename(std::string_view fname_lower) {
+    if (fname_lower == "mod.ini") return true;
+    return fname_lower.size() > 8 && fname_lower.compare(fname_lower.size() - 8, 8, ".spf.ini") == 0;
+}
+
+} // namespace
+
+std::string SpfRuntimeHost::AutoDetectPaksRootDir() const {
+    auto probe_ancestors = [](const std::filesystem::path& start, int max_up) -> std::string {
+        if (start.empty()) return {};
+        std::error_code ec;
+        std::filesystem::path cur = std::filesystem::weakly_canonical(start, ec);
+        if (ec) cur = start;
+        for (int up = 0; up <= max_up && !cur.empty(); ++up) {
+            if (EqualsIgnoreCase(WideToUtf8(cur.filename().wstring()), "Paks") &&
+                cur.has_parent_path() &&
+                EqualsIgnoreCase(WideToUtf8(cur.parent_path().filename().wstring()), "Content")) {
+                if (auto hit = NormalizeExistingDirUtf8(cur); !hit.empty()) return hit;
+            }
+            const std::filesystem::path c1 = cur / L"Content" / L"Paks";
+            if (auto hit = NormalizeExistingDirUtf8(c1); !hit.empty()) return hit;
+            const std::filesystem::path c2 = cur / L"SilverPalace" / L"Content" / L"Paks";
+            if (auto hit = NormalizeExistingDirUtf8(c2); !hit.empty()) return hit;
+            if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+            cur = cur.parent_path();
+        }
+        return {};
+    };
+
+    // Stage A: Walk up to 6 ancestors from SPF.asi location (covers Plugins/, scripts/, Everlight/Modules/,
+    // UE4SS ue4ss/Mods/SPF/dlls/, Win64 root, and keeps offline unit tests isolated to their temp tree!).
+    if (!plugin_root_dir_.empty()) {
+        if (auto hit = probe_ancestors(std::filesystem::path(Utf8ToWideLocal(plugin_root_dir_)), 6); !hit.empty()) {
+            return hit;
+        }
+    }
+
+    // Stage B: Walk up from the running game executable (GetModuleFileNameW(nullptr)) so external DLL injectors
+    // or mod managers loading SPF.asi from AppData/another drive ALWAYS locate the live game's Content\Paks!
+    std::wstring exe_buf(512u, L'\0');
+    DWORD exe_len = 0;
+    for (;;) {
+        exe_len = GetModuleFileNameW(nullptr, exe_buf.data(), static_cast<DWORD>(exe_buf.size()));
+        if (exe_len == 0) break;
+        if (exe_len < exe_buf.size() - 1u) {
+            exe_buf.resize(exe_len);
+            break;
+        }
+        if (exe_buf.size() >= 32768u) {
+            exe_len = 0;
+            break;
+        }
+        exe_buf.resize(exe_buf.size() * 2u, L'\0');
+    }
+    if (exe_len > 0) {
+        const std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+        if (auto hit = probe_ancestors(exe_dir, 4); !hit.empty()) {
+            return hit;
         }
     }
     return {};
+}
+
+std::vector<std::string> SpfRuntimeHost::AutoDetectModDirs() const {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen_keys;
+    const std::string paks_root = !paks_root_dir_.empty() ? paks_root_dir_ : AutoDetectPaksRootDir();
+    std::string paks_canon;
+    if (!paks_root.empty()) {
+        paks_canon = CanonicalPathKey(std::filesystem::path(Utf8ToWideLocal(paks_root)));
+        // Never allow a junction inside Content\Paks to bounce back to Content\Paks itself or any ancestor dir!
+        if (!paks_canon.empty()) seen_keys.insert(paks_canon);
+    }
+    auto is_ancestor_of_paks = [&](const std::string& key) -> bool {
+        if (paks_canon.empty() || key.empty() || key.size() >= paks_canon.size()) return false;
+        if (paks_canon.compare(0, key.size(), key) != 0) return false;
+        const char tail = key.back();
+        const char sep = paks_canon[key.size()];
+        return tail == '\\' || tail == '/' || sep == '\\' || sep == '/';
+    };
+    auto push_dir = [&](const std::filesystem::path& p) {
+        const std::string norm = NormalizeExistingDirUtf8(p);
+        if (norm.empty()) return;
+        const std::string key = CanonicalPathKey(std::filesystem::path(Utf8ToWideLocal(norm)));
+        if (is_ancestor_of_paks(key)) return;
+        if (seen_keys.insert(key).second) {
+            out.push_back(norm);
+        }
+    };
+
+    if (!paks_root.empty()) {
+        const std::filesystem::path paks_path(Utf8ToWideLocal(paks_root));
+        // Scan all direct subdirectories of Content\Paks\ so EVERY mod manager works with zero hardcoding:
+        //   Pass 1: Well-known manager folders in deterministic priority order
+        //   Pass 2: Any other non-system, non-internal (_* / .*), non-disabled manager folder
+        struct DirectSub {
+            std::string name;
+            std::string low_name;
+            std::filesystem::path path;
+        };
+        std::vector<DirectSub> subs;
+        std::error_code it_ec;
+        for (auto it = std::filesystem::directory_iterator(paks_path, it_ec), end = std::filesystem::directory_iterator();
+             !it_ec && it != end; it.increment(it_ec)) {
+            const auto& entry = *it;
+            std::error_code d_ec;
+            if (!entry.is_directory(d_ec) || d_ec) continue;
+            const std::string nm = WideToUtf8(entry.path().filename().wstring());
+            if (nm.empty() || nm[0] == '_' || nm[0] == '.') continue;
+            if (IsAuroraFolderNameDisabled(nm) || IsOfficialPaksSubdirName(nm)) continue;
+            subs.push_back({nm, ToLowerAscii(nm), entry.path()});
+        }
+
+        static constexpr const char* kPreferredManagerFolders[] = {
+            "auroramods", "~mods", "mods", "logicmods", "spfmods", "modloader",
+        };
+        std::vector<uint8_t> used(subs.size(), 0u);
+        for (const char* pref : kPreferredManagerFolders) {
+            for (size_t i = 0; i < subs.size(); ++i) {
+                if (!used[i] && subs[i].low_name == pref) {
+                    used[i] = 1u;
+                    push_dir(subs[i].path);
+                }
+            }
+        }
+        std::vector<size_t> rest;
+        for (size_t i = 0; i < subs.size(); ++i) {
+            if (!used[i]) rest.push_back(i);
+        }
+        std::sort(rest.begin(), rest.end(), [&](size_t a, size_t b) {
+            return subs[a].low_name < subs[b].low_name;
+        });
+        for (size_t idx : rest) {
+            push_dir(subs[idx].path);
+        }
+    }
+
+    // Portable / test fallback when no Content\Paks exists in the ancestor tree
+    if (out.empty() && !plugin_root_dir_.empty()) {
+        const std::filesystem::path root(Utf8ToWideLocal(plugin_root_dir_));
+        for (const wchar_t* rel : {L"AuroraMods", L"~mods", L"Mods"}) {
+            push_dir(root / rel);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> SpfRuntimeHost::ResolveAllModScanDirs(const GlobalConfig& cfg) const {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen_keys;
+    const std::string paks_root = !paks_root_dir_.empty() ? paks_root_dir_ : AutoDetectPaksRootDir();
+
+    auto push_dir_str = [&](const std::string& dir_utf8) {
+        if (dir_utf8.empty()) return;
+        const std::filesystem::path p(Utf8ToWideLocal(dir_utf8));
+        const std::string norm = NormalizeExistingDirUtf8(p);
+        if (norm.empty()) return;
+        const std::string key = CanonicalPathKey(std::filesystem::path(Utf8ToWideLocal(norm)));
+        if (seen_keys.insert(key).second) {
+            out.push_back(norm);
+        }
+    };
+
+    auto resolve_one_spec = [&](std::string_view spec) -> std::string {
+        const std::string tok = TrimCopy(spec);
+        if (tok.empty()) return {};
+        const std::filesystem::path p(Utf8ToWideLocal(tok));
+        if (p.is_absolute()) return tok;
+        // Relative path resolution order: Content\Paks\<rel>, then data_root\<rel>, then plugin_root\<rel>
+        if (!paks_root.empty()) {
+            const auto cand = std::filesystem::path(Utf8ToWideLocal(paks_root)) / p;
+            if (auto hit = NormalizeExistingDirUtf8(cand); !hit.empty()) return hit;
+        }
+        if (!data_root_dir_.empty()) {
+            const auto cand = std::filesystem::path(Utf8ToWideLocal(data_root_dir_)) / p;
+            if (auto hit = NormalizeExistingDirUtf8(cand); !hit.empty()) return hit;
+        }
+        return ResolvePluginPath(tok);
+    };
+
+    auto push_auto = [&]() {
+        for (const auto& d : AutoDetectModDirs()) push_dir_str(d);
+    };
+
+    const std::string mods_spec = TrimCopy(cfg.mods_dir);
+    if (mods_spec.empty() || EqualsIgnoreCase(mods_spec, "auto")) {
+        push_auto();
+    } else {
+        for (const auto& tok : SplitMultiPathSpec(mods_spec)) {
+            if (EqualsIgnoreCase(tok, "auto")) {
+                push_auto();
+            } else {
+                push_dir_str(resolve_one_spec(tok));
+            }
+        }
+    }
+
+    // Additive extra_mods_dirs= (keeps auto-discovery while adding custom external manager folders!)
+    if (!cfg.extra_mods_dirs.empty()) {
+        for (const auto& tok : SplitMultiPathSpec(cfg.extra_mods_dirs)) {
+            if (EqualsIgnoreCase(tok, "auto")) {
+                push_auto();
+            } else {
+                push_dir_str(resolve_one_spec(tok));
+            }
+        }
+    }
+
+    // Optional mod-manager injected environment variables (SPF_MODS_DIR supports ';'-separated multi-paths)
+    for (const wchar_t* env_name : {L"SPF_MODS_DIR", L"AURORA_MODS_DIR"}) {
+        const std::string env_val = ReadEnvVarUtf8(env_name);
+        if (env_val.empty()) continue;
+        for (const auto& tok : SplitMultiPathSpec(env_val)) {
+            push_dir_str(resolve_one_spec(tok));
+        }
+    }
+
+    return out;
+}
+
+std::string SpfRuntimeHost::AutoDetectAuroraModsDir() const {
+    const auto dirs = AutoDetectModDirs();
+    return dirs.empty() ? std::string{} : dirs.front();
 }
 
 void SpfRuntimeHost::ReassertCameraAntiFadeIfEnabled(bool force) {
@@ -378,21 +652,92 @@ bool SpfRuntimeHost::Initialize(const std::string& plugin_root_dir) {
     if (!shutdown_event_) shutdown_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!worker_wake_event_) worker_wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-    // Resolve Aurora-safe persistent data root:
-    //   1) Portable mode: <PluginDir>\SPF\spf.ini already exists next to SPF.asi
-    //   2) Aurora GUI mode: <AuroraMods>\_SPF\ (survives Aurora exit sanitization of Binaries\Win64\Plugins!)
-    //   3) Fallback: <PluginDir>\SPF
+    // Resolve manager-safe persistent data root:
+    //   1) Explicit env override SPF_DATA_DIR (for third-party launchers that want custom persistent storage)
+    //   2) Portable mode: <PluginDir>\SPF\spf.ini already exists next to SPF.asi
+    //   3) Reuse any already-initialized _SPF\spf.ini (<Paks>\_SPF, <Paks>\AuroraMods\_SPF, or <ModDir>\_SPF)
+    //      so existing Aurora or multi-manager users NEVER lose config/state/custom presets!
+    //   4) Fresh install:
+    //        - If <Paks>\AuroraMods exists -> <Paks>\AuroraMods\_SPF (preserves Aurora layout)
+    //        - Else if <Paks> exists       -> <Paks>\_SPF (manager-agnostic; survives Plugins\ wipes by ANY manager!)
+    //        - Else if <PluginDir>\AuroraMods exists -> <PluginDir>\AuroraMods\_SPF
+    //        - Else fallback               -> <PluginDir>\SPF
     std::error_code ec;
-    const std::filesystem::path portable_dir = std::filesystem::path(Utf8ToWideLocal(plugin_root_dir_)) / L"SPF";
-    const std::string detected_mods = AutoDetectAuroraModsDir();
-    if (std::filesystem::is_regular_file(portable_dir / L"spf.ini", ec) && !ec) {
+    paks_root_dir_ = AutoDetectPaksRootDir();
+    const std::filesystem::path plugin_path(Utf8ToWideLocal(plugin_root_dir_));
+    const std::filesystem::path portable_dir = plugin_path / L"SPF";
+    std::string env_data_dir = TrimCopy(ReadEnvVarUtf8(L"SPF_DATA_DIR"));
+    if (env_data_dir.size() >= 2 &&
+        (env_data_dir.front() == '"' || env_data_dir.front() == '\'') &&
+        env_data_dir.back() == env_data_dir.front() &&
+        env_data_dir.find(env_data_dir.front(), 1) == env_data_dir.size() - 1) {
+        env_data_dir = TrimCopy(std::string_view(env_data_dir).substr(1, env_data_dir.size() - 2));
+    }
+    const auto detected_mod_dirs = AutoDetectModDirs();
+
+    auto has_spf_ini = [](const std::filesystem::path& dir) -> bool {
+        std::error_code fec;
+        return std::filesystem::is_regular_file(dir / L"spf.ini", fec) && !fec;
+    };
+
+    if (!env_data_dir.empty()) {
+        const std::filesystem::path env_p(Utf8ToWideLocal(env_data_dir));
+        ec.clear();
+        std::filesystem::create_directories(env_p, ec);
+        std::error_code dir_ec;
+        if (!ec || std::filesystem::is_directory(env_p, dir_ec)) {
+            data_root_dir_ = WideToUtf8(env_p.wstring());
+        } else {
+            ec.clear();
+            std::filesystem::create_directories(portable_dir, ec);
+            data_root_dir_ = WideToUtf8(portable_dir.wstring());
+        }
+    } else if (has_spf_ini(portable_dir)) {
         data_root_dir_ = WideToUtf8(portable_dir.wstring());
-    } else if (!detected_mods.empty()) {
-        const std::filesystem::path aurora_spf = std::filesystem::path(Utf8ToWideLocal(detected_mods)) / L"_SPF";
-        std::filesystem::create_directories(aurora_spf, ec);
-        data_root_dir_ = WideToUtf8(aurora_spf.wstring());
     } else {
-        data_root_dir_ = WideToUtf8(portable_dir.wstring());
+        std::filesystem::path chosen_data_dir;
+        if (!paks_root_dir_.empty()) {
+            const std::filesystem::path paks_p(Utf8ToWideLocal(paks_root_dir_));
+            const std::filesystem::path paks_spf = paks_p / L"_SPF";
+            const std::filesystem::path aurora_dir = paks_p / L"AuroraMods";
+            const std::filesystem::path aurora_spf = aurora_dir / L"_SPF";
+            if (has_spf_ini(paks_spf)) {
+                chosen_data_dir = paks_spf;
+            } else if (has_spf_ini(aurora_spf)) {
+                chosen_data_dir = aurora_spf;
+            } else {
+                for (const auto& md : detected_mod_dirs) {
+                    const std::filesystem::path cand = std::filesystem::path(Utf8ToWideLocal(md)) / L"_SPF";
+                    if (has_spf_ini(cand)) {
+                        chosen_data_dir = cand;
+                        break;
+                    }
+                }
+            }
+            if (chosen_data_dir.empty()) {
+                if (std::filesystem::is_directory(aurora_dir, ec) && !ec) {
+                    chosen_data_dir = aurora_spf;
+                } else {
+                    chosen_data_dir = paks_spf;
+                }
+            }
+        } else {
+            const std::filesystem::path local_aurora = plugin_path / L"AuroraMods";
+            if (std::filesystem::is_directory(local_aurora, ec) && !ec) {
+                chosen_data_dir = local_aurora / L"_SPF";
+            } else {
+                chosen_data_dir = portable_dir;
+            }
+        }
+        ec.clear();
+        std::filesystem::create_directories(chosen_data_dir, ec);
+        std::error_code dir_ec;
+        if (ec && !std::filesystem::is_directory(chosen_data_dir, dir_ec)) {
+            ec.clear();
+            std::filesystem::create_directories(portable_dir, ec);
+            chosen_data_dir = portable_dir;
+        }
+        data_root_dir_ = WideToUtf8(chosen_data_dir.wstring());
     }
 
     // Self-contained single-ASI bootstrap: auto-seed default configs, versioned game_profile.ini,
@@ -412,8 +757,10 @@ bool SpfRuntimeHost::Initialize(const std::string& plugin_root_dir) {
     SpfLogger::Instance().Initialize(log_file_path_, ParseLogLevel(config_.log_level));
     SpfLogger::Instance().Log(
         LogLevel::Info, "HOST",
-        "SPF initializing: plugin_root=%s data_root=%s",
-        plugin_root_dir_.c_str(), data_root_dir_.c_str());
+        "SPF initializing: plugin_root=%s paks_root=%s data_root=%s",
+        plugin_root_dir_.c_str(),
+        paks_root_dir_.empty() ? "(none)" : paks_root_dir_.c_str(),
+        data_root_dir_.c_str());
     if (!seed_ok) {
         SpfLogger::Instance().Log(
             LogLevel::Warn, "HOST",
@@ -658,7 +1005,7 @@ void SpfRuntimeHost::ReloadGameProfile() {
 }
 
 std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
-    const std::string& mods_dir,
+    const std::vector<std::string>& mods_dirs,
     const std::string& custom_dir,
     const std::string& logic_dir,
     std::unordered_map<std::string, std::string>& io_dir_to_mod_id,
@@ -666,6 +1013,8 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
     std::vector<ModProgram> candidates;
     // Pre-scan _SPF\i18n once per reload batch so ApplyExternalModTranslations is O(M + F) instead of O(M * F)!
     const ExternalModI18nIndex ext_mod_i18n_idx = BuildExternalModTranslationIndex(data_root_dir_);
+    std::unordered_set<std::string> visited_dirs;
+    std::unordered_set<std::string> seen_ini_keys;
 
     auto scan_dir = [&](const std::string& dir_utf8) {
         if (dir_utf8.empty()) return;
@@ -673,42 +1022,62 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
         std::error_code root_ec;
         if (!std::filesystem::is_directory(root, root_ec) || root_ec) return;
 
-        // Bounded recursive discovery (up to 8 levels deep) so double/triple-wrapped mod archives
-        // (e.g. AuroraMods/ModA/ModA/mod.ini or AuroraMods/Hero/Pack/ModA/mod.ini) always load cleanly.
-        // Strictly prunes symlinks, `_`-prefixed internal folders (_SPF / _backup), `.`-prefixed folders,
-        // and any DISABLED_* / *.disabled ancestor folder!
+        // Bounded recursive discovery (up to 8 levels deep) across ANY mod manager directory structure:
+        //   - Supports nested/wrapped archives (ModA/ModA/mod.ini), flat managers (*.spf.ini), AND NTFS Junctions/Symlinks!
+        //   - Cycle-safe via canonical directory set; strictly prunes `_`-prefixed (_SPF/_backup), `.`-prefixed,
+        //     and disabled folders (disabled / DISABLED_* / DISABLED-* / *.disabled / *.off)!
         constexpr int kMaxModScanDepth = 8;
-        struct FoundModDir {
+        struct FoundManifest {
             std::string sort_key;
             std::filesystem::path dir_path;
+            std::filesystem::path ini_path;
             bool is_root = false;
         };
-        std::vector<FoundModDir> found_dirs;
+        std::vector<FoundManifest> found_manifests;
 
+        const bool root_is_paks = EqualsIgnoreCase(WideToUtf8(root.filename().wstring()), "paks");
         auto collect_recursive = [&](auto&& self, const std::filesystem::path& cur, int depth, const std::string& rel_prefix) -> void {
-            std::error_code f_ec;
-            if (std::filesystem::is_regular_file(cur / L"mod.ini", f_ec) && !f_ec) {
-                found_dirs.push_back({ToLowerAscii(rel_prefix), cur, depth == 0});
-            }
-            if (depth >= kMaxModScanDepth) return;
+            const std::string canon_key = CanonicalPathKey(cur);
+            if (!visited_dirs.insert(canon_key).second) return;
 
+            std::vector<std::pair<std::string, std::filesystem::path>> ini_files;
             std::vector<std::pair<std::string, std::filesystem::path>> children;
             std::error_code it_ec;
-            for (const auto& entry : std::filesystem::directory_iterator(cur, it_ec)) {
-                if (it_ec) break;
-                std::error_code sym_ec;
-                if (entry.is_symlink(sym_ec) && !sym_ec) continue;
-                std::error_code e_ec;
-                if (!entry.is_directory(e_ec) || e_ec) continue;
-                const std::string child_name = WideToUtf8(entry.path().filename().wstring());
-                if (child_name.empty() || child_name[0] == '_' || child_name[0] == '.') continue;
-                if (IsAuroraFolderNameDisabled(child_name)) {
-                    SpfLogger::Instance().Log(
-                        LogLevel::Info, "MOD", "Skipping Aurora-disabled mod folder subtree: %s",
-                        (rel_prefix.empty() ? child_name : (rel_prefix + "/" + child_name)).c_str());
+            for (auto it = std::filesystem::directory_iterator(cur, it_ec), end = std::filesystem::directory_iterator();
+                 !it_ec && it != end; it.increment(it_ec)) {
+                const auto& entry = *it;
+                std::error_code f_ec;
+                if (entry.is_regular_file(f_ec) && !f_ec) {
+                    const std::string fname = WideToUtf8(entry.path().filename().wstring());
+                    const std::string fname_low = ToLowerAscii(fname);
+                    if (IsSpfModManifestFilename(fname_low)) {
+                        const std::string skey = (fname_low == "mod.ini") ? std::string("\x01") : fname_low;
+                        ini_files.emplace_back(skey, entry.path());
+                    }
                     continue;
                 }
-                children.emplace_back(ToLowerAscii(child_name), entry.path());
+                std::error_code d_ec;
+                if (depth < kMaxModScanDepth && entry.is_directory(d_ec) && !d_ec) {
+                    const std::string child_name = WideToUtf8(entry.path().filename().wstring());
+                    if (child_name.empty() || child_name[0] == '_' || child_name[0] == '.') continue;
+                    if (depth == 0 && root_is_paks && IsOfficialPaksSubdirName(child_name)) continue;
+                    if (IsAuroraFolderNameDisabled(child_name)) {
+                        SpfLogger::Instance().Log(
+                            LogLevel::Info, "MOD", "Skipping disabled mod folder subtree: %s",
+                            (rel_prefix.empty() ? child_name : (rel_prefix + "/" + child_name)).c_str());
+                        continue;
+                    }
+                    children.emplace_back(ToLowerAscii(child_name), entry.path());
+                }
+            }
+            std::sort(ini_files.begin(), ini_files.end(), [](const auto& a, const auto& b) {
+                return a.first < b.first;
+            });
+            for (const auto& [_, ipath] : ini_files) {
+                const std::string iname = ToLowerAscii(WideToUtf8(ipath.filename().wstring()));
+                const std::string full_sort =
+                    rel_prefix.empty() ? iname : (ToLowerAscii(rel_prefix) + "/" + iname);
+                found_manifests.push_back({full_sort, cur, ipath, depth == 0});
             }
             std::sort(children.begin(), children.end(), [](const auto& a, const auto& b) {
                 return a.first < b.first;
@@ -721,25 +1090,28 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
         };
         collect_recursive(collect_recursive, root, 0, "");
 
-        std::sort(found_dirs.begin(), found_dirs.end(), [](const FoundModDir& a, const FoundModDir& b) {
+        std::sort(found_manifests.begin(), found_manifests.end(), [](const FoundManifest& a, const FoundManifest& b) {
             return a.sort_key < b.sort_key;
         });
 
-        for (const auto& item : found_dirs) {
+        for (const auto& item : found_manifests) {
             const std::filesystem::path& entry_path = item.dir_path;
             const std::string dir_name = WideToUtf8(entry_path.filename().wstring());
             const std::string dir_str = WideToUtf8(entry_path.wstring());
+            const std::string ini_utf8 = WideToUtf8(item.ini_path.wstring());
+            const std::string ini_canon = CanonicalPathKey(item.ini_path);
+            if (!seen_ini_keys.insert(ini_canon).second) continue;
+
+            const std::string low_ini = ToLowerAscii(ini_utf8);
             const std::string low_dir = ToLowerAscii(dir_str);
-            const auto ini_p = entry_path / L"mod.ini";
             if (!item.is_root && IsAuroraModFolderDisabled(dir_str)) {
                 SpfLogger::Instance().Log(
-                    LogLevel::Info, "MOD", "Skipping Aurora-disabled mod folder: %s",
+                    LogLevel::Info, "MOD", "Skipping disabled mod folder: %s",
                     item.sort_key.empty() ? dir_name.c_str() : item.sort_key.c_str());
                 continue;
             }
             IniDocument doc;
             ModProgram prog;
-            const std::string ini_utf8 = WideToUtf8(ini_p.wstring());
             if (ParseIniFile(ini_utf8, doc)) {
                 if (CompileModProgramFromIni(doc, dir_str, prog, game_profile)) {
                     ApplyExternalModTranslations(prog, data_root_dir_, &ext_mod_i18n_idx);
@@ -750,16 +1122,26 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
                 prog.diagnostics = std::move(doc.diagnostics);
                 prog.valid = false;
             }
+            const std::string ini_fname_low = ToLowerAscii(WideToUtf8(item.ini_path.filename().wstring()));
+            const bool is_standard_mod_ini = (ini_fname_low == "mod.ini");
             if (prog.valid && !prog.mod_id.empty()) {
-                io_dir_to_mod_id[low_dir] = prog.mod_id;
+                io_dir_to_mod_id[low_ini] = prog.mod_id;
+                if (is_standard_mod_ini) {
+                    io_dir_to_mod_id[low_dir] = prog.mod_id;
+                }
             } else {
-                // Dir-keyed rollback: recover last known real [Mod] id= even if parse failed before [Mod]
-                // or folder name differs from [Mod] id=!
                 if (prog.mod_id.empty()) {
-                    if (const auto dit = io_dir_to_mod_id.find(low_dir); dit != io_dir_to_mod_id.end()) {
-                        prog.mod_id = dit->second;
+                    if (const auto iit = io_dir_to_mod_id.find(low_ini); iit != io_dir_to_mod_id.end()) {
+                        prog.mod_id = iit->second;
+                    } else if (is_standard_mod_ini) {
+                        if (const auto dit = io_dir_to_mod_id.find(low_dir); dit != io_dir_to_mod_id.end()) {
+                            prog.mod_id = dit->second;
+                        } else {
+                            prog.mod_id = dir_name;
+                        }
                     } else {
-                        prog.mod_id = dir_name;
+                        const std::string fname = WideToUtf8(item.ini_path.filename().wstring());
+                        prog.mod_id = (fname.size() > 8) ? fname.substr(0, fname.size() - 8) : fname;
                     }
                 }
                 for (const auto& d : prog.diagnostics) {
@@ -773,9 +1155,11 @@ std::vector<ModProgram> SpfRuntimeHost::ScanAndCompileModCandidates(
     };
 
     ReloadExternalI18nExtensions(data_root_dir_);
-    if (!mods_dir.empty()) {
-        SpfLogger::Instance().Log(LogLevel::Info, "MOD", "Scanning mods_dir: %s", mods_dir.c_str());
-        scan_dir(mods_dir);
+    for (const auto& md : mods_dirs) {
+        if (!md.empty()) {
+            SpfLogger::Instance().Log(LogLevel::Info, "MOD", "Scanning mod root: %s", md.c_str());
+            scan_dir(md);
+        }
     }
     scan_dir(custom_dir);
     scan_dir(logic_dir);
@@ -796,12 +1180,13 @@ ReloadReport SpfRuntimeHost::CommitCompiledCandidatesLocked(
     }
     // Prune stale deleted directories from dir_to_mod_id_ so long sessions / mod removals never leak map entries
     if (dir_to_mod_id_.size() > 64u) {
-        std::unordered_set<std::string> live_dirs;
+        std::unordered_set<std::string> live_keys;
         for (const auto& c : candidates) {
-            if (!c.mod_dir.empty()) live_dirs.insert(ToLowerAscii(c.mod_dir));
+            if (!c.mod_dir.empty()) live_keys.insert(ToLowerAscii(c.mod_dir));
+            if (!c.source_path.empty()) live_keys.insert(ToLowerAscii(c.source_path));
         }
         for (auto it = dir_to_mod_id_.begin(); it != dir_to_mod_id_.end(); ) {
-            if (live_dirs.count(it->first) == 0) it = dir_to_mod_id_.erase(it);
+            if (live_keys.count(it->first) == 0) it = dir_to_mod_id_.erase(it);
             else ++it;
         }
     }
@@ -836,15 +1221,13 @@ ReloadReport SpfRuntimeHost::CommitCompiledCandidatesLocked(
 
 ReloadReport SpfRuntimeHost::ReloadAllMods() {
     std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
-    const std::string mods_dir = !config_.mods_dir.empty()
-                                     ? ResolvePluginPath(config_.mods_dir)
-                                     : AutoDetectAuroraModsDir();
+    active_mod_dirs_ = ResolveAllModScanDirs(config_);
     auto candidates = ScanAndCompileModCandidates(
-        mods_dir, ResolveDataPath("custom"), ResolveDataPath("logic"), dir_to_mod_id_, &game_profile_);
+        active_mod_dirs_, ResolveDataPath("custom"), ResolveDataPath("logic"), dir_to_mod_id_, &game_profile_);
     return CommitCompiledCandidatesLocked(std::move(candidates));
 }
 
-void SpfRuntimeHost::PrepareBackgroundReload() {
+void SpfRuntimeHost::PrepareBackgroundReload(std::vector<std::string>* out_scan_dirs) {
     std::string cfg_path;
     std::string custom_dir;
     std::string logic_dir;
@@ -868,11 +1251,10 @@ void SpfRuntimeHost::PrepareBackgroundReload() {
     std::string prof_err;
     batch->has_game_profile = LoadGameProfileWithUserOverlay(prof_path, batch->game_profile, &prof_err);
 
-    const std::string mods_dir = !batch->config.mods_dir.empty()
-                                     ? ResolvePluginPath(batch->config.mods_dir)
-                                     : AutoDetectAuroraModsDir();
+    batch->mod_scan_dirs = ResolveAllModScanDirs(batch->config);
+    if (out_scan_dirs) *out_scan_dirs = batch->mod_scan_dirs;
     batch->candidates = ScanAndCompileModCandidates(
-        mods_dir, custom_dir, logic_dir, dir_map_copy, &batch->game_profile);
+        batch->mod_scan_dirs, custom_dir, logic_dir, dir_map_copy, &batch->game_profile);
     batch->dir_to_mod_id = std::move(dir_map_copy);
 
     {
@@ -902,6 +1284,7 @@ ReloadReport SpfRuntimeHost::CommitStagedReloadOnGameThreadLocked() {
     if (batch->has_game_profile) {
         game_profile_ = batch->game_profile;
     }
+    active_mod_dirs_ = std::move(batch->mod_scan_dirs);
     const std::string primary_trans =
         !game_profile_.translucent_parents.empty() ? game_profile_.translucent_parents.front() : std::string{};
     store_.SetMaterialDefaults(primary_trans, game_profile_.opacity_param);
@@ -1052,7 +1435,7 @@ void SpfRuntimeHost::RebuildWatchedVkTable() {
     }
 }
 
-SpfPerfSnapshot SpfRuntimeHost::BuildPerfSnapshot() const {
+SpfPerfSnapshot SpfRuntimeHost::BuildPerfSnapshot(bool include_paths) const {
     SpfPerfSnapshot snap;
     snap.lifecycle_hooks_active = ue_vtable_hooker_.HasFullLifecycleHooks();
     snap.high_freq_active = high_freq_tick_.load(std::memory_order_relaxed);
@@ -1086,6 +1469,11 @@ SpfPerfSnapshot SpfRuntimeHost::BuildPerfSnapshot() const {
     snap.gobjects_count = ue_bridge_.IsReady() ? ue_bridge_.CurrentGObjectsCount() : 0;
     snap.morph_compat_tripped = ue_bridge_.IsMorphCompatTripped();
     snap.physics_bridge_tripped = ue_bridge_.IsPhysicsBridgeTripped();
+    snap.data_root_dir = data_root_dir_;
+    if (include_paths) {
+        std::lock_guard<std::recursive_mutex> lk(runtime_mutex_);
+        snap.active_mod_dirs = active_mod_dirs_;
+    }
     return snap;
 }
 
@@ -1109,9 +1497,10 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
     //   - Filters out _SPF\ writes (spf.log / state.ini) in memory with ZERO disk polling & ZERO self-reload loops!
     struct OverlappedDirWatch {
         enum class Kind : uint8_t {
-            ModsSubtree = 0, // AuroraMods (subtree=TRUE; skips _SPF\ and _* paths in memory!)
+            ModsSubtree = 0, // Any mod manager root (AuroraMods / ~mods / Mods / extra; subtree=TRUE; skips _* & .*)
             DataSubtree = 1, // _SPF\custom & _SPF\logic (subtree=TRUE)
             ConfigDir = 2,   // _SPF (subtree=FALSE; only reacts to spf.ini / game_profile.ini)
+            PaksRootDir = 3, // Content\Paks (subtree=FALSE; detects newly created manager folders like ~mods at runtime)
         };
         HANDLE dir_handle = INVALID_HANDLE_VALUE;
         HANDLE event_handle = nullptr;
@@ -1120,6 +1509,7 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
         bool subtree = true;
         DWORD filter = 0;
         std::string watched_dir;
+        uint64_t last_dir_fp = 0;
         alignas(4) std::array<uint8_t, 16384> buffer{};
         bool armed = false;
 
@@ -1137,9 +1527,32 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
         }
     };
     using WatchKind = OverlappedDirWatch::Kind;
+    auto compute_mods_dir_fingerprint = [](const std::string& dir_utf8) -> uint64_t {
+        if (dir_utf8.empty()) return 0;
+        std::error_code ec;
+        const std::filesystem::path root(Utf8ToWideLocal(dir_utf8));
+        if (!std::filesystem::is_directory(root, ec) || ec) return 0;
+        uint64_t h = 14695981039346656037ULL;
+        for (auto it = std::filesystem::directory_iterator(root, ec), end = std::filesystem::directory_iterator();
+             !ec && it != end; it.increment(ec)) {
+            const auto& de = *it;
+            const std::string nm = WideToUtf8(de.path().filename().wstring());
+            if (nm.empty() || nm[0] == '_' || nm[0] == '.') continue;
+            for (char c : nm) { h ^= static_cast<uint8_t>(c); h *= 1099511628211ULL; }
+            const auto wt = de.last_write_time(ec);
+            if (!ec) {
+                const uint64_t ticks = static_cast<uint64_t>(wt.time_since_epoch().count());
+                h ^= ticks;
+                h *= 1099511628211ULL;
+            }
+        }
+        return h;
+    };
+
     std::vector<std::unique_ptr<OverlappedDirWatch>> watches;
+    std::vector<std::string> watched_mod_dirs;
     auto add_watch = [&](const std::string& dir_utf8, bool subtree, WatchKind kind) {
-        if (dir_utf8.empty()) return;
+        if (dir_utf8.empty() || watches.size() >= 56u) return; // Stay safely under MAXIMUM_WAIT_OBJECTS (64)
         const std::wstring wdir = Utf8ToWideLocal(dir_utf8);
         const DWORD attrs = GetFileAttributesW(wdir.c_str());
         if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return;
@@ -1162,8 +1575,13 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
         w->watched_dir = dir_utf8;
         w->filter = (kind == WatchKind::ConfigDir)
                         ? (FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_FILE_NAME)
-                        : (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
-                           FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE);
+                        : (kind == WatchKind::PaksRootDir
+                               ? FILE_NOTIFY_CHANGE_DIR_NAME
+                               : (FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                                  FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE));
+        if (kind == WatchKind::ModsSubtree || kind == WatchKind::PaksRootDir) {
+            w->last_dir_fp = compute_mods_dir_fingerprint(dir_utf8);
+        }
         if (w->Arm()) {
             watches.push_back(std::move(w));
         } else {
@@ -1186,68 +1604,67 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
     auto last_user_prof_stamp = read_file_stamp(user_prof_ini_path);
     const GlobalConfig init_cfg = GetConfigSnapshot();
     auto_hot_reload_cached_.store(init_cfg.auto_hot_reload, std::memory_order_release);
-    const std::string initial_mods_dir = !init_cfg.mods_dir.empty()
-                                             ? ResolvePluginPath(init_cfg.mods_dir)
-                                             : AutoDetectAuroraModsDir();
+    auto close_one_watch = [](OverlappedDirWatch& w) {
+        if (w.dir_handle != INVALID_HANDLE_VALUE && w.dir_handle != nullptr) {
+            CancelIoEx(w.dir_handle, &w.ov);
+            if (w.armed) {
+                // Drain pending overlapped IRP BEFORE freeing OverlappedDirWatch::ov/buffer!
+                DWORD dummy_bytes = 0;
+                GetOverlappedResult(w.dir_handle, &w.ov, &dummy_bytes, TRUE);
+                w.armed = false;
+            }
+            CloseHandle(w.dir_handle);
+            w.dir_handle = INVALID_HANDLE_VALUE;
+        }
+        if (w.event_handle) {
+            CloseHandle(w.event_handle);
+            w.event_handle = nullptr;
+        }
+    };
     auto close_all_watches = [&]() {
         for (auto& w : watches) {
-            if (!w) continue;
-            if (w->dir_handle != INVALID_HANDLE_VALUE && w->dir_handle != nullptr) {
-                CancelIoEx(w->dir_handle, &w->ov);
-                CloseHandle(w->dir_handle);
-            }
-            if (w->event_handle) CloseHandle(w->event_handle);
+            if (w) close_one_watch(*w);
         }
         watches.clear();
+        watched_mod_dirs.clear();
     };
-    auto open_all_watches = [&]() {
+    auto open_all_watches = [&](const std::vector<std::string>* explicit_mod_dirs = nullptr) {
         if (!watches.empty()) return;
         std::error_code dir_ec;
         const std::string custom_dir = ResolveDataPath("custom");
         const std::string logic_dir = ResolveDataPath("logic");
         if (!custom_dir.empty()) std::filesystem::create_directories(Utf8ToWideLocal(custom_dir), dir_ec);
         if (!logic_dir.empty()) std::filesystem::create_directories(Utf8ToWideLocal(logic_dir), dir_ec);
-        add_watch(initial_mods_dir, true, WatchKind::ModsSubtree);
+        if (explicit_mod_dirs) {
+            watched_mod_dirs = *explicit_mod_dirs;
+        } else {
+            const GlobalConfig cur_cfg = GetConfigSnapshot();
+            watched_mod_dirs = ResolveAllModScanDirs(cur_cfg);
+        }
+        for (size_t i = 0; i < watched_mod_dirs.size() && i < 48u; ++i) {
+            add_watch(watched_mod_dirs[i], true, WatchKind::ModsSubtree);
+        }
         add_watch(custom_dir, true, WatchKind::DataSubtree);
         add_watch(logic_dir, true, WatchKind::DataSubtree);
         add_watch(data_root_dir_, false, WatchKind::ConfigDir);
+        if (!paks_root_dir_.empty()) {
+            add_watch(paks_root_dir_, false, WatchKind::PaksRootDir);
+        }
     };
     if (init_cfg.auto_hot_reload) {
         open_all_watches();
     }
 
-    auto compute_mods_dir_fingerprint = [](const std::string& dir_utf8) -> uint64_t {
-        if (dir_utf8.empty()) return 0;
-        std::error_code ec;
-        const std::filesystem::path root(Utf8ToWideLocal(dir_utf8));
-        if (!std::filesystem::is_directory(root, ec) || ec) return 0;
-        uint64_t h = 14695981039346656037ULL;
-        for (const auto& de : std::filesystem::directory_iterator(root, ec)) {
-            if (ec) break;
-            const std::string nm = WideToUtf8(de.path().filename().wstring());
-            if (nm.empty() || nm[0] == '_' || nm[0] == '.') continue;
-            for (char c : nm) { h ^= static_cast<uint8_t>(c); h *= 1099511628211ULL; }
-            const auto wt = de.last_write_time(ec);
-            if (!ec) {
-                const uint64_t ticks = static_cast<uint64_t>(wt.time_since_epoch().count());
-                h ^= ticks;
-                h *= 1099511628211ULL;
-            }
-        }
-        return h;
-    };
-    uint64_t last_mods_dir_fp = compute_mods_dir_fingerprint(initial_mods_dir);
-
-    auto should_trigger_from_records = [&](WatchKind kind, const std::string& watched_dir, const uint8_t* buf, DWORD bytes) -> bool {
+    auto should_trigger_from_records = [&](OverlappedDirWatch& w, const uint8_t* buf, DWORD bytes) -> bool {
         if (bytes == 0) {
             // Kernel 16KB buffer overflow: NEVER blindly trigger a full reload on ModsSubtree (in Aurora mode
             // _SPF\spf.log bursts inside AuroraMods\_SPF can overflow the buffer!). Verify top-level fingerprint!
-            if (kind == WatchKind::ConfigDir) return false;
+            if (w.kind == WatchKind::ConfigDir) return false;
             if (GetTickCount64() <= self_mod_write_suppress_until_ms_.load(std::memory_order_acquire)) return false;
-            const uint64_t cur_fp = compute_mods_dir_fingerprint(watched_dir);
-            if (kind == WatchKind::ModsSubtree) {
-                if (cur_fp == last_mods_dir_fp) return false;
-                last_mods_dir_fp = cur_fp;
+            if (w.kind == WatchKind::ModsSubtree || w.kind == WatchKind::PaksRootDir) {
+                const uint64_t cur_fp = compute_mods_dir_fingerprint(w.watched_dir);
+                if (cur_fp == w.last_dir_fp) return false;
+                w.last_dir_fp = cur_fp;
             }
             return true;
         }
@@ -1257,9 +1674,13 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
             const size_t wlen = fni->FileNameLength / sizeof(wchar_t);
             const std::wstring wrel(fni->FileName, wlen);
             const std::string rel = ToLowerAscii(WideToUtf8(wrel));
-            if (kind == WatchKind::ConfigDir) {
+            if (w.kind == WatchKind::ConfigDir) {
                 if (rel == "spf.ini" || rel == "game_profile.ini" ||
                     (!user_prof_rel_lower.empty() && rel == user_prof_rel_lower)) return true;
+            } else if (w.kind == WatchKind::PaksRootDir) {
+                if (!rel.empty() && rel[0] != '_' && rel[0] != '.' && !IsOfficialPaksSubdirName(rel)) {
+                    return true;
+                }
             } else {
                 // Strictly ignore _SPF\ and any path containing an internal _* or .* directory segment
                 // (spf.log / state.ini / .tmp / _backup), while catching nested mod folder changes at any depth!
@@ -1279,10 +1700,11 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
                     const size_t slash = rel.find_last_of("\\/");
                     const std::string_view fname =
                         (slash == std::string::npos) ? std::string_view(rel) : std::string_view(rel).substr(slash + 1u);
-                    if (fname == "mod.ini" ||
+                    if (IsSpfModManifestFilename(fname) ||
                         (fname.size() > 4 && fname.substr(fname.size() - 4) == ".pak") ||
                         (fname.size() > 5 && fname.substr(fname.size() - 5) == ".utoc") ||
                         (fname.size() > 9 && fname.substr(fname.size() - 9) == ".disabled") ||
+                        (fname.size() > 4 && fname.substr(fname.size() - 4) == ".off") ||
                         fni->Action == FILE_ACTION_ADDED || fni->Action == FILE_ACTION_REMOVED ||
                         fni->Action == FILE_ACTION_RENAMED_OLD_NAME || fni->Action == FILE_ACTION_RENAMED_NEW_NAME) {
                         return true;
@@ -1414,7 +1836,12 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
             // so recent UI toggle/setting changes within the 250ms debounce window are never reverted!
             FlushStateSaveIfDue(now_ms, true);
             FlushConfigSaveIfDue(now_ms, true);
-            PrepareBackgroundReload();
+            std::vector<std::string> next_dirs;
+            PrepareBackgroundReload(&next_dirs);
+            if (want_watches && next_dirs != watched_mod_dirs) {
+                close_all_watches();
+                open_all_watches(&next_dirs);
+            }
         }
         const uint64_t verify_due = post_bind_verify_due_ms_.load(std::memory_order_acquire);
         if (verify_due != 0 && now_ms >= verify_due) {
@@ -1502,10 +1929,22 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
             const BOOL got_res = GetOverlappedResult(w.dir_handle, &w.ov, &bytes_transferred, FALSE);
             const bool relevant =
                 got_res && auto_hot_reload_cached_.load(std::memory_order_acquire) &&
-                should_trigger_from_records(w.kind, w.watched_dir, w.buffer.data(), bytes_transferred);
-            w.Arm();
+                should_trigger_from_records(w, w.buffer.data(), bytes_transferred);
+            w.armed = false;
+            const WatchKind wkind = w.kind;
+            const bool rearmed = w.Arm();
+            if (!rearmed) {
+                // Release deleted/inaccessible directory handle immediately so mod managers (Vortex/Fluffy)
+                // never hit ERROR_ACCESS_DENIED (STATUS_DELETE_PENDING) when recreating the folder!
+                close_one_watch(w);
+                watches.erase(watches.begin() + static_cast<std::ptrdiff_t>(wi));
+                watched_mod_dirs.clear(); // Force watch refresh on debounced reload
+                if (auto_hot_reload_cached_.load(std::memory_order_acquire)) {
+                    watch_reload_due_ms = GetTickCount64() + 350u;
+                }
+            }
             if (relevant) {
-                if (w.kind == WatchKind::ConfigDir) {
+                if (wkind == WatchKind::ConfigDir) {
                     const auto cur_stamp = read_file_stamp(config_ini_path_);
                     const auto cur_prof_stamp = read_file_stamp(game_profile_ini_path_);
                     const auto cur_user_prof_stamp = read_file_stamp(user_prof_ini_path);
@@ -1532,7 +1971,9 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
                 } else {
                     // Suppress self-triggered double-reload storm when SPF itself just wrote custom/imported mod.ini!
                     if (GetTickCount64() > self_mod_write_suppress_until_ms_.load(std::memory_order_acquire)) {
-                        last_mods_dir_fp = compute_mods_dir_fingerprint(initial_mods_dir);
+                        if (rearmed && (wkind == WatchKind::ModsSubtree || wkind == WatchKind::PaksRootDir)) {
+                            w.last_dir_fp = compute_mods_dir_fingerprint(w.watched_dir);
+                        }
                         watch_reload_due_ms = GetTickCount64() + 300u;
                     }
                 }
@@ -1959,18 +2400,35 @@ void SpfRuntimeHost::ApplyDiscoveredThirdPartyPaksLocked(const std::vector<Disco
         // Only surface character-mesh Paks (skip ModHub_Base / utility / library Paks with 0 skeletal meshes!)
         if (info.skeletal_mesh_paths.empty()) continue;
 
-        // Skip loose root .utoc if already imported into _SPF\custom\<slug>
+        // Skip loose root .utoc if already imported into _SPF\custom\<slug> OR accompanied by a flat *.spf.ini in the same folder
         if (info.mod_dir.empty()) {
             bool already_loaded = false;
+            const std::filesystem::path utoc_p(Utf8ToWideLocal(info.utoc_path));
+            const std::string utoc_parent_canon =
+                utoc_p.has_parent_path() ? CanonicalPathKey(utoc_p.parent_path()) : std::string{};
+            if (utoc_p.has_parent_path()) {
+                std::error_code fec;
+                const std::filesystem::path p_dir = utoc_p.parent_path();
+                if ((std::filesystem::is_regular_file(p_dir / Utf8ToWideLocal(info.folder_name + ".spf.ini"), fec) && !fec) ||
+                    (std::filesystem::is_regular_file(p_dir / (utoc_p.stem().wstring() + L".spf.ini"), fec) && !fec)) {
+                    already_loaded = true;
+                }
+            }
             for (const auto& sk : info.skeletal_mesh_paths) {
+                if (already_loaded) break;
                 for (const ModProgram* mp : store_.MatchMesh(NormalizeUePath(sk), basename_of(sk))) {
-                    if (mp && EqualsIgnoreCase(mp->author, "SPF Imported Pak") &&
+                    if (!mp) continue;
+                    if (EqualsIgnoreCase(mp->author, "SPF Imported Pak") &&
                         EqualsIgnoreCase(mp->display_name, info.folder_name)) {
                         already_loaded = true;
                         break;
                     }
+                    if (!utoc_parent_canon.empty() && !mp->mod_dir.empty() &&
+                        CanonicalPathKey(std::filesystem::path(Utf8ToWideLocal(mp->mod_dir))) == utoc_parent_canon) {
+                        already_loaded = true;
+                        break;
+                    }
                 }
-                if (already_loaded) break;
             }
             if (already_loaded) continue;
         }
@@ -2025,7 +2483,7 @@ void SpfRuntimeHost::ApplyDiscoveredThirdPartyPaksLocked(const std::vector<Disco
 void SpfRuntimeHost::FlushPendingAsyncIoTasksOnWorker() {
     std::string dump_path;
     std::string dump_text;
-    std::string scan_dir;
+    std::vector<std::string> scan_dirs;
     bool do_pak_scan = false;
     {
         std::lock_guard<std::mutex> lk(bg_io_mu_);
@@ -2036,7 +2494,7 @@ void SpfRuntimeHost::FlushPendingAsyncIoTasksOnWorker() {
             pending_diag_dump_text_.clear();
         }
         if (bg_pak_scan_requested_.exchange(false, std::memory_order_acq_rel)) {
-            scan_dir = bg_pak_scan_mods_dir_;
+            scan_dirs = bg_pak_scan_mods_dirs_;
             do_pak_scan = true;
         }
     }
@@ -2049,7 +2507,7 @@ void SpfRuntimeHost::FlushPendingAsyncIoTasksOnWorker() {
         SpfLogger::Instance().FlushPendingToDisk(true);
     }
     if (do_pak_scan) {
-        auto discovered = ScanAuroraModsPurePaks(scan_dir);
+        auto discovered = ScanModDirsPurePaks(scan_dirs);
         {
             std::lock_guard<std::mutex> lk(bg_io_mu_);
             staged_pak_scan_results_ = std::move(discovered);
@@ -2065,13 +2523,11 @@ void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
     auto tr = [&](const char* zh, const char* en) -> const char* {
         return TranslateUiText(lang, zh, en, ext_i18n.get());
     };
-    const std::string mods_dir = !config_.mods_dir.empty()
-                                     ? ResolvePluginPath(config_.mods_dir)
-                                     : AutoDetectAuroraModsDir();
-    if (mods_dir.empty()) {
+    const auto mods_dirs = ResolveAllModScanDirs(config_);
+    if (mods_dirs.empty()) {
         third_party_pak_snap_.paks.clear();
         third_party_pak_snap_.scanned = true;
-        third_party_pak_snap_.status_msg = tr("未定位到 AuroraMods 目录", "AuroraMods directory not found");
+        third_party_pak_snap_.status_msg = tr("未定位到任何 Mod 目录", "No mod directories found");
         cached_third_party_snap_.reset();
         return;
     }
@@ -2080,7 +2536,7 @@ void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
         // Offload multi-megabyte .utoc/.ucas archive scans completely OFF GameThread!
         {
             std::lock_guard<std::mutex> lk(bg_io_mu_);
-            bg_pak_scan_mods_dir_ = mods_dir;
+            bg_pak_scan_mods_dirs_ = mods_dirs;
         }
         bg_pak_scan_requested_.store(true, std::memory_order_release);
         third_party_pak_snap_.scanned = true;
@@ -2090,7 +2546,7 @@ void SpfRuntimeHost::ScanThirdPartyPaksLocked() {
         return;
     }
 
-    const auto discovered = ScanAuroraModsPurePaks(mods_dir);
+    const auto discovered = ScanModDirsPurePaks(mods_dirs);
     ApplyDiscoveredThirdPartyPaksLocked(discovered);
 }
 
@@ -2215,6 +2671,15 @@ bool SpfRuntimeHost::ExportDiagnosticsSnapshotLocked() {
                   static_cast<unsigned long long>(perf.pe_hits),
                   static_cast<unsigned long long>(perf.pe_skips));
     out += buf;
+
+    out += "\n[Paths]\n";
+    out += "  plugin_root: " + plugin_root_dir_ + "\n";
+    out += "  paks_root  : " + (paks_root_dir_.empty() ? std::string("(none)") : paks_root_dir_) + "\n";
+    out += "  data_root  : " + data_root_dir_ + "\n";
+    out += "  mod_roots (" + std::to_string(perf.active_mod_dirs.size()) + "):\n";
+    for (const auto& d : perf.active_mod_dirs) {
+        out += "    - " + d + "\n";
+    }
 
     out += "\n[Loaded Mods (" + std::to_string(store_.Programs().size()) + ")]\n";
     for (size_t i = 0; i < store_.Programs().size(); ++i) {
@@ -2448,7 +2913,9 @@ void SpfRuntimeHost::RenderStandalonePanelFrame() {
         view.revision = eff_rev;
     } else if (panel_.ActiveNavTab() == SpfNavTab::Settings) {
         // Lock-free atomic telemetry refresh: zero runtime_mutex_ contention while browsing Settings!
-        view.perf = BuildPerfSnapshot();
+        auto preserved_dirs = std::move(view.perf.active_mod_dirs);
+        view.perf = BuildPerfSnapshot(false);
+        view.perf.active_mod_dirs = std::move(preserved_dirs);
     }
 
     // ImGui layout, glyph rasterization and icon requests NEVER hold runtime_mutex_ and NEVER touch live input_router_!
@@ -2914,6 +3381,7 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
     if (!store_.IsGlobalPaused() && store_.HasActiveContinuousMpcOverrides(live_env)) {
         ue_runtime_.SyncMpcOverrides(store_, live_env, true);
     }
+    input_router_.ConsumeFocusLostHoldReleases(store_, frame_cmds);
     if (!frame_cmds.empty()) {
         bool has_meta_cmds = false;
         for (const auto& cmd : frame_cmds) {
@@ -3148,6 +3616,10 @@ void SpfRuntimeHost::OnGameThreadTick(const ExprEvalContext& env_ctx) {
                 break;
             case UiPanelEvent::Kind::ToggleGlobalPause:
                 store_.SetGlobalPaused(!store_.IsGlobalPaused());
+                if (store_.IsGlobalPaused() && input_router_.HasAnyActiveHold()) {
+                    std::vector<RuntimeCommand> dropped_holds;
+                    input_router_.ReleaseAllHoldAnimations(store_, dropped_holds);
+                }
                 ue_vtable_hooker_.RebuildModTargetWhitelist(store_, ue_runtime_);
                 ue_runtime_.ResyncAllComponents(store_, live_env);
                 last_antifade_reassert_ms_ = 0;
@@ -3734,7 +4206,13 @@ bool SpfRuntimeHost::OnRawKeyEvent(
         vk, pressed, modifiers, store_, env_ctx, active_filter_ptr, &preferred_world, allow_unfocused_global);
     if (res.force_asi_panel_requested) {
         panel_.ToggleOpen();
-        input_router_.SetPanelOpen(panel_.IsOpen() || ui_orchestrator_.IsShellOpen());
+        const bool any_open = panel_.IsOpen() || ui_orchestrator_.IsShellOpen();
+        input_router_.SetPanelOpen(any_open);
+        if (any_open && input_router_.HasAnyActiveHold()) {
+            std::vector<RuntimeCommand> hold_stops;
+            input_router_.ReleaseAllHoldAnimations(store_, hold_stops);
+            if (!hold_stops.empty()) ue_runtime_.ApplyCommands(hold_stops, store_, env_ctx, true);
+        }
         refresh_mat_inspector_if_active();
         BumpUiRevision();
         if (panel_.IsOpen()) PublishPanelSnapshotLocked();
@@ -3744,12 +4222,24 @@ bool SpfRuntimeHost::OnRawKeyEvent(
     } else if (res.toggle_panel_requested) {
         if (IsUsingUmgAsMainPanel()) {
             ui_orchestrator_.ToggleShellOpen(store_, ue_runtime_.CollectEntityCounts(), env_ctx);
-            input_router_.SetPanelOpen(panel_.IsOpen() || ui_orchestrator_.IsShellOpen());
+            const bool any_open = panel_.IsOpen() || ui_orchestrator_.IsShellOpen();
+            input_router_.SetPanelOpen(any_open);
+            if (any_open && input_router_.HasAnyActiveHold()) {
+                std::vector<RuntimeCommand> hold_stops;
+                input_router_.ReleaseAllHoldAnimations(store_, hold_stops);
+                if (!hold_stops.empty()) ue_runtime_.ApplyCommands(hold_stops, store_, env_ctx, true);
+            }
             SpfLogger::Instance().Log(LogLevel::Info, "UI", "Native UMG shell toggled: open=%d",
                                       ui_orchestrator_.IsShellOpen() ? 1 : 0);
         } else {
             panel_.ToggleOpen();
-            input_router_.SetPanelOpen(panel_.IsOpen() || ui_orchestrator_.IsShellOpen());
+            const bool any_open = panel_.IsOpen() || ui_orchestrator_.IsShellOpen();
+            input_router_.SetPanelOpen(any_open);
+            if (any_open && input_router_.HasAnyActiveHold()) {
+                std::vector<RuntimeCommand> hold_stops;
+                input_router_.ReleaseAllHoldAnimations(store_, hold_stops);
+                if (!hold_stops.empty()) ue_runtime_.ApplyCommands(hold_stops, store_, env_ctx, true);
+            }
             refresh_mat_inspector_if_active();
             BumpUiRevision();
             if (panel_.IsOpen()) PublishPanelSnapshotLocked();
@@ -3773,6 +4263,10 @@ bool SpfRuntimeHost::OnRawKeyEvent(
     if (res.toggle_global_pause_requested) {
         store_.SetGlobalPaused(!store_.IsGlobalPaused());
         if (store_.IsGlobalPaused()) {
+            if (input_router_.HasAnyActiveHold()) {
+                std::vector<RuntimeCommand> dropped_holds;
+                input_router_.ReleaseAllHoldAnimations(store_, dropped_holds);
+            }
             ue_bridge_.RestoreSavedNeedInitPpabpMemoryOnly();
         }
         ue_vtable_hooker_.RebuildModTargetWhitelist(store_, ue_runtime_);
@@ -3896,7 +4390,7 @@ struct SpfExternalUeSymbols {
 extern "C" {
 
 __declspec(dllexport) const char* SpfGetVersion() {
-    return "SPF 1.0.0 (UE 5.4 Live Reflection Bridge + UMG Orchestrator + Native Physics)";
+    return "SPF 1.0.5 (UE 5.4 Live Reflection Bridge + UMG Orchestrator + Native Physics)";
 }
 
 __declspec(dllexport) bool SpfBindUeSymbols(const SpfExternalUeSymbols* syms) {
