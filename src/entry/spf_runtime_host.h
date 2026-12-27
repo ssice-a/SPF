@@ -36,14 +36,23 @@ public:
     bool TryAutoDiscoverLiveUeSymbols();
 
     // Attach Win32 raw key/focus hook to the game window.
-    bool AttachGameWindow(HWND hwnd) {
-        overlay_window_.SetGameWindow(hwnd);
-        const bool ok = win32_input_.AttachToWindow(hwnd, this);
-        if (ok) {
-            ue_vtable_hooker_.SetGameThreadId(win32_input_.GameThreadId());
-        }
-        return ok;
+    bool AttachGameWindow(HWND hwnd);
+
+    // Enable automatic live UnrealWindow discovery & self-healing re-attach in RunEventDrivenWorkerLoop().
+    void EnableAutoWindowWatch(bool enabled) {
+        auto_window_watch_enabled_.store(enabled, std::memory_order_release);
     }
+
+    // Locate the current process's real UE game window (strictly excluding SPF/EFF layered overlays,
+    // UE4SS consoles, splash screens, WebView2/SDK popups, and modal dialogs).
+    static bool IsExcludedGameWindowClass(std::wstring_view class_name);
+    static HWND FindPreferredGameWindow(
+        HWND exclude_hwnd = nullptr,
+        bool allow_fallback = false,
+        bool* out_is_unreal = nullptr);
+
+    // Discover & attach to the preferred game window (also starts/retargets the layered overlay window).
+    bool EnsureBestGameWindowAttached(bool allow_fallback = false);
 
     // Start EFF-style dedicated UI thread (offscreen D3D11 + UpdateLayeredWindow; ZERO DX12 game hook!).
     bool StartOverlayWindow(HWND game_hwnd) { return overlay_window_.Start(this, game_hwnd); }
@@ -282,6 +291,8 @@ private:
     std::atomic<uint64_t> self_cfg_suppress_until_ms_{0};
     std::atomic<uint64_t> self_mod_write_suppress_until_ms_{0};
     std::atomic<bool> worker_loop_active_{false};
+    std::atomic<bool> auto_window_watch_enabled_{false};
+    std::atomic<bool> attached_to_unreal_window_{false};
     std::atomic<bool> bg_pak_scan_requested_{false};
     std::atomic<bool> bg_pak_scan_ready_{false};
     std::atomic<bool> state_dirty_{false};

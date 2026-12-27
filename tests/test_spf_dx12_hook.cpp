@@ -846,6 +846,164 @@ int main() {
 
             cleanup_mm();
         }
+
+        // 7) Window discovery exclusion (EFF/Splash/WebView), multi-HWND WndProc chain safety,
+        //    WM_NCDESTROY self-healing re-attach, and toggle_panel typo safeguard!
+        {
+            // 7a) Excluded classes & live FindPreferredGameWindow filtering
+            Check(SpfRuntimeHost::IsExcludedGameWindowClass(L"SPF_ModHub_LayeredOverlay") &&
+                      SpfRuntimeHost::IsExcludedGameWindowClass(L"EFF_OverlayWindow") &&
+                      SpfRuntimeHost::IsExcludedGameWindowClass(L"ConsoleWindowClass") &&
+                      SpfRuntimeHost::IsExcludedGameWindowClass(L"Chrome_WidgetWin_1") &&
+                      SpfRuntimeHost::IsExcludedGameWindowClass(L"UE_SplashScreen") &&
+                      SpfRuntimeHost::IsExcludedGameWindowClass(L"#32770") &&
+                      !SpfRuntimeHost::IsExcludedGameWindowClass(L"UnrealWindow"),
+                  "win_discovery_class_exclusion_rules");
+
+            const int off_x = GetSystemMetrics(SM_XVIRTUALSCREEN) - 2400;
+            const int off_y = GetSystemMetrics(SM_YVIRTUALSCREEN) - 1600;
+            auto reg_cls = [&](const wchar_t* name, WNDPROC proc) {
+                WNDCLASSEXW c{};
+                c.cbSize = sizeof(c);
+                c.lpfnWndProc = proc;
+                c.hInstance = GetModuleHandleW(nullptr);
+                c.lpszClassName = name;
+                RegisterClassExW(&c);
+            };
+            reg_cls(L"EFF_MockOverlayTest", DefWindowProcW);
+            reg_cls(L"MockSplashScreen", DefWindowProcW);
+            reg_cls(L"UnrealWindow", DefWindowProcW);
+
+            HWND eff_win = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW, L"EFF_MockOverlayTest", L"EFF", WS_POPUP | WS_VISIBLE,
+                off_x, off_y, 800, 600, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            HWND splash_win = CreateWindowExW(
+                0, L"MockSplashScreen", L"Splash", WS_POPUP | WS_VISIBLE,
+                off_x, off_y, 800, 600, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            bool is_unr = false;
+            Check(SpfRuntimeHost::FindPreferredGameWindow(nullptr, false, &is_unr) == nullptr && !is_unr,
+                  "win_discovery_ignores_eff_layered_and_splash_windows");
+
+            HWND unreal_win = CreateWindowExW(
+                0, L"UnrealWindow", L"SilverPalace", WS_POPUP | WS_VISIBLE,
+                off_x, off_y, 1280, 720, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            HWND found = SpfRuntimeHost::FindPreferredGameWindow(nullptr, false, &is_unr);
+            Check(found == unreal_win && is_unr, "win_discovery_selects_real_unreal_window");
+
+            // 7b) Multi-HWND per-slot WndProc passthrough chain safety when a sibling plugin (EFF/ReShade)
+            //     subclasses Window A on top of SPF and SPF later attaches to recreated Window B!
+            static WNDPROC s_sibling_prev_proc = nullptr;
+            static int s_orig_a_hits = 0;
+            static int s_orig_b_hits = 0;
+            static int s_sibling_hits = 0;
+            static constexpr UINT kProbeMsg = WM_USER + 0x221;
+            WNDPROC orig_a_proc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+                if (m == kProbeMsg) {
+                    ++s_orig_a_hits;
+                    return 0x1111;
+                }
+                return DefWindowProcW(h, m, w, l);
+            };
+            WNDPROC orig_b_proc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+                if (m == kProbeMsg) {
+                    ++s_orig_b_hits;
+                    return 0x2222;
+                }
+                return DefWindowProcW(h, m, w, l);
+            };
+            WNDPROC sibling_plugin_proc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+                if (m == kProbeMsg) ++s_sibling_hits;
+                return CallWindowProcW(s_sibling_prev_proc, h, m, w, l);
+            };
+            reg_cls(L"SPF_ChainTestA", orig_a_proc);
+            reg_cls(L"SPF_ChainTestB", orig_b_proc);
+            HWND win_a = CreateWindowExW(
+                0, L"SPF_ChainTestA", L"A", WS_OVERLAPPEDWINDOW,
+                off_x, off_y, 640, 480, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            HWND win_b = CreateWindowExW(
+                0, L"SPF_ChainTestB", L"B", WS_OVERLAPPEDWINDOW,
+                off_x, off_y, 640, 480, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+
+            const auto tmp_compat = std::filesystem::temp_directory_path() / "spf_compat_v106_test";
+            std::filesystem::remove_all(tmp_compat, ec);
+            std::filesystem::create_directories(tmp_compat / "SPF", ec);
+            {
+                s_orig_a_hits = s_orig_b_hits = s_sibling_hits = 0;
+                auto chost = std::make_unique<SpfRuntimeHost>();
+                Check(chost->Initialize(tmp_compat.u8string()), "compat_host_init");
+                Check(chost->AttachGameWindow(win_a), "compat_attach_win_a");
+
+                // Sibling plugin (EFF/ReShade) hooks win_a ON TOP of SPF!
+                s_sibling_prev_proc = reinterpret_cast<WNDPROC>(
+                    SetWindowLongPtrW(win_a, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(sibling_plugin_proc)));
+
+                // Now UE recreates window -> SPF moves to win_b!
+                Check(chost->AttachGameWindow(win_b), "compat_reattach_to_win_b");
+                const LRESULT ra = SendMessageW(win_a, kProbeMsg, 0, 0);
+                const LRESULT rb = SendMessageW(win_b, kProbeMsg, 0, 0);
+                Check(ra == 0x1111 && rb == 0x2222 && s_sibling_hits == 1 && s_orig_a_hits == 1 && s_orig_b_hits == 1,
+                      "compat_multi_hwnd_chain_preserves_sibling_and_exact_orig_wndproc");
+
+                // Re-attaching back to win_a while sibling is STILL on top must reuse slot with ZERO recursion!
+                Check(chost->AttachGameWindow(win_a), "compat_reattach_back_to_chained_win_a");
+                const LRESULT ra2 = SendMessageW(win_a, kProbeMsg, 0, 0);
+                Check(ra2 == 0x1111 && s_sibling_hits == 2 && s_orig_a_hits == 2,
+                      "compat_reattach_chained_hwnd_no_recursion");
+
+                // 7c) WM_NCDESTROY triggers worker self-healing re-attach to recreated UnrealWindow!
+                chost->AttachGameWindow(unreal_win);
+                chost->EnableAutoWindowWatch(true);
+                std::thread heal_thr([&]() { chost->RunEventDrivenWorkerLoop(); });
+                Sleep(60);
+                DestroyWindow(unreal_win);
+                unreal_win = nullptr;
+                HWND unreal_win2 = CreateWindowExW(
+                    0, L"UnrealWindow", L"SilverPalace2", WS_POPUP | WS_VISIBLE,
+                    off_x, off_y, 1280, 720, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+                for (int i = 0; i < 40 && chost->Win32Input().TargetWindow() != unreal_win2; ++i) {
+                    Sleep(50);
+                }
+                Check(chost->Win32Input().TargetWindow() == unreal_win2 && chost->Win32Input().IsAttached(),
+                      "compat_worker_self_heals_recreated_unreal_window");
+                chost->SignalShutdown();
+                heal_thr.join();
+                chost->Shutdown();
+                if (unreal_win2) DestroyWindow(unreal_win2);
+
+                // Cleanly remove sibling wrapper from win_a before destroying
+                SetWindowLongPtrW(win_a, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig_a_proc));
+            }
+
+            // 7d) toggle_panel typo / empty safeguard in LoadGlobalConfig
+            {
+                const auto typo_ini = tmp_compat / "SPF" / "typo_cfg.ini";
+                {
+                    std::ofstream tf(typo_ini);
+                    tf << "[Hotkeys]\n"
+                       << "toggle_panel=NotARealKeyName\n"
+                       << "force_asi_panel=none\n"
+                       << "reload_controls=BadTypoKey\n";
+                }
+                GlobalConfig tcfg{};
+                Check(LoadGlobalConfig(typo_ini.u8string(), tcfg), "compat_typo_cfg_loads");
+                Check(tcfg.toggle_panel_key.vk == VK_INSERT &&
+                          !tcfg.force_asi_panel_key.IsBound() &&
+                          tcfg.reload_controls_key.vk == VK_F10,
+                      "compat_toggle_panel_typo_keeps_default_insert_while_explicit_none_unbinds_force_asi");
+            }
+
+            if (win_a) DestroyWindow(win_a);
+            if (win_b) DestroyWindow(win_b);
+            if (unreal_win) DestroyWindow(unreal_win);
+            if (splash_win) DestroyWindow(splash_win);
+            if (eff_win) DestroyWindow(eff_win);
+            UnregisterClassW(L"SPF_ChainTestA", GetModuleHandleW(nullptr));
+            UnregisterClassW(L"SPF_ChainTestB", GetModuleHandleW(nullptr));
+            UnregisterClassW(L"EFF_MockOverlayTest", GetModuleHandleW(nullptr));
+            UnregisterClassW(L"MockSplashScreen", GetModuleHandleW(nullptr));
+            UnregisterClassW(L"UnrealWindow", GetModuleHandleW(nullptr));
+            std::filesystem::remove_all(tmp_compat, ec);
+        }
     }
 
     if (hwnd) DestroyWindow(hwnd);

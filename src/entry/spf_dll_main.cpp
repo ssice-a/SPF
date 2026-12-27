@@ -58,35 +58,32 @@ std::atomic<bool> g_shutdown_requested{false};
 std::atomic<bool> g_explicit_shutdown_done{false};
 wchar_t g_plugin_dir_wide[MAX_PATH]{};
 
-HWND FindProcessGameWindow() {
-    struct SearchCtx {
-        DWORD pid = 0;
-        HWND best_unreal = nullptr;
-        HWND best_any = nullptr;
-    } ctx{GetCurrentProcessId(), nullptr, nullptr};
-
-    EnumWindows(
-        [](HWND hwnd, LPARAM lp) -> BOOL {
-            auto* c = reinterpret_cast<SearchCtx*>(lp);
-            DWORD wpid = 0;
-            GetWindowThreadProcessId(hwnd, &wpid);
-            if (wpid != c->pid || !IsWindowVisible(hwnd)) return TRUE;
-            RECT rc{};
-            if (!GetClientRect(hwnd, &rc) || (rc.right - rc.left) < 200 || (rc.bottom - rc.top) < 200) {
-                return TRUE;
+bool ContainsCaseInsensitiveWide(std::wstring_view hay, std::wstring_view needle) {
+    if (needle.empty() || hay.size() < needle.size()) return false;
+    auto to_low = [](wchar_t c) -> wchar_t {
+        return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+    };
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (to_low(hay[i + j]) != to_low(needle[j])) {
+                ok = false;
+                break;
             }
-            wchar_t cls[128]{};
-            GetClassNameW(hwnd, cls, 128);
-            if (wcsstr(cls, L"UnrealWindow") != nullptr) {
-                c->best_unreal = hwnd;
-                return FALSE;
-            }
-            if (!c->best_any) c->best_any = hwnd;
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&ctx));
+        }
+        if (ok) return true;
+    }
+    return false;
+}
 
-    return ctx.best_unreal ? ctx.best_unreal : ctx.best_any;
+bool EqualsCaseInsensitiveWide(std::wstring_view a, std::wstring_view b) {
+    if (a.size() != b.size()) return false;
+    return ContainsCaseInsensitiveWide(a, b);
+}
+
+bool StartsWithCaseInsensitiveWide(std::wstring_view s, std::wstring_view prefix) {
+    if (s.size() < prefix.size()) return false;
+    return ContainsCaseInsensitiveWide(s.substr(0, prefix.size()), prefix);
 }
 
 DWORD WINAPI BootstrapWorkerThread(LPVOID /*param*/) {
@@ -99,15 +96,18 @@ DWORD WINAPI BootstrapWorkerThread(LPVOID /*param*/) {
             return 0;
         }
         g_host.store(host, std::memory_order_release);
+        host->EnableAutoWindowWatch(true);
 
-        // Wait cleanly (up to 60s) for UE's UnrealWindow HWND to appear, then attach Win32 raw key hook
-        // + EFF-style zero-DX12-hook offscreen D3D11 layered overlay window thread!
+        // Wait cleanly (up to 60s) for UE's real UnrealWindow HWND to appear — NEVER latch onto a temporary
+        // splash screen, WebView2 login popup, UE4SS console, or sibling plugin's layered overlay (e.g. EFF)!
+        // If cold-start PSO shader compilation takes >60s, RunEventDrivenWorkerLoop() keeps self-healing!
         for (int attempt = 0; attempt < 300 && !g_shutdown_requested.load(std::memory_order_acquire); ++attempt) {
             if (host->Win32Input().IsAttached()) break;
-            if (HWND hwnd = FindProcessGameWindow()) {
-                host->AttachGameWindow(hwnd);
-                host->StartOverlayWindow(hwnd);
-                break;
+            if (host->EnsureBestGameWindowAttached(false)) break;
+            if (attempt == 50) {
+                SpfLogger::Instance().Log(
+                    LogLevel::Info, "HOST",
+                    "Waiting for UnrealWindow to appear (skipping splash/overlay windows)...");
             }
             Sleep(200);
         }
@@ -115,6 +115,9 @@ DWORD WINAPI BootstrapWorkerThread(LPVOID /*param*/) {
         // DoEarlyScan=0 deferred retry loop (mirrors Aurora SP UE4SS strategy):
         // Wait 2s after UnrealWindow appears for engine unpack & GUObjectArray CDO population, then auto-discover symbols!
         for (int retry = 0; retry < 30 && !g_shutdown_requested.load(std::memory_order_acquire); ++retry) {
+            if (!host->Win32Input().IsAttached() || !host->OverlayWindow().IsRunning()) {
+                host->EnsureBestGameWindowAttached(false);
+            }
             if (host->UeBridge().IsReady()) break;
             for (int s = 0; s < 20 && !g_shutdown_requested.load(std::memory_order_acquire); ++s) {
                 Sleep(100);
@@ -123,8 +126,9 @@ DWORD WINAPI BootstrapWorkerThread(LPVOID /*param*/) {
             if (host->TryAutoDiscoverLiveUeSymbols()) break;
         }
 
-        // Pure event-driven worker loop: kernel FindFirstChangeNotificationW directory watch + debounced
-        // async state.ini persistence + on-demand animation/reload timers (INFINITE idle kernel sleep = 0.00% CPU!).
+        // Pure event-driven worker loop: kernel ReadDirectoryChangesW directory watch + debounced
+        // async state.ini persistence + on-demand animation/reload timers + self-healing window attach
+        // (INFINITE idle kernel sleep = 0.00% CPU once UnrealWindow is attached!).
         host->RunEventDrivenWorkerLoop();
     } catch (const std::exception& e) {
         SpfLogger::Instance().Log(
@@ -143,6 +147,138 @@ DWORD WINAPI BootstrapWorkerThread(LPVOID /*param*/) {
 // ============================================================================
 // 1. SpfRuntimeHost Coordinator
 // ============================================================================
+
+bool SpfRuntimeHost::IsExcludedGameWindowClass(std::wstring_view class_name) {
+    if (class_name.empty()) return true;
+    if (EqualsCaseInsensitiveWide(class_name, L"SPF_ModHub_LayeredOverlay") ||
+        EqualsCaseInsensitiveWide(class_name, L"ConsoleWindowClass") ||
+        EqualsCaseInsensitiveWide(class_name, L"IME") ||
+        EqualsCaseInsensitiveWide(class_name, L"MSCTFIME UI") ||
+        EqualsCaseInsensitiveWide(class_name, L"tooltips_class32") ||
+        EqualsCaseInsensitiveWide(class_name, L"#32770") ||
+        EqualsCaseInsensitiveWide(class_name, L"Static") ||
+        EqualsCaseInsensitiveWide(class_name, L"ApplicationFrameWindow") ||
+        EqualsCaseInsensitiveWide(class_name, L"Intermediate D3D Window")) {
+        return true;
+    }
+    if (StartsWithCaseInsensitiveWide(class_name, L"Chrome_WidgetWin_") ||
+        StartsWithCaseInsensitiveWide(class_name, L"EFF_") ||
+        ContainsCaseInsensitiveWide(class_name, L"Splash")) {
+        return true;
+    }
+    return false;
+}
+
+HWND SpfRuntimeHost::FindPreferredGameWindow(
+    HWND exclude_hwnd, bool allow_fallback, bool* out_is_unreal) {
+    if (out_is_unreal) *out_is_unreal = false;
+    struct SearchCtx {
+        DWORD pid = 0;
+        HWND exclude = nullptr;
+        bool allow_fallback = false;
+        HWND best_unreal = nullptr;
+        int64_t best_unreal_area = -1;
+        HWND best_fallback = nullptr;
+        int64_t best_fallback_area = -1;
+    } ctx{GetCurrentProcessId(), exclude_hwnd, allow_fallback, nullptr, -1, nullptr, -1};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<SearchCtx*>(lp);
+            if (!hwnd || hwnd == c->exclude) return TRUE;
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid != c->pid || !IsWindowVisible(hwnd)) return TRUE;
+
+            const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            // NEVER hijack SPF's own layered window or sibling plugin overlays (EFF / ImGui tool windows)!
+            if ((ex_style & (WS_EX_LAYERED | WS_EX_TOOLWINDOW)) != 0) return TRUE;
+
+            wchar_t cls[128]{};
+            const int clen = GetClassNameW(hwnd, cls, 128);
+            if (clen <= 0) return TRUE;
+            const std::wstring_view cls_sv(cls, static_cast<size_t>(clen));
+            if (SpfRuntimeHost::IsExcludedGameWindowClass(cls_sv)) return TRUE;
+
+            RECT rc{};
+            const bool iconic = (IsIconic(hwnd) != FALSE);
+            int64_t area = 0;
+            LONG w = 0, h = 0;
+            if (!iconic && GetClientRect(hwnd, &rc)) {
+                w = rc.right - rc.left;
+                h = rc.bottom - rc.top;
+                area = static_cast<int64_t>(w) * static_cast<int64_t>(h);
+            }
+
+            if (ContainsCaseInsensitiveWide(cls_sv, L"UnrealWindow")) {
+                if (iconic || (w >= 200 && h >= 200)) {
+                    if (!c->best_unreal || area > c->best_unreal_area) {
+                        c->best_unreal = hwnd;
+                        c->best_unreal_area = area;
+                    }
+                }
+                return TRUE;
+            }
+
+            if (c->allow_fallback && !iconic && w >= 640 && h >= 360) {
+                if (!c->best_fallback || area > c->best_fallback_area) {
+                    c->best_fallback = hwnd;
+                    c->best_fallback_area = area;
+                }
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    if (ctx.best_unreal) {
+        if (out_is_unreal) *out_is_unreal = true;
+        return ctx.best_unreal;
+    }
+    return ctx.best_fallback;
+}
+
+bool SpfRuntimeHost::AttachGameWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    overlay_window_.SetGameWindow(hwnd);
+    const bool ok = win32_input_.AttachToWindow(hwnd, this);
+    if (ok) {
+        wchar_t cls[128]{};
+        const int clen = GetClassNameW(hwnd, cls, 128);
+        const bool is_unreal =
+            (clen > 0) && ContainsCaseInsensitiveWide(std::wstring_view(cls, static_cast<size_t>(clen)), L"UnrealWindow");
+        attached_to_unreal_window_.store(is_unreal, std::memory_order_release);
+        ue_vtable_hooker_.SetGameThreadId(win32_input_.GameThreadId());
+        if (overlay_window_.IsRunning()) {
+            overlay_window_.Wake();
+        }
+    }
+    return ok;
+}
+
+bool SpfRuntimeHost::EnsureBestGameWindowAttached(bool allow_fallback) {
+    bool is_unreal = false;
+    HWND found = FindPreferredGameWindow(overlay_window_.PanelHwnd(), allow_fallback, &is_unreal);
+    if (!found) return false;
+
+    const HWND cur = win32_input_.TargetWindow();
+    const bool already_same = (cur == found && win32_input_.IsAttached() && IsWindow(cur));
+    if (!already_same) {
+        if (!AttachGameWindow(found)) return false;
+    } else if (is_unreal) {
+        attached_to_unreal_window_.store(true, std::memory_order_release);
+    }
+
+    if (!overlay_window_.IsRunning()) {
+        StartOverlayWindow(found);
+    } else {
+        overlay_window_.SetGameWindow(found);
+        overlay_window_.Wake();
+    }
+    if (ue_bridge_.IsReady()) {
+        win32_input_.RequestGameThreadPump();
+    }
+    return true;
+}
 
 std::string SpfRuntimeHost::ResolvePluginPath(const std::string& maybe_rel) const {
     if (maybe_rel.empty()) return {};
@@ -1718,6 +1854,7 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
     };
 
     uint64_t watch_reload_due_ms = 0;
+    uint64_t next_window_probe_ms = 0;
 
     // Move all spf.log writes & flushes OFF UE's GameThread onto this background worker!
     SpfLogger::Instance().SetAsyncMode(true, [this]() { WakeWorker(); });
@@ -1741,6 +1878,32 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
         const uint64_t now_ms = GetTickCount64();
         SpfLogger::Instance().FlushPendingToDisk(false);
         FlushPendingAsyncIoTasksOnWorker();
+
+        // Self-healing live UnrealWindow attach: handles slow >60s cold starts (DX12 PSO compile)
+        // and display-mode window recreations (WM_NCDESTROY) with ZERO polling once attached!
+        bool need_window_probe = false;
+        if (auto_window_watch_enabled_.load(std::memory_order_acquire)) {
+            const HWND cur_hwnd = win32_input_.TargetWindow();
+            const bool valid_attached =
+                win32_input_.IsAttached() && cur_hwnd != nullptr && IsWindow(cur_hwnd) &&
+                !win32_input_.WasWindowDestroyed();
+            const bool want_upgrade_to_unreal = !attached_to_unreal_window_.load(std::memory_order_acquire);
+            const bool overlay_ok = overlay_window_.IsRunning();
+            if (!valid_attached || want_upgrade_to_unreal || !overlay_ok) {
+                need_window_probe = true;
+                if (now_ms >= next_window_probe_ms) {
+                    next_window_probe_ms = now_ms + 1000u;
+                    if (EnsureBestGameWindowAttached(false)) {
+                        SpfLogger::Instance().Log(
+                            LogLevel::Info, "HOST",
+                            "Self-healed game window attachment on worker loop (HWND=0x%p overlay_running=%d)",
+                            win32_input_.TargetWindow(), overlay_window_.IsRunning() ? 1 : 0);
+                        need_window_probe = !attached_to_unreal_window_.load(std::memory_order_acquire) ||
+                                            !overlay_window_.IsRunning();
+                    }
+                }
+            }
+        }
 
         // Dynamically release/re-arm directory watches when user toggles Auto Hot-Reload in Settings
         // (eliminates 100% of kernel watcher wakeups from AuroraMods\_SPF\spf.log when disabled!).
@@ -1896,6 +2059,9 @@ void SpfRuntimeHost::RunEventDrivenWorkerLoop() {
         }
         if (SpfLogger::Instance().HasPendingBytes()) {
             if (wait_ms == INFINITE || 250u < wait_ms) wait_ms = 250u;
+        }
+        if (need_window_probe) {
+            tighten_wait(next_window_probe_ms);
         }
         if (initial_perf_reports_left > 0 && last_perf_report_ms != 0) {
             const uint64_t next_rep = last_perf_report_ms + 10000u;
@@ -4390,7 +4556,7 @@ struct SpfExternalUeSymbols {
 extern "C" {
 
 __declspec(dllexport) const char* SpfGetVersion() {
-    return "SPF 1.0.5 (UE 5.4 Live Reflection Bridge + UMG Orchestrator + Native Physics)";
+    return "SPF 1.0.6 (UE 5.4 Live Reflection Bridge + UMG Orchestrator + Native Physics)";
 }
 
 __declspec(dllexport) bool SpfBindUeSymbols(const SpfExternalUeSymbols* syms) {

@@ -43,11 +43,12 @@ public:
 
     bool Install(void* target, void* detour, void** out_trampoline, std::string* out_error = nullptr);
     // Two-phase safe teardown:
-    //   1) UnpatchTarget() atomically restores original prologue bytes while keeping the trampoline executable
-    //      for any concurrent in-flight hook callers.
+    //   1) UnpatchTarget() atomically restores original prologue bytes if our patch is still intact
+    //      (returns false without clobbering if another plugin overwrote target_ after SPF).
     //   2) ReleaseTrampoline() frees the trampoline slab ONLY after the caller confirms in-flight drain == 0.
-    //   3) DetachAndLeak() abandons ownership of the trampoline slab without VirtualFree when drain timed out.
-    void UnpatchTarget();
+    //   3) DetachAndLeak() abandons ownership of the trampoline slab without VirtualFree when drain timed out
+    //      or a downstream plugin chained over target_.
+    bool UnpatchTarget();
     void ReleaseTrampoline();
     void DetachAndLeak();
     void Uninstall();
@@ -64,7 +65,9 @@ private:
     void* trampoline_ = nullptr;
     void* alloc_block_ = nullptr;
     size_t stolen_len_ = 0;
+    size_t patched_len_ = 0;
     uint8_t orig_bytes_[32]{};
+    uint8_t patched_bytes_[16]{};
 };
 
 // Disassembles a decrypted UE 5.4 DEFINE_FUNCTION(exec*) thunk using DecodeX64Insn

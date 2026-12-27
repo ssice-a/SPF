@@ -32,8 +32,10 @@ public:
     uint32_t RequestGameThreadPumpThrottled(uint32_t min_interval_ms);
     bool IsAttached() const {
         return hwnd_.load(std::memory_order_acquire) != nullptr &&
-               orig_wndproc_.load(std::memory_order_acquire) != nullptr;
+               orig_wndproc_.load(std::memory_order_acquire) != nullptr &&
+               !window_destroyed_.load(std::memory_order_acquire);
     }
+    bool WasWindowDestroyed() const { return window_destroyed_.load(std::memory_order_acquire); }
     HWND TargetWindow() const { return hwnd_.load(std::memory_order_acquire); }
     DWORD GameThreadId() const { return game_thread_id_.load(std::memory_order_acquire); }
 
@@ -59,6 +61,7 @@ private:
     std::atomic<SpfRuntimeHost*> host_{nullptr};
     std::atomic<DWORD> game_thread_id_{0};
     std::atomic<bool> detaching_{false};
+    std::atomic<bool> window_destroyed_{false};
     std::atomic<uint32_t> in_flight_wndproc_{0};
     std::atomic<bool> pump_posted_{false};
     std::atomic<bool> in_game_tick_{false};

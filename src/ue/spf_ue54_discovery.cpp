@@ -936,29 +936,37 @@ Ue54SymbolVerificationReport SpfUe54ClassVTableHooker::VerifyAndDiscover(
                 uint32_t best_idx = prof.vtable_process_event;
                 int best_score = 0;
                 if (vt_a && vt_b && vt_a != vt_b) {
+                    auto score_pe_body = [&](const uint8_t* p) -> int {
+                        if (!p || !IsReadable(p, 64)) return 0;
+                        if (p[0] == 0xC3 || p[0] == 0xCC) return 0;
+                        const size_t scan_len = IsReadable(p, 1024) ? 1024 : (IsReadable(p, 384) ? 384 : 64);
+                        const bool has_flags_off =
+                            has_u32_bytes(p, scan_len, mprof.ufunc_flags) ||
+                            has_u32_bytes(p, scan_len, mprof.ufunc_flags + 1u);
+                        if (!has_flags_off) return 0;
+                        int sc = 2;
+                        if (has_u32_bytes(p, scan_len, mprof.ufunc_parms_size)) ++sc;
+                        if (has_u32_bytes(p, scan_len, 0xC0u)) ++sc;
+                        if (has_u32_bytes(p, scan_len, mprof.ufunc_native_ptr)) ++sc;
+                        if (has_u32_bytes(p, scan_len, 0x00000400u)) ++sc;
+                        if (has_u32_bytes(p, scan_len, 0x00400000u)) ++sc;
+                        return sc;
+                    };
                     for (uint32_t idx = 50; idx <= 100; ++idx) {
                         if (!IsReadable(&vt_a[idx], sizeof(void*)) || !IsReadable(&vt_b[idx], sizeof(void*))) break;
                         if (vt_a[idx] == nullptr || vt_a[idx] != vt_b[idx]) continue;
-                        const auto* code = static_cast<const uint8_t*>(vt_a[idx]);
-                        if (!IsReadable(code, 64)) continue;
-                        if (code[0] == 0xC3 || code[0] == 0xCC) continue;
-                        if (code[0] == 0xE9) {
+                        const auto* raw_code = static_cast<const uint8_t*>(vt_a[idx]);
+                        if (!IsReadable(raw_code, 64)) continue;
+                        // Score BOTH raw_code (survives UE4SS/PolyHook/MinHook E9/FF25 inline detours at byte 0!)
+                        // AND any leading E9 thunk target (incremental link / LTCG thunks)!
+                        int score = score_pe_body(raw_code);
+                        if (raw_code[0] == 0xE9) {
                             int32_t rel = 0;
-                            std::memcpy(&rel, code + 1, 4);
-                            const auto* target = code + 5 + rel;
-                            if (IsReadable(target, 64)) code = target;
+                            std::memcpy(&rel, raw_code + 1, 4);
+                            const auto* target = raw_code + 5 + rel;
+                            score = std::max(score, score_pe_body(target));
                         }
-                        const size_t scan_len = IsReadable(code, 1024) ? 1024 : (IsReadable(code, 384) ? 384 : 64);
-                        const bool has_flags_off =
-                            has_u32_bytes(code, scan_len, mprof.ufunc_flags) ||
-                            has_u32_bytes(code, scan_len, mprof.ufunc_flags + 1u);
-                        if (!has_flags_off) continue;
-                        int score = 2;
-                        if (has_u32_bytes(code, scan_len, mprof.ufunc_parms_size)) ++score;
-                        if (has_u32_bytes(code, scan_len, 0xC0u)) ++score;
-                        if (has_u32_bytes(code, scan_len, mprof.ufunc_native_ptr)) ++score;
-                        if (has_u32_bytes(code, scan_len, 0x00000400u)) ++score;
-                        if (has_u32_bytes(code, scan_len, 0x00400000u)) ++score;
+                        if (score == 0) continue;
                         if (score > best_score || (score == best_score && idx == prof.vtable_process_event)) {
                             best_score = score;
                             best_idx = idx;

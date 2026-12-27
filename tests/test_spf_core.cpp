@@ -15089,6 +15089,72 @@ void TestUe4ssGradeStabilityAndPerfHardening() {
             Check(!det.IsInstalled() && det.Trampoline() == nullptr,
                   "hardening_detour_release_trampoline_clean");
         }
+
+        // 3b) Multi-plugin X64Detour coexistence:
+        //     - If another plugin (UE4SS/EFF/MinHook) overwrites target bytes AFTER SPF, UnpatchTarget()
+        //       MUST return false and preserve the other plugin's bytes!
+        //     - If another plugin ALREADY installed a 14-byte `FF 25 00 00 00 00 <abs64>` jump at target,
+        //       SPF chains cleanly over it into the downstream plugin!
+        {
+            uint8_t* stub = static_cast<uint8_t*>(
+                VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            Check(stub != nullptr, "compat_detour_stub_alloc");
+            if (stub) {
+                // Build a clean 16-byte function: mov eax, ecx; add eax, 42; ret
+                uint8_t fn_bytes[] = {
+                    0x8B, 0xC1,                   // mov eax, ecx
+                    0x83, 0xC0, 0x2A,             // add eax, 42
+                    0x90, 0x90, 0x90, 0x90, 0x90, // padding
+                    0x90, 0x90, 0x90, 0x90, 0x90,
+                    0xC3                          // ret
+                };
+                std::memcpy(stub, fn_bytes, sizeof(fn_bytes));
+                FlushInstructionCache(GetCurrentProcess(), stub, sizeof(fn_bytes));
+
+                X64Detour det_a;
+                void* tramp_a = nullptr;
+                std::string err_a;
+                Check(det_a.Install(stub, reinterpret_cast<void*>(&DetourTestHookFn), &tramp_a, &err_a),
+                      "compat_detour_a_installed");
+                // Simulate sibling plugin overwriting stub[0..4] after SPF!
+                uint8_t fake_sibling[5] = {0xE9, 0x11, 0x22, 0x33, 0x44};
+                std::memcpy(stub, fake_sibling, sizeof(fake_sibling));
+                const bool unpatched = det_a.UnpatchTarget();
+                Check(!unpatched && std::memcmp(stub, fake_sibling, sizeof(fake_sibling)) == 0,
+                      "compat_detour_unpatch_preserves_downstream_plugin_bytes");
+                det_a.ReleaseTrampoline(); // Safe here since stub is synthetic test memory we own
+
+                // Now place a 14-byte absolute jump `FF 25 00 00 00 00 <DetourTestTargetFn>` at stub+256
+                // simulating a pre-existing PolyHook/MinHook plugin, and chain SPF on top!
+                uint8_t* pre_hooked = stub + 256;
+                pre_hooked[0] = 0xFF;
+                pre_hooked[1] = 0x25;
+                std::memset(pre_hooked + 2, 0, 4);
+                const uint64_t tgt_addr = reinterpret_cast<uint64_t>(&DetourTestTargetFn);
+                std::memcpy(pre_hooked + 6, &tgt_addr, 8);
+                FlushInstructionCache(GetCurrentProcess(), pre_hooked, 16);
+
+                g_detour_test_hook_hits = 0;
+                g_detour_test_orig_hits = 0;
+                g_detour_test_tramp = nullptr;
+                X64Detour det_b;
+                void* tramp_b = nullptr;
+                std::string err_b;
+                const bool chained_ok = det_b.Install(
+                    pre_hooked, reinterpret_cast<void*>(&DetourTestHookFn), &tramp_b, &err_b);
+                Check(chained_ok && tramp_b != nullptr, "compat_detour_chains_over_14b_abs_jmp");
+                if (chained_ok) {
+                    g_detour_test_tramp = reinterpret_cast<DetourTestFn>(tramp_b);
+                    const auto call_pre = reinterpret_cast<DetourTestFn>(pre_hooked);
+                    const int rc = call_pre(5);
+                    Check(rc == (5 + 10 + 10 + 7 + 1000) && g_detour_test_hook_hits == 1 && g_detour_test_orig_hits == 1,
+                          "compat_detour_14b_chain_executes_both_hooks");
+                    det_b.Uninstall();
+                    g_detour_test_tramp = nullptr;
+                }
+                VirtualFree(stub, 0, MEM_RELEASE);
+            }
+        }
     }
 
     // 4) Hook C++ exception firewall + Non-GameThread bypass + nanosecond telemetry
@@ -15168,8 +15234,26 @@ void TestUe4ssGradeStabilityAndPerfHardening() {
         Check(g_fw_orig_exec_calls == 2 && cb_hits == 1,
               "hardening_non_gamethread_bypasses_spf_and_chains_orig");
 
+        // 4c) Multi-plugin UFunction::Func CAS teardown safety: if UE4SS/EFF wraps UFunction::Func on top
+        //     of SPF before UninstallAll(), SPF MUST leave the sibling pointer intact and forward to orig!
+        static UeNativeFuncPtr s_sib_next_exec = nullptr;
+        static int s_sib_exec_hits = 0;
+        s_sib_next_exec = hooked_exec;
+        s_sib_exec_hits = 0;
+        auto sib_ufunc_wrapper = [](void* ctx, void* stk, void* res) {
+            ++s_sib_exec_hits;
+            if (s_sib_next_exec) s_sib_next_exec(ctx, stk, res);
+        };
+        const UeNativeFuncPtr sib_ptr = static_cast<UeNativeFuncPtr>(sib_ufunc_wrapper);
+        FakeUe54Memory::Put<UeNativeFuncPtr>(fn_restart, prof.ufunc_native_ptr, sib_ptr);
         hooker.SetGameThreadId(0u);
         hooker.UninstallAll();
+        UeNativeFuncPtr after_uninstall = nullptr;
+        std::memcpy(&after_uninstall, static_cast<const uint8_t*>(fn_restart) + prof.ufunc_native_ptr, sizeof(after_uninstall));
+        Check(after_uninstall == sib_ptr, "compat_ufunc_uninstall_preserves_downstream_plugin_hook");
+        if (after_uninstall) after_uninstall(live_pc, nullptr, nullptr);
+        Check(s_sib_exec_hits == 1 && g_fw_orig_exec_calls == 3 && cb_hits == 1,
+              "compat_ufunc_retired_stub_forwards_cleanly_to_orig");
     }
 
     // 5) hf=0 True-Idle Gates: unbound CharacterMod, auto+when=false, spring rest-snap, continuous+when=false MPC, dead Niagara trace

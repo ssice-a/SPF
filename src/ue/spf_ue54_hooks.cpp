@@ -16,6 +16,11 @@ using namespace ue54_hooks_internal;
 namespace {
 
 std::atomic<SpfUe54ClassVTableHooker*> g_active_vtable_hooker{nullptr};
+// Static lock-free passthrough fallbacks used ONLY if a sibling plugin (EFF/UE4SS) chained on top of SPF's
+// hook and SPF's SpfUe54ClassVTableHooker instance was subsequently destroyed: prevents both UAF and dropped UE calls!
+std::array<std::atomic<UeNativeFuncPtr>, 32> g_retained_ufunc_origs{};
+std::atomic<uintptr_t(__fastcall*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t)> g_retained_show_section_orig{nullptr};
+std::atomic<uintptr_t(__fastcall*)(void*, uintptr_t)> g_retained_show_all_orig{nullptr};
 thread_local int g_lifecycle_hook_depth = 0;
 thread_local int g_in_pe_hook_depth = 0;
 thread_local int g_ufunc_exec_depth = 0;
@@ -112,17 +117,19 @@ void __fastcall SpfUe54ClassVTableHooker::HookedClassProcessEvent(void* uobj, vo
 
     void** vt = ReadField<void**>(uobj, self->bridge_ ? self->bridge_->Reflection().Profile().uobj_vtable : 0);
     UeProcessEventFn orig = nullptr;
+    bool slot_retired = false;
     const size_t n = self->hooked_count_.load(std::memory_order_acquire);
     for (size_t i = 0; i < n; ++i) {
         if (self->slots_[i].vtable == vt) {
             orig = self->slots_[i].original_pe;
+            slot_retired = self->slots_[i].retired;
             break;
         }
     }
     if (!orig && self->bridge_) {
         orig = self->bridge_->Reflection().Symbols().process_event;
     }
-    if (self->detaching_.load(std::memory_order_acquire) || !self->IsOnGameThreadFast()) {
+    if (slot_retired || self->detaching_.load(std::memory_order_acquire) || !self->IsOnGameThreadFast()) {
         if (orig) orig(uobj, ufunc, params);
         return;
     }
@@ -588,6 +595,13 @@ bool SpfUe54ClassVTableHooker::HookObjectVTable(
     for (size_t i = 0; i < cur_n; ++i) {
         if (slots_[i].vtable == vt) {
             if (!slots_[i].retired) return true; // Already actively hooked!
+            if (slots_[i].chained_by_downstream) {
+                // HookedClassProcessEvent is still chained underneath a sibling plugin's vtable hook:
+                // reactivate in-place WITHOUT calling PatchSlot (prevents infinite recursion!).
+                slots_[i].is_mesh_fallback = is_mesh_fallback;
+                slots_[i].retired = false;
+                return true;
+            }
             void* pre_orig = vt[prof.vtable_process_event];
             if (pre_orig == reinterpret_cast<void*>(&HookedClassProcessEvent)) {
                 slots_[i].retired = false;
@@ -615,7 +629,7 @@ bool SpfUe54ClassVTableHooker::HookObjectVTable(
     // GameThread ProcessEvent call NEVER observes orig == nullptr!
     void* pre_orig = vt[prof.vtable_process_event];
     if (pre_orig == reinterpret_cast<void*>(&HookedClassProcessEvent)) return true;
-    slots_[cur_n] = {vt, prof.vtable_process_event, reinterpret_cast<UeProcessEventFn>(pre_orig), is_mesh_fallback, false};
+    slots_[cur_n] = {vt, prof.vtable_process_event, reinterpret_cast<UeProcessEventFn>(pre_orig), is_mesh_fallback, false, false};
     hooked_count_.store(cur_n + 1, std::memory_order_release);
 
     void* orig = nullptr;
@@ -632,15 +646,22 @@ bool SpfUe54ClassVTableHooker::HookObjectVTable(
 
 void SpfUe54ClassVTableHooker::UnhookMeshMaterialProcessEventVTables() {
     // NEVER compact slots_[] in place while lock-free HookedClassProcessEvent readers traverse it:
-    // restore original vtable entries and leave original_pe intact so any in-flight caller forwards safely!
+    // restore original vtable entries ONLY when SPF is still the top-most hook (preserves sibling plugins
+    // like EFF/UE4SS that chained on top of SPF); retired=true makes HookedClassProcessEvent a pure passthrough!
     const size_t n = hooked_count_.load(std::memory_order_acquire);
     size_t removed = 0;
     size_t remaining = 0;
     for (size_t i = 0; i < n; ++i) {
         if (slots_[i].is_mesh_fallback && !slots_[i].retired && slots_[i].vtable && slots_[i].original_pe) {
-            PatchSlot(slots_[i].vtable, slots_[i].index, reinterpret_cast<void*>(slots_[i].original_pe), nullptr);
             slots_[i].is_mesh_fallback = false;
             slots_[i].retired = true;
+            if (IsReadable(&slots_[i].vtable[slots_[i].index], sizeof(void*)) &&
+                slots_[i].vtable[slots_[i].index] == reinterpret_cast<void*>(&HookedClassProcessEvent)) {
+                PatchSlot(slots_[i].vtable, slots_[i].index, reinterpret_cast<void*>(slots_[i].original_pe), nullptr);
+                slots_[i].chained_by_downstream = false;
+            } else {
+                slots_[i].chained_by_downstream = true;
+            }
             ++removed;
         } else if (!slots_[i].retired && slots_[i].vtable && slots_[i].original_pe) {
             ++remaining;
@@ -788,7 +809,14 @@ void SpfUe54ClassVTableHooker::DispatchHookedUFunctionExec(
     void* stack,
     void* result) {
     SpfUe54ClassVTableHooker* self = g_active_vtable_hooker.load(std::memory_order_acquire);
-    if (!self || slot_idx >= self->ufunc_hooked_count_.load(std::memory_order_acquire)) return;
+    if (!self || slot_idx >= self->ufunc_hooked_count_.load(std::memory_order_acquire)) {
+        if (slot_idx < g_retained_ufunc_origs.size()) {
+            if (auto orig = g_retained_ufunc_origs[slot_idx].load(std::memory_order_acquire)) {
+                orig(context, stack, result);
+            }
+        }
+        return;
+    }
     ScopedInFlightHook hook_guard(self->in_flight_hooks_);
     const auto& slot = self->ufunc_slots_[slot_idx];
     if (!slot.ufunc || self->detaching_.load(std::memory_order_acquire) || !self->IsOnGameThreadFast()) {
@@ -1169,6 +1197,7 @@ bool SpfUe54ClassVTableHooker::HookUFunctionExec(void* ufunc, bool force_native_
     entry.kind = kind;
     entry.orig_flags = ReadField<uint32_t>(ufunc, prof.ufunc_flags);
     entry.orig_func = ReadField<UeNativeFuncPtr>(ufunc, prof.ufunc_native_ptr);
+    entry.trampoline_fn = kTrampolines[cur_n];
     if (force_native_flag && (entry.orig_flags & 0x00000400u) == 0) {
         auto* flags_ptr = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(ufunc) + prof.ufunc_flags);
         *flags_ptr = entry.orig_flags | 0x00000400u; // FUNC_Native so Blueprint VM dispatches directly to UFunction::Func!
@@ -1177,6 +1206,7 @@ bool SpfUe54ClassVTableHooker::HookUFunctionExec(void* ufunc, bool force_native_
 
     // Publish slot metadata BEFORE swapping UFunction::Func pointer so concurrent callers always see valid entry!
     ufunc_slots_[cur_n] = entry;
+    g_retained_ufunc_origs[cur_n].store(entry.orig_func, std::memory_order_release);
     ufunc_hooked_count_.store(cur_n + 1, std::memory_order_release);
     auto* func_slot = reinterpret_cast<void* volatile*>(static_cast<uint8_t*>(ufunc) + prof.ufunc_native_ptr);
     InterlockedExchangePointer(func_slot, reinterpret_cast<void*>(kTrampolines[cur_n]));
@@ -1191,17 +1221,23 @@ void SpfUe54ClassVTableHooker::UnhookUFunctionExecByKind(UFuncHookKind kind) {
     for (size_t i = 0; i < un; ++i) {
         auto& us = ufunc_slots_[i];
         if (us.ufunc && us.kind == kind) {
-            if (us.orig_func) {
+            bool restored_slot = false;
+            if (us.orig_func && us.trampoline_fn) {
                 auto* func_slot = reinterpret_cast<void* volatile*>(
                     static_cast<uint8_t*>(us.ufunc) + prof.ufunc_native_ptr);
-                InterlockedExchangePointer(func_slot, reinterpret_cast<void*>(us.orig_func));
+                // Only swap back when SPF's trampoline is still top-most (preserves UE4SS/sibling plugin chains!).
+                restored_slot = (InterlockedCompareExchangePointer(
+                                     func_slot,
+                                     reinterpret_cast<void*>(us.orig_func),
+                                     reinterpret_cast<void*>(us.trampoline_fn)) ==
+                                 reinterpret_cast<void*>(us.trampoline_fn));
             }
-            if (us.modified_flags) {
+            if (restored_slot && us.modified_flags) {
                 auto* flags_ptr = reinterpret_cast<uint32_t*>(
                     static_cast<uint8_t*>(us.ufunc) + prof.ufunc_flags);
                 *flags_ptr = us.orig_flags;
             }
-            us.ufunc = nullptr; // Keep orig_func intact so any in-flight caller forwards safely!
+            us.ufunc = nullptr; // Keep orig_func intact so any in-flight or chained caller forwards safely!
             ++retired;
         }
     }
@@ -1437,7 +1473,12 @@ uintptr_t __fastcall SpfUe54ClassVTableHooker::DetourShowMaterialSection(
     uintptr_t raw_b_show,
     uintptr_t raw_lod_index) {
     SpfUe54ClassVTableHooker* self = g_active_vtable_hooker.load(std::memory_order_acquire);
-    if (!self) return 0;
+    if (!self) {
+        if (auto orig = g_retained_show_section_orig.load(std::memory_order_acquire)) {
+            return orig(comp, raw_material_id, raw_section_index, raw_b_show, raw_lod_index);
+        }
+        return 0;
+    }
     ScopedInFlightHook hook_guard(self->in_flight_hooks_);
     const auto orig_fn = self->orig_native_show_section_.load(std::memory_order_acquire);
     if (!orig_fn) return 0;
@@ -1542,7 +1583,12 @@ uintptr_t __fastcall SpfUe54ClassVTableHooker::DetourShowAllMaterialSections(
     void* comp,
     uintptr_t raw_lod_index) {
     SpfUe54ClassVTableHooker* self = g_active_vtable_hooker.load(std::memory_order_acquire);
-    if (!self) return 0;
+    if (!self) {
+        if (auto orig = g_retained_show_all_orig.load(std::memory_order_acquire)) {
+            return orig(comp, raw_lod_index);
+        }
+        return 0;
+    }
     ScopedInFlightHook hook_guard(self->in_flight_hooks_);
     const auto orig_fn = self->orig_native_show_all_.load(std::memory_order_acquire);
     if (!orig_fn) return 0;
@@ -1674,6 +1720,7 @@ bool SpfUe54ClassVTableHooker::TryLateCalibrateNativeShowHooks(
                         &tramp, &err)) {
                     const auto orig_ptr = reinterpret_cast<ShowMaterialSectionCppFn>(tramp);
                     orig_native_show_section_.store(orig_ptr, std::memory_order_release);
+                    g_retained_show_section_orig.store(orig_ptr, std::memory_order_release);
 
                     // Side-effect-free live round-trip self-verification on sk_cdo (GetSkinnedAsset()==nullptr -> pure no-op in UE 5.4!)
                     void* probe_comp = sk_cdo;
@@ -1767,7 +1814,9 @@ bool SpfUe54ClassVTableHooker::TryLateCalibrateNativeShowHooks(
                         reinterpret_cast<void*>(resolved.callee_addr),
                         reinterpret_cast<void*>(&DetourShowAllMaterialSections),
                         &tramp, &err)) {
-                    orig_native_show_all_.store(reinterpret_cast<ShowAllMaterialSectionsCppFn>(tramp), std::memory_order_release);
+                    const auto orig_all_ptr = reinterpret_cast<ShowAllMaterialSectionsCppFn>(tramp);
+                    orig_native_show_all_.store(orig_all_ptr, std::memory_order_release);
+                    g_retained_show_all_orig.store(orig_all_ptr, std::memory_order_release);
 
                     // Side-effect-free live round-trip self-verification on sk_cdo (LODInfo empty -> pure no-op!)
                     alignas(16) uint8_t params[32]{};
@@ -2028,20 +2077,35 @@ bool SpfUe54ClassVTableHooker::EnsureBflSpfApiHooked(SpfUe54LiveBridge& bridge) 
     return newly_hooked > 0;
 }
 
+SpfUe54ClassVTableHooker::~SpfUe54ClassVTableHooker() {
+    UninstallAll();
+    // Never leave g_active_vtable_hooker dangling to a destroyed instance; any retained downstream hooks
+    // continue forwarding via the static lock-free passthrough tables!
+    SpfUe54ClassVTableHooker* exp = this;
+    g_active_vtable_hooker.compare_exchange_strong(exp, nullptr, std::memory_order_acq_rel);
+}
+
 void SpfUe54ClassVTableHooker::UninstallAll() {
     // 1) Signal detaching & unpatch ALL live entrypoints under patch_mu_ FIRST while trampolines stay valid!
     //    Caller MUST NOT hold runtime_mutex_ here so in-flight GameThread hooks finish cleanly without AB-BA stall.
+    //    Multi-plugin safety: only overwrite a vtable / UFunction::Func / inline prologue slot when SPF is still
+    //    the top-most hook; if a sibling plugin (EFF/UE4SS) chained on top of SPF, keep our entry as a pure
+    //    passthrough so their hook chain is never orphaned or crashed!
     size_t un = 0;
     size_t ln = 0;
     size_t n = 0;
+    bool sec_unpatched = true;
+    bool all_unpatched = true;
+    bool any_retained_by_other_plugin = false;
     {
         std::lock_guard<std::mutex> plk(patch_mu_);
         detaching_.store(true, std::memory_order_release);
         has_full_lifecycle_hooks_.store(false, std::memory_order_release);
         native_show_section_verified_.store(false, std::memory_order_release);
         native_show_all_verified_.store(false, std::memory_order_release);
-        native_show_section_detour_.UnpatchTarget();
-        native_show_all_detour_.UnpatchTarget();
+        sec_unpatched = native_show_section_detour_.UnpatchTarget();
+        all_unpatched = native_show_all_detour_.UnpatchTarget();
+        if (!sec_unpatched || !all_unpatched) any_retained_by_other_plugin = true;
         native_show_section_failed_ = false;
         native_show_all_failed_ = false;
         if (bridge_) {
@@ -2059,41 +2123,73 @@ void SpfUe54ClassVTableHooker::UninstallAll() {
                 const bool alive = !bridge_ || us.ufunc_weak.object_index < 0 ||
                                    (bridge_->Reflection().ResolveWeak(us.ufunc_weak) == us.ufunc);
                 if (alive) {
+                    bool restored_slot = true;
                     ue54_internal::InvokeWithSeh([&]() {
-                        if (us.orig_func) {
-                            auto* func_slot = reinterpret_cast<void* volatile*>(static_cast<uint8_t*>(us.ufunc) + ufunc_native_off);
-                            InterlockedExchangePointer(func_slot, reinterpret_cast<void*>(us.orig_func));
+                        if (us.orig_func && us.trampoline_fn) {
+                            auto* func_slot = reinterpret_cast<void* volatile*>(
+                                static_cast<uint8_t*>(us.ufunc) + ufunc_native_off);
+                            restored_slot = (InterlockedCompareExchangePointer(
+                                                 func_slot,
+                                                 reinterpret_cast<void*>(us.orig_func),
+                                                 reinterpret_cast<void*>(us.trampoline_fn)) ==
+                                             reinterpret_cast<void*>(us.trampoline_fn));
                         }
-                        if (us.modified_flags) {
+                        if (restored_slot && us.modified_flags) {
                             auto* flags_ptr = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(us.ufunc) + ufunc_flags_off);
                             *flags_ptr = us.orig_flags;
                         }
                     });
+                    if (!restored_slot) {
+                        any_retained_by_other_plugin = true;
+                    }
                 }
+                us.ufunc = nullptr;
             }
         }
+        auto safe_unpatch_vtable_slot = [&](void** vt, size_t idx, void* expected_hook, void* orig_fn) -> bool {
+            if (!vt || idx == UINT32_MAX || !orig_fn) return true;
+            if (!IsReadable(&vt[idx], sizeof(void*))) return true;
+            if (vt[idx] == expected_hook) {
+                PatchSlot(vt, idx, orig_fn, nullptr);
+                return true;
+            }
+            if (vt[idx] != orig_fn) {
+                // Another plugin chained on top of SPF's vtable hook — preserve their chain!
+                any_retained_by_other_plugin = true;
+                return false;
+            }
+            return true;
+        };
         ln = lifecycle_hooked_count_.load(std::memory_order_acquire);
         for (size_t i = 0; i < ln; ++i) {
             auto& ls = lifecycle_slots_[i];
             if (ls.vtable) {
-                if (ls.orig_on_register && ls.on_register_idx != UINT32_MAX) {
-                    PatchSlot(ls.vtable, ls.on_register_idx, reinterpret_cast<void*>(ls.orig_on_register), nullptr);
-                }
-                if (ls.orig_on_unregister && ls.on_unregister_idx != UINT32_MAX) {
-                    PatchSlot(ls.vtable, ls.on_unregister_idx, reinterpret_cast<void*>(ls.orig_on_unregister), nullptr);
-                }
-                if (ls.orig_set_skinned && ls.set_skinned_idx != UINT32_MAX) {
-                    PatchSlot(ls.vtable, ls.set_skinned_idx, reinterpret_cast<void*>(ls.orig_set_skinned), nullptr);
-                }
-                if (ls.orig_set_skeletal && ls.set_skeletal_idx != UINT32_MAX) {
-                    PatchSlot(ls.vtable, ls.set_skeletal_idx, reinterpret_cast<void*>(ls.orig_set_skeletal), nullptr);
-                }
+                safe_unpatch_vtable_slot(
+                    ls.vtable, ls.on_register_idx,
+                    reinterpret_cast<void*>(&HookedOnRegister),
+                    reinterpret_cast<void*>(ls.orig_on_register));
+                safe_unpatch_vtable_slot(
+                    ls.vtable, ls.on_unregister_idx,
+                    reinterpret_cast<void*>(&HookedOnUnregister),
+                    reinterpret_cast<void*>(ls.orig_on_unregister));
+                safe_unpatch_vtable_slot(
+                    ls.vtable, ls.set_skinned_idx,
+                    reinterpret_cast<void*>(&HookedSetSkinnedAssetAndUpdate),
+                    reinterpret_cast<void*>(ls.orig_set_skinned));
+                safe_unpatch_vtable_slot(
+                    ls.vtable, ls.set_skeletal_idx,
+                    reinterpret_cast<void*>(&HookedSetSkeletalMesh),
+                    reinterpret_cast<void*>(ls.orig_set_skeletal));
             }
         }
         n = hooked_count_.load(std::memory_order_acquire);
         for (size_t i = 0; i < n; ++i) {
             if (!slots_[i].retired && slots_[i].vtable && slots_[i].original_pe) {
-                PatchSlot(slots_[i].vtable, slots_[i].index, reinterpret_cast<void*>(slots_[i].original_pe), nullptr);
+                const bool unpatched = safe_unpatch_vtable_slot(
+                    slots_[i].vtable, slots_[i].index,
+                    reinterpret_cast<void*>(&HookedClassProcessEvent),
+                    reinterpret_cast<void*>(slots_[i].original_pe));
+                slots_[i].chained_by_downstream = !unpatched;
                 slots_[i].retired = true;
             }
         }
@@ -2105,15 +2201,22 @@ void SpfUe54ClassVTableHooker::UninstallAll() {
     }
     const bool drained = (in_flight_hooks_.load(std::memory_order_acquire) == 0);
 
-    // 3) Free trampoline slabs & clear slot tables ONLY when completely drained (prevents trampoline UAF!).
-    if (drained) {
+    // 3) Free trampoline slabs & clear slot tables ONLY when drained AND no downstream plugin sits on our hooks!
+    if (drained && !any_retained_by_other_plugin) {
         Sleep(10); // Post-unpatch grace period so any thread exiting relay/trampoline finishes cleanly.
         orig_native_show_section_.store(nullptr, std::memory_order_release);
         orig_native_show_all_.store(nullptr, std::memory_order_release);
+        g_retained_show_section_orig.store(nullptr, std::memory_order_release);
+        g_retained_show_all_orig.store(nullptr, std::memory_order_release);
         native_show_section_detour_.ReleaseTrampoline();
         native_show_all_detour_.ReleaseTrampoline();
         ufunc_hooked_count_.store(0, std::memory_order_release);
-        for (size_t i = 0; i < un; ++i) ufunc_slots_[i] = {};
+        for (size_t i = 0; i < un; ++i) {
+            ufunc_slots_[i] = {};
+            if (i < g_retained_ufunc_origs.size()) {
+                g_retained_ufunc_origs[i].store(nullptr, std::memory_order_release);
+            }
+        }
         lifecycle_hooked_count_.store(0, std::memory_order_release);
         for (size_t i = 0; i < ln; ++i) lifecycle_slots_[i] = {};
         hooked_count_.store(0, std::memory_order_release);
@@ -2123,13 +2226,25 @@ void SpfUe54ClassVTableHooker::UninstallAll() {
         bridge_ = nullptr;
         ctx_ = nullptr;
     } else {
-        // Abandon trampoline ownership so ~X64Detour() NEVER calls VirtualFree on active executable code!
-        native_show_section_detour_.DetachAndLeak();
-        native_show_all_detour_.DetachAndLeak();
+        // Keep detaching_=true and preserve retained orig pointers + trampolines as transparent passthroughs
+        // so sibling plugins (EFF/UE4SS) chained above SPF never crash or lose UE calls!
+        if (!drained || !sec_unpatched) {
+            native_show_section_detour_.DetachAndLeak();
+        } else {
+            orig_native_show_section_.store(nullptr, std::memory_order_release);
+            native_show_section_detour_.ReleaseTrampoline();
+        }
+        if (!drained || !all_unpatched) {
+            native_show_all_detour_.DetachAndLeak();
+        } else {
+            orig_native_show_all_.store(nullptr, std::memory_order_release);
+            native_show_all_detour_.ReleaseTrampoline();
+        }
         SpfLogger::Instance().Log(
-            LogLevel::Warn, "UE54",
-            "UninstallAll: %u hook(s) still in flight after 200ms drain; leaked trampolines safely",
-            in_flight_hooks_.load(std::memory_order_acquire));
+            LogLevel::Info, "UE54",
+            "UninstallAll preserved hook passthrough chain (in_flight=%u downstream_plugin_chained=%d)",
+            in_flight_hooks_.load(std::memory_order_acquire),
+            any_retained_by_other_plugin ? 1 : 0);
     }
     active_cdos_ = {};
     last_late_calib_ms_ = 0;

@@ -13,10 +13,68 @@ namespace {
 std::atomic<SpfWin32InputHook*> g_active_input_hook{nullptr};
 // Global in-flight counter protecting host/self dereference ONLY (never held across CallWindowProcW!).
 std::atomic<uint32_t> g_in_flight_host_access{0};
-// Preserved across Detach() when another overlay (ReShade/Steam/RTSS/Discord) subclassed on top of SPF:
-// ensures SubclassWndProc ALWAYS forwards to UE's real WndProc AND prevents recursive re-subclassing on re-attach!
-std::atomic<WNDPROC> g_passthrough_orig_wndproc{nullptr};
-std::atomic<HWND> g_chained_hwnd{nullptr};
+// Per-HWND passthrough table preserved across Detach() / window recreations when another overlay
+// (EFF / ReShade / Steam / RTSS / Discord / UE4SS) subclassed on top of SPF:
+// ensures SubclassWndProc ALWAYS forwards to the exact original WndProc for each HWND and NEVER recurses!
+struct ChainedWndProcSlot {
+    std::atomic<HWND> hwnd{nullptr};
+    std::atomic<WNDPROC> orig{nullptr};
+};
+constexpr size_t kMaxChainedWndProcs = 8;
+std::array<ChainedWndProcSlot, kMaxChainedWndProcs> g_chained_wndprocs{};
+
+WNDPROC LookupChainedOrigWndProc(HWND hwnd) noexcept {
+    if (!hwnd) return nullptr;
+    for (const auto& slot : g_chained_wndprocs) {
+        if (slot.hwnd.load(std::memory_order_acquire) == hwnd) {
+            return slot.orig.load(std::memory_order_acquire);
+        }
+    }
+    return nullptr;
+}
+
+void RememberChainedOrigWndProc(HWND hwnd, WNDPROC orig) noexcept {
+    if (!hwnd || !orig) return;
+    for (auto& slot : g_chained_wndprocs) {
+        if (slot.hwnd.load(std::memory_order_acquire) == hwnd) {
+            slot.orig.store(orig, std::memory_order_release);
+            return;
+        }
+    }
+    for (auto& slot : g_chained_wndprocs) {
+        HWND cur = slot.hwnd.load(std::memory_order_acquire);
+        if (cur == nullptr || !IsWindow(cur)) {
+            if (slot.hwnd.compare_exchange_strong(cur, hwnd, std::memory_order_acq_rel)) {
+                slot.orig.store(orig, std::memory_order_release);
+                return;
+            }
+        }
+    }
+    // Table full (extreme window-churn edge case): overwrite slot 0 safely.
+    g_chained_wndprocs[0].orig.store(orig, std::memory_order_release);
+    g_chained_wndprocs[0].hwnd.store(hwnd, std::memory_order_release);
+}
+
+void ForgetChainedOrigWndProc(HWND hwnd) noexcept {
+    if (!hwnd) return;
+    for (auto& slot : g_chained_wndprocs) {
+        HWND expected = hwnd;
+        if (slot.hwnd.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+            slot.orig.store(nullptr, std::memory_order_release);
+        }
+    }
+}
+
+std::string QueryWindowClassUtf8(HWND hwnd) {
+    wchar_t wcls[128]{};
+    const int n = GetClassNameW(hwnd, wcls, 128);
+    if (n <= 0) return "(unknown)";
+    const int need = WideCharToMultiByte(CP_UTF8, 0, wcls, n, nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return "(unknown)";
+    std::string out(static_cast<size_t>(need), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wcls, n, out.data(), need, nullptr, nullptr);
+    return out;
+}
 
 } // namespace
 
@@ -31,7 +89,8 @@ uint8_t SpfWin32InputHook::QueryCurrentModifiers() {
 bool SpfWin32InputHook::AttachToWindow(HWND hwnd, SpfRuntimeHost* host) {
     if (!hwnd || !host || !IsWindow(hwnd)) return false;
     if (hwnd_.load(std::memory_order_acquire) == hwnd &&
-        orig_wndproc_.load(std::memory_order_acquire) != nullptr) {
+        orig_wndproc_.load(std::memory_order_acquire) != nullptr &&
+        !window_destroyed_.load(std::memory_order_acquire)) {
         return true;
     }
     Detach();
@@ -40,6 +99,7 @@ bool SpfWin32InputHook::AttachToWindow(HWND hwnd, SpfRuntimeHost* host) {
     hwnd_.store(hwnd, std::memory_order_release);
     game_thread_id_.store(GetWindowThreadProcessId(hwnd, nullptr), std::memory_order_release);
     detaching_.store(false, std::memory_order_release);
+    window_destroyed_.store(false, std::memory_order_release);
     pump_posted_.store(false, std::memory_order_release);
     in_game_tick_.store(false, std::memory_order_release);
     pointer_capture_mask_.store(0u, std::memory_order_release);
@@ -55,14 +115,15 @@ bool SpfWin32InputHook::AttachToWindow(HWND hwnd, SpfRuntimeHost* host) {
     last_qpc_ = static_cast<uint64_t>(now.QuadPart);
     last_tick_qpc_.store(0u, std::memory_order_release);
 
-    // If SubclassWndProc is already chained on this HWND (e.g. a downstream overlay prevented removal
-    // during an earlier Detach()), reuse the existing slot WITHOUT calling SetWindowLongPtrW again
-    // (avoids recursive SubclassWndProc -> SubclassWndProc stack overflow!).
-    const HWND prev_chained = g_chained_hwnd.load(std::memory_order_acquire);
-    const WNDPROC saved_orig = g_passthrough_orig_wndproc.load(std::memory_order_acquire);
-    if (prev_chained == hwnd && saved_orig != nullptr && saved_orig != &SpfWin32InputHook::SubclassWndProc) {
+    // If SubclassWndProc is already chained on this HWND (e.g. a downstream overlay like EFF/ReShade/Steam
+    // prevented removal during an earlier Detach()), reuse the existing slot WITHOUT calling SetWindowLongPtrW
+    // again (avoids recursive SubclassWndProc -> PluginWndProc -> SubclassWndProc stack overflow!).
+    bool reused_chain = false;
+    const WNDPROC saved_orig = LookupChainedOrigWndProc(hwnd);
+    if (saved_orig != nullptr && saved_orig != &SpfWin32InputHook::SubclassWndProc) {
         orig_wndproc_.store(saved_orig, std::memory_order_release);
         g_active_input_hook.store(this, std::memory_order_release);
+        reused_chain = true;
     } else {
         g_active_input_hook.store(this, std::memory_order_release);
 
@@ -72,27 +133,36 @@ bool SpfWin32InputHook::AttachToWindow(HWND hwnd, SpfRuntimeHost* host) {
             if (prev_proc == &SpfWin32InputHook::SubclassWndProc && saved_orig != nullptr &&
                 saved_orig != &SpfWin32InputHook::SubclassWndProc) {
                 orig_wndproc_.store(saved_orig, std::memory_order_release);
-                g_chained_hwnd.store(hwnd, std::memory_order_release);
+                RememberChainedOrigWndProc(hwnd, saved_orig);
+                reused_chain = true;
             } else {
                 SpfWin32InputHook* exp = this;
                 g_active_input_hook.compare_exchange_strong(exp, nullptr, std::memory_order_acq_rel);
                 hwnd_.store(nullptr, std::memory_order_release);
                 host_.store(nullptr, std::memory_order_release);
+                SpfLogger::Instance().Log(
+                    LogLevel::Warn, "INPUT",
+                    "SetWindowLongPtrW(GWLP_WNDPROC) failed on HWND=0x%p (win32=%lu)", hwnd, GetLastError());
                 return false;
             }
         } else {
             orig_wndproc_.store(prev_proc, std::memory_order_release);
-            g_passthrough_orig_wndproc.store(prev_proc, std::memory_order_release);
-            g_chained_hwnd.store(hwnd, std::memory_order_release);
+            RememberChainedOrigWndProc(hwnd, prev_proc);
         }
     }
 
     const HWND fg = GetForegroundWindow();
     const bool focused = (fg == hwnd) || (fg != nullptr && GetAncestor(fg, GA_ROOT) == hwnd);
     host->InputRouter().SetWindowFocused(focused);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    const std::string cls_utf8 = QueryWindowClassUtf8(hwnd);
     SpfLogger::Instance().Log(
         LogLevel::Info, "INPUT",
-        "Attached WndProc hook + GameThread pump to HWND=0x%p (focused=%d)", hwnd, focused ? 1 : 0);
+        "Attached WndProc hook + GameThread pump to HWND=0x%p class=%s size=%ldx%ld topmost=%d focused=%d reused_chain=%d",
+        hwnd, cls_utf8.c_str(), rc.right - rc.left, rc.bottom - rc.top,
+        (ex & WS_EX_TOPMOST) ? 1 : 0, focused ? 1 : 0, reused_chain ? 1 : 0);
     RequestGameThreadPump();
     return true;
 }
@@ -100,12 +170,20 @@ bool SpfWin32InputHook::AttachToWindow(HWND hwnd, SpfRuntimeHost* host) {
 void SpfWin32InputHook::RequestGameThreadPump() {
     HWND hwnd = hwnd_.load(std::memory_order_acquire);
     if (!hwnd || !orig_wndproc_.load(std::memory_order_acquire) ||
-        detaching_.load(std::memory_order_acquire)) {
+        detaching_.load(std::memory_order_acquire) ||
+        window_destroyed_.load(std::memory_order_acquire)) {
         return;
     }
     if (!pump_posted_.exchange(true, std::memory_order_acq_rel)) {
         if (!PostMessageW(hwnd, kWmSpfGameThreadPump, 0, 0)) {
+            const DWORD err = GetLastError();
             pump_posted_.store(false, std::memory_order_release);
+            if (err == ERROR_INVALID_WINDOW_HANDLE || !IsWindow(hwnd)) {
+                window_destroyed_.store(true, std::memory_order_release);
+                if (SpfRuntimeHost* h = host_.load(std::memory_order_acquire)) {
+                    h->WakeWorker();
+                }
+            }
         }
     }
 }
@@ -149,14 +227,15 @@ void SpfWin32InputHook::Detach() {
     g_active_input_hook.compare_exchange_strong(exp, nullptr, std::memory_order_acq_rel);
     if (IsWindow(hwnd)) {
         // Only restore GWLP_WNDPROC if we are still the top-most subclasser; otherwise leave chain intact
-        // so downstream overlays/plugins (ReShade/Steam/RTSS/Discord) are not orphaned — SubclassWndProc
-        // continues forwarding transparently via g_passthrough_orig_wndproc!
+        // so downstream overlays/plugins (EFF/ReShade/Steam/RTSS/Discord/UE4SS) are not orphaned — SubclassWndProc
+        // continues forwarding transparently via the per-HWND passthrough table!
         const LONG_PTR cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if (cur_proc == reinterpret_cast<LONG_PTR>(&SubclassWndProc)) {
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
-            HWND ch_exp = hwnd;
-            g_chained_hwnd.compare_exchange_strong(ch_exp, nullptr, std::memory_order_acq_rel);
+            ForgetChainedOrigWndProc(hwnd);
         }
+    } else {
+        ForgetChainedOrigWndProc(hwnd);
     }
     // Wait for any in-flight host accesses (never held across CallWindowProcW, so cannot deadlock on modal loops).
     for (int i = 0; i < 400 && (g_in_flight_host_access.load(std::memory_order_acquire) > 0 ||
@@ -169,7 +248,7 @@ void SpfWin32InputHook::Detach() {
 }
 
 LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    WNDPROC orig = g_passthrough_orig_wndproc.load(std::memory_order_acquire);
+    WNDPROC orig = LookupChainedOrigWndProc(hwnd);
     struct GlobalAccessGuard {
         bool active = false;
         void Enter() noexcept {
@@ -187,15 +266,28 @@ LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM 
     global_guard.Enter();
 
     SpfWin32InputHook* self = g_active_input_hook.load(std::memory_order_acquire);
-    if (self) {
+    if (self && self->hwnd_.load(std::memory_order_acquire) == hwnd) {
         WNDPROC self_orig = self->orig_wndproc_.load(std::memory_order_acquire);
         if (self_orig && self_orig != &SubclassWndProc) orig = self_orig;
+    }
+    if (msg == WM_NCDESTROY) {
+        ForgetChainedOrigWndProc(hwnd);
+        if (self && self->hwnd_.load(std::memory_order_acquire) == hwnd) {
+            self->window_destroyed_.store(true, std::memory_order_release);
+            if (SpfRuntimeHost* h = self->host_.load(std::memory_order_acquire)) {
+                h->WakeWorker();
+            }
+        }
+        global_guard.Leave();
+        if (!orig || orig == &SubclassWndProc) return DefWindowProcW(hwnd, msg, wp, lp);
+        return CallWindowProcW(orig, hwnd, msg, wp, lp);
     }
     if (!orig || orig == &SubclassWndProc) {
         global_guard.Leave();
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    if (!self || self->detaching_.load(std::memory_order_acquire)) {
+    if (!self || self->hwnd_.load(std::memory_order_acquire) != hwnd ||
+        self->detaching_.load(std::memory_order_acquire)) {
         global_guard.Leave();
         return CallWindowProcW(orig, hwnd, msg, wp, lp);
     }
@@ -440,6 +532,10 @@ LRESULT CALLBACK SpfWin32InputHook::SubclassWndProc(HWND hwnd, UINT msg, WPARAM 
                         (vk == VK_ESCAPE &&
                          (host.Panel().IsOpen() || host.UiOrchestrator().IsShellOpen()) &&
                          !host.InputRouter().IsTextInputActive());
+                    if (swallow_global) {
+                        // Authorize our dedicated UI thread (SpfOverlayWindow) to call SetForegroundWindow cleanly!
+                        AllowSetForegroundWindow(GetCurrentProcessId());
+                    }
                     if (swallow_global || swallow_esc) {
                         self->swallowed_vk_down_[vk].store(1u, std::memory_order_release);
                         return 0;

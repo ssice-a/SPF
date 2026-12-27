@@ -685,6 +685,16 @@ bool X64Detour::Install(void* target, void* detour, void** out_trampoline, std::
             FreeNearTrampolineSlot(block);
             return fail("Prologue exceeded 28 bytes");
         }
+        // Coexist cleanly with plugins (PolyHook/MinHook/UE4SS/EFF) that already installed a 14-byte
+        // absolute jump `FF 25 00 00 00 00 <abs64>` at target: preserve the full 14-byte stub verbatim
+        // in our trampoline so chaining works even if our patch also uses 14 bytes!
+        if (src_pos + 14u <= sizeof(orig_bytes_) &&
+            tgt[src_pos] == 0xFF && tgt[src_pos + 1] == 0x25 && ReadI32Le(tgt + src_pos + 2) == 0) {
+            std::memcpy(tramp + tramp_pos, tgt + src_pos, 14u);
+            tramp_pos += 14u;
+            src_pos += 14u;
+            break;
+        }
         const uintptr_t src_rip = reinterpret_cast<uintptr_t>(tgt + src_pos);
         const X64InsnInfo ins = DecodeX64Insn(tgt + src_pos, 32u - src_pos, src_rip);
         if (ins.length == 0 || src_pos + ins.length > sizeof(orig_bytes_)) {
@@ -805,6 +815,8 @@ bool X64Detour::Install(void* target, void* detour, void** out_trampoline, std::
                 static_cast<int64_t>(reinterpret_cast<uintptr_t>(tgt) + 5u));
             WriteI32Le(patch + 1, rel);
             for (size_t i = 5; i < src_pos && i < 8u; ++i) patch[i] = 0x90;
+            std::memcpy(patched_bytes_, patch, 5u);
+            patched_len_ = 5u;
             uint64_t new_q = 0;
             std::memcpy(&new_q, patch, sizeof(new_q));
             InterlockedExchange64(reinterpret_cast<volatile LONG64*>(tgt), static_cast<LONG64>(new_q));
@@ -814,6 +826,8 @@ bool X64Detour::Install(void* target, void* detour, void** out_trampoline, std::
             WriteI32Le(tgt + 2, 0);
             WriteU64Le(tgt + 6, reinterpret_cast<uintptr_t>(detour));
             for (size_t i = 14; i < src_pos; ++i) tgt[i] = 0x90;
+            std::memcpy(patched_bytes_, tgt, 14u);
+            patched_len_ = 14u;
         }
         FlushInstructionCache(GetCurrentProcess(), tgt, prot_len);
     }
@@ -833,33 +847,43 @@ bool X64Detour::Install(void* target, void* detour, void** out_trampoline, std::
 #endif
 }
 
-void X64Detour::UnpatchTarget() {
-    if (!patched_) return;
+bool X64Detour::UnpatchTarget() {
+    if (!patched_) return true;
+    bool restored = true;
 #ifdef _WIN32
     if (target_ && stolen_len_ > 0) {
-        const size_t prot_len = used_near_jmp_ ? 8u : stolen_len_;
-        DWORD old_prot = 0;
-        if (VirtualProtect(target_, prot_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
-            {
-                ScopedSiblingThreadFreeze freezer;
-                freezer.FreezeOutsideRange(
-                    reinterpret_cast<uintptr_t>(target_),
-                    reinterpret_cast<uintptr_t>(target_) + stolen_len_);
-                if (used_near_jmp_) {
-                    uint8_t cur[8]{};
-                    std::memcpy(cur, target_, 8u);
-                    const size_t restore_len = std::min<size_t>(stolen_len_, 8u);
-                    std::memcpy(cur, orig_bytes_, restore_len);
-                    uint64_t q = 0;
-                    std::memcpy(&q, cur, sizeof(q));
-                    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target_), static_cast<LONG64>(q));
-                } else {
-                    std::memcpy(target_, orig_bytes_, stolen_len_);
+        // Multi-plugin coexistence guard: if another plugin (UE4SS/EFF/MinHook/PolyHook) patched target_
+        // AFTER SPF, do NOT overwrite their hook bytes (keep our trampoline alive as a passthrough)!
+        if (patched_len_ > 0 && IsRangeCommittedAndReadable(static_cast<const uint8_t*>(target_), patched_len_) &&
+            std::memcmp(target_, patched_bytes_, patched_len_) != 0) {
+            restored = false;
+        } else {
+            const size_t prot_len = used_near_jmp_ ? 8u : stolen_len_;
+            DWORD old_prot = 0;
+            if (VirtualProtect(target_, prot_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+                {
+                    ScopedSiblingThreadFreeze freezer;
+                    freezer.FreezeOutsideRange(
+                        reinterpret_cast<uintptr_t>(target_),
+                        reinterpret_cast<uintptr_t>(target_) + stolen_len_);
+                    if (used_near_jmp_) {
+                        uint8_t cur[8]{};
+                        std::memcpy(cur, target_, 8u);
+                        const size_t restore_len = std::min<size_t>(stolen_len_, 8u);
+                        std::memcpy(cur, orig_bytes_, restore_len);
+                        uint64_t q = 0;
+                        std::memcpy(&q, cur, sizeof(q));
+                        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(target_), static_cast<LONG64>(q));
+                    } else {
+                        std::memcpy(target_, orig_bytes_, stolen_len_);
+                    }
+                    FlushInstructionCache(GetCurrentProcess(), target_, prot_len);
                 }
-                FlushInstructionCache(GetCurrentProcess(), target_, prot_len);
+                DWORD dummy = 0;
+                VirtualProtect(target_, prot_len, old_prot, &dummy);
+            } else {
+                restored = false;
             }
-            DWORD dummy = 0;
-            VirtualProtect(target_, prot_len, old_prot, &dummy);
         }
     }
 #endif
@@ -867,7 +891,9 @@ void X64Detour::UnpatchTarget() {
     installed_ = false;
     target_ = nullptr;
     stolen_len_ = 0;
+    patched_len_ = 0;
     used_near_jmp_ = false;
+    return restored;
 }
 
 void X64Detour::ReleaseTrampoline() {
@@ -887,13 +913,18 @@ void X64Detour::DetachAndLeak() {
     trampoline_ = nullptr;
     alloc_block_ = nullptr;
     stolen_len_ = 0;
+    patched_len_ = 0;
     used_near_jmp_ = false;
 }
 
 void X64Detour::Uninstall() {
     if (!installed_ && !patched_ && !alloc_block_) return;
     const bool had_patch = patched_;
-    UnpatchTarget();
+    const bool unpatched = UnpatchTarget();
+    if (!unpatched) {
+        DetachAndLeak();
+        return;
+    }
 #ifdef _WIN32
     if (had_patch && alloc_block_) {
         // Grace period so any thread currently exiting the relay/trampoline finishes before releasing slot.

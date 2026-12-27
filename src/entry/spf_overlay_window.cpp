@@ -35,6 +35,71 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr UINT_PTR kResizeRedrawTimerId = 0x5346;
+
+enum class FgRelation : uint8_t {
+    TransientNull = 0,
+    SelfOverlay = 1,
+    GameWindow = 2,
+    SameProcessOther = 3,
+    ExternalProcess = 4,
+};
+
+FgRelation ClassifyForegroundWindow(HWND overlay_hwnd, HWND game_hwnd) noexcept {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return FgRelation::TransientNull;
+    if (overlay_hwnd && fg == overlay_hwnd) return FgRelation::SelfOverlay;
+    if (game_hwnd && (fg == game_hwnd || GetAncestor(fg, GA_ROOT) == game_hwnd)) {
+        return FgRelation::GameWindow;
+    }
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg, &fg_pid);
+    if (fg_pid == GetCurrentProcessId()) {
+        return FgRelation::SameProcessOther;
+    }
+    return FgRelation::ExternalProcess;
+}
+
+bool IsWindowAboveInZOrder(HWND upper, HWND lower) noexcept {
+    if (!upper || !lower || upper == lower) return false;
+    HWND cur = GetWindow(lower, GW_HWNDPREV);
+    for (int step = 0; cur && step < 32; ++step) {
+        if (cur == upper) return true;
+        cur = GetWindow(cur, GW_HWNDPREV);
+    }
+    return false;
+}
+
+// Zero-DX12-hook Exclusive Fullscreen detector via official Shell32 SHQueryUserNotificationState.
+// Returns true ONLY when Windows reports QUNS_RUNNING_D3D_FULL_SCREEN (3).
+bool QueryIsExclusiveD3DFullscreen() noexcept {
+    using QueryStateFn = HRESULT(WINAPI*)(int* pquns);
+    static QueryStateFn s_fn = []() -> QueryStateFn {
+        HMODULE shell = GetModuleHandleW(L"shell32.dll");
+        if (!shell) shell = LoadLibraryW(L"shell32.dll");
+        if (!shell) return nullptr;
+        return reinterpret_cast<QueryStateFn>(GetProcAddress(shell, "SHQueryUserNotificationState"));
+    }();
+    if (!s_fn) return false;
+    int state = 0;
+    return SUCCEEDED(s_fn(&state)) && state == 3;
+}
+
+void LogUiErrorThrottled(const char* stage, unsigned long code, const char* extra = nullptr) {
+    static std::atomic<uint64_t> s_last_ms{0};
+    const uint64_t now = GetTickCount64();
+    uint64_t prev = s_last_ms.load(std::memory_order_relaxed);
+    if (now >= prev + 3000u && s_last_ms.compare_exchange_strong(prev, now)) {
+        if (extra && *extra) {
+            SpfLogger::Instance().Log(
+                LogLevel::Warn, "UI",
+                "Overlay %s failed (code=0x%08lX / %lu): %s", stage, code, code, extra);
+        } else {
+            SpfLogger::Instance().Log(
+                LogLevel::Warn, "UI",
+                "Overlay %s failed (code=0x%08lX / %lu)", stage, code, code);
+        }
+    }
+}
 constexpr int kShadowMarginPx = 16;
 constexpr int kMinClientWidth = 720 + kShadowMarginPx * 2;
 constexpr int kMinClientHeight = 440 + kShadowMarginPx * 2;
@@ -312,16 +377,31 @@ struct OverlayWindowImpl {
     void SyncTopmostWithForeground() {
         if (!hwnd || !shown) return;
         HWND game = game_hwnd_ref.load(std::memory_order_acquire);
-        HWND fg = GetForegroundWindow();
-        const bool is_game_or_overlay =
-            (fg == hwnd) ||
-            (game != nullptr && fg != nullptr && (fg == game || GetAncestor(fg, GA_ROOT) == game));
+        const FgRelation rel = ClassifyForegroundWindow(hwnd, game);
+        if (rel == FgRelation::TransientNull) {
+            // Never demote on transient fg==nullptr focus transitions!
+            return;
+        }
         const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         const bool cur_topmost = (ex & WS_EX_TOPMOST) != 0;
-        if (is_game_or_overlay && !cur_topmost) {
+        if (rel == FgRelation::ExternalProcess) {
+            // User Alt+Tabbed to another app (Chrome/Discord/Explorer): drop topmost cleanly.
+            if (cur_topmost) {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            return;
+        }
+        if (rel == FgRelation::SameProcessOther) {
+            // Another window inside the same game process is focused (e.g. EFF panel, UE4SS console, IME):
+            // NEVER demote SPF behind the game AND NEVER fight that sibling plugin for Z-order!
+            return;
+        }
+        // GameWindow or SelfOverlay: ensure topmost so SPF sits cleanly above the game.
+        const bool game_is_topmost =
+            (rel == FgRelation::GameWindow && game != nullptr && IsWindow(game) &&
+             (GetWindowLongPtrW(game, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+        if (!cur_topmost || (game_is_topmost && !IsWindowAboveInZOrder(hwnd, game))) {
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        } else if (!is_game_or_overlay && cur_topmost) {
-            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
@@ -331,18 +411,33 @@ struct OverlayWindowImpl {
         if (!hwnd) return;
         if (vis) {
             EnsureWindowOnScreen();
-            ClipCursor(nullptr);
             HWND game = game_hwnd_ref.load(std::memory_order_acquire);
-            HWND fg = GetForegroundWindow();
-            const bool game_is_fg = (game != nullptr && fg != nullptr &&
-                                     (fg == game || GetAncestor(fg, GA_ROOT) == game));
-            SetWindowPos(hwnd, game_is_fg ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            if (game_is_fg) {
+            const FgRelation rel = ClassifyForegroundWindow(hwnd, game);
+            if (rel == FgRelation::ExternalProcess) {
+                // Background / external-app foreground (e.g. user Alt+Tabbed away or automated test):
+                // show non-intrusively without stealing focus or covering external desktop apps.
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                // User is inside the game (or a sibling in-process plugin like EFF, or transient focus handoff):
+                // ALWAYS promote to top of the topmost band so a topmost Borderless game never buries SPF!
+                ClipCursor(nullptr);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 ShowWindow(hwnd, SW_SHOW);
                 SetForegroundWindow(hwnd);
-            } else {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                BringWindowToTop(hwnd);
+                if (QueryIsExclusiveD3DFullscreen()) {
+                    static std::atomic<uint64_t> s_last_fs_warn_ms{0};
+                    const uint64_t now_ms = GetTickCount64();
+                    uint64_t prev = s_last_fs_warn_ms.load(std::memory_order_relaxed);
+                    if (now_ms >= prev + 15000u && s_last_fs_warn_ms.compare_exchange_strong(prev, now_ms)) {
+                        SpfLogger::Instance().Log(
+                            LogLevel::Warn, "UI",
+                            "Game appears to be in Direct3D Exclusive Fullscreen (QUNS_RUNNING_D3D_FULL_SCREEN)! "
+                            "Windows hides layered overlay panels behind Exclusive Fullscreen — switch Display Mode to Borderless Windowed.");
+                    }
+                }
             }
         } else {
             // WM_EXITSIZEMOVE already saves geometry. Closing should not take the game lock.
@@ -378,19 +473,34 @@ struct OverlayWindowImpl {
 
         ComPtr<ID3D11Texture2D> next_rt;
         ComPtr<ID3D11RenderTargetView> next_rtv;
-        if (FAILED(device->CreateTexture2D(&desc, nullptr, &next_rt)) || !next_rt) return false;
-        if (FAILED(device->CreateRenderTargetView(next_rt.Get(), nullptr, &next_rtv)) || !next_rtv) return false;
+        HRESULT hr = device->CreateTexture2D(&desc, nullptr, &next_rt);
+        if (FAILED(hr) || !next_rt) {
+            LogUiErrorThrottled("CreateTexture2D(RT)", static_cast<unsigned long>(hr));
+            return false;
+        }
+        hr = device->CreateRenderTargetView(next_rt.Get(), nullptr, &next_rtv);
+        if (FAILED(hr) || !next_rtv) {
+            LogUiErrorThrottled("CreateRenderTargetView", static_cast<unsigned long>(hr));
+            return false;
+        }
 
         D3D11_TEXTURE2D_DESC st_desc = desc;
         st_desc.Usage = D3D11_USAGE_STAGING;
         st_desc.BindFlags = 0;
         st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         ComPtr<ID3D11Texture2D> next_staging;
-        if (FAILED(device->CreateTexture2D(&st_desc, nullptr, &next_staging)) || !next_staging) return false;
+        hr = device->CreateTexture2D(&st_desc, nullptr, &next_staging);
+        if (FAILED(hr) || !next_staging) {
+            LogUiErrorThrottled("CreateTexture2D(Staging)", static_cast<unsigned long>(hr));
+            return false;
+        }
 
         ReleaseDib();
         mem_dc = CreateCompatibleDC(nullptr);
-        if (!mem_dc) return false;
+        if (!mem_dc) {
+            LogUiErrorThrottled("CreateCompatibleDC", GetLastError());
+            return false;
+        }
 
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -403,6 +513,7 @@ struct OverlayWindowImpl {
         void* raw_bits = nullptr;
         dib_bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &raw_bits, nullptr, 0);
         if (!dib_bmp || !raw_bits) {
+            LogUiErrorThrottled("CreateDIBSection", GetLastError());
             ReleaseDib();
             return false;
         }
@@ -492,6 +603,7 @@ struct OverlayWindowImpl {
         wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
         wc.lpszClassName = L"SPF_ModHub_LayeredOverlay";
         if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            LogUiErrorThrottled("RegisterClassExW", GetLastError());
             return false;
         }
 
@@ -549,6 +661,7 @@ struct OverlayWindowImpl {
 
         win32_ready = ImGui_ImplWin32_Init(hwnd);
         if (!win32_ready) {
+            LogUiErrorThrottled("ImGui_ImplWin32_Init", GetLastError());
             Destroy();
             return false;
         }
@@ -558,44 +671,49 @@ struct OverlayWindowImpl {
             preferred == D3D_DRIVER_TYPE_WARP ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_WARP,
         };
         for (D3D_DRIVER_TYPE drv : drivers) {
+            const char* drv_name = (drv == D3D_DRIVER_TYPE_WARP) ? "WARP" : "HARDWARE";
             HRESULT hr = D3D11CreateDevice(
                 nullptr, drv, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context);
-            if (SUCCEEDED(hr) && device && context) {
-                if (ImGui_ImplDX11_Init(device.Get(), context.Get()) && ImGui_ImplDX11_CreateDeviceObjects()) {
-                    dx11_ready = true;
-                    if (!EnsureRenderSurface()) {
-                        ReleaseGraphics();
-                        continue;
-                    }
-                    driver_type = drv;
-                    uploader.SetDevice(device.Get());
-                    host.Resources().SetGpuUploader(&uploader);
-                    // Defer icon disk/DDS/WIC/D3D11 loads OFF runtime_mutex_ (only visible icons load on demand!)
-                    host.Resources().SetDeferredLoadMode(true);
-                    last_generation = host.Store().Generation();
-                    host.Panel().SetStandaloneWindowMode(true, static_cast<float>(kShadowMarginPx));
-                    // Kick the first ImGui font texture and D3D shaders before the first hotkey.
-                    // This small offscreen draw never publishes a panel frame or dispatches input.
-                    ImGui_ImplDX11_NewFrame();
-                    ImGui_ImplWin32_NewFrame();
-                    ImGui::NewFrame();
-                    ImGui::GetBackgroundDrawList()->AddText(ImVec2(0, 0), IM_COL32_WHITE, "MOD HUB 角色 快捷键 材质 设置");
-                    ImGui::Render();
-                    ID3D11RenderTargetView* warm_rt = rtv.Get();
-                    context->OMSetRenderTargets(1, &warm_rt, nullptr);
-                    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-                    context->OMSetRenderTargets(0, nullptr, nullptr);
-                    context->Flush();
-                    published_hwnd_ref.store(hwnd, std::memory_order_release);
-                    SpfLogger::Instance().Log(
-                        LogLevel::Info, "UI",
-                        "Layered ModHub window created in %llums (offscreen D3D11 driver=%s size=%ux%u, ZERO DX12 game hook)",
-                        static_cast<unsigned long long>(GetTickCount64() - create_t0),
-                        drv == D3D_DRIVER_TYPE_WARP ? "WARP" : "HARDWARE", width, height);
-                    return true;
-                }
+            if (FAILED(hr) || !device || !context) {
+                LogUiErrorThrottled("D3D11CreateDevice", static_cast<unsigned long>(hr), drv_name);
+                ReleaseGraphics();
+                continue;
             }
+            if (ImGui_ImplDX11_Init(device.Get(), context.Get()) && ImGui_ImplDX11_CreateDeviceObjects()) {
+                dx11_ready = true;
+                if (!EnsureRenderSurface()) {
+                    ReleaseGraphics();
+                    continue;
+                }
+                driver_type = drv;
+                uploader.SetDevice(device.Get());
+                host.Resources().SetGpuUploader(&uploader);
+                // Defer icon disk/DDS/WIC/D3D11 loads OFF runtime_mutex_ (only visible icons load on demand!)
+                host.Resources().SetDeferredLoadMode(true);
+                last_generation = host.Store().Generation();
+                host.Panel().SetStandaloneWindowMode(true, static_cast<float>(kShadowMarginPx));
+                // Kick the first ImGui font texture and D3D shaders before the first hotkey.
+                // This small offscreen draw never publishes a panel frame or dispatches input.
+                ImGui_ImplDX11_NewFrame();
+                ImGui_ImplWin32_NewFrame();
+                ImGui::NewFrame();
+                ImGui::GetBackgroundDrawList()->AddText(ImVec2(0, 0), IM_COL32_WHITE, "MOD HUB 角色 快捷键 材质 设置");
+                ImGui::Render();
+                ID3D11RenderTargetView* warm_rt = rtv.Get();
+                context->OMSetRenderTargets(1, &warm_rt, nullptr);
+                ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+                context->OMSetRenderTargets(0, nullptr, nullptr);
+                context->Flush();
+                published_hwnd_ref.store(hwnd, std::memory_order_release);
+                SpfLogger::Instance().Log(
+                    LogLevel::Info, "UI",
+                    "Layered ModHub window created in %llums (offscreen D3D11 driver=%s size=%ux%u, ZERO DX12 game hook)",
+                    static_cast<unsigned long long>(GetTickCount64() - create_t0),
+                    drv_name, width, height);
+                return true;
+            }
+            LogUiErrorThrottled("ImGui_ImplDX11_Init", 0, drv_name);
             ReleaseGraphics();
         }
 
@@ -664,7 +782,9 @@ struct OverlayWindowImpl {
                 context->OMSetRenderTargets(0, nullptr, nullptr);
                 context->CopyResource(staging_tex.Get(), rt_tex.Get());
                 D3D11_MAPPED_SUBRESOURCE mapped{};
-                if (FAILED(context->Map(staging_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+                const HRESULT map_hr = context->Map(staging_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+                if (FAILED(map_hr) || !mapped.pData) {
+                    LogUiErrorThrottled("Context::Map(Staging)", static_cast<unsigned long>(map_hr));
                     return false;
                 }
 
@@ -691,7 +811,14 @@ struct OverlayWindowImpl {
                 blend.BlendFlags = 0;
                 blend.SourceConstantAlpha = 255;
                 blend.AlphaFormat = AC_SRC_ALPHA;
-                if (!UpdateLayeredWindow(hwnd, nullptr, nullptr, &win_sz, mem_dc, &src_pt, 0, &blend, ULW_ALPHA)) return false;
+                if (!UpdateLayeredWindow(hwnd, nullptr, nullptr, &win_sz, mem_dc, &src_pt, 0, &blend, ULW_ALPHA)) {
+                    const DWORD ulw_err = GetLastError();
+                    char diag[128]{};
+                    std::snprintf(diag, sizeof(diag), "size=%ux%u ex=0x%llX", surface_w, surface_h,
+                                  static_cast<unsigned long long>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));
+                    LogUiErrorThrottled("UpdateLayeredWindow", ulw_err, diag);
+                    return false;
+                }
                 presented = true;
 
                 rendered_frames_ref.fetch_add(1, std::memory_order_relaxed);

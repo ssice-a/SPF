@@ -65,6 +65,11 @@ struct Ue54DiscoveredCdos {
 //      precision UFunction::Func entries, and on-demand BFL_SpfApi / custom UMG controls
 class SpfUe54ClassVTableHooker {
 public:
+    SpfUe54ClassVTableHooker() = default;
+    ~SpfUe54ClassVTableHooker();
+    SpfUe54ClassVTableHooker(const SpfUe54ClassVTableHooker&) = delete;
+    SpfUe54ClassVTableHooker& operator=(const SpfUe54ClassVTableHooker&) = delete;
+
     using MemoryReadableFn = bool (*)(const void* addr, size_t bytes);
     using VTablePatchFn = bool (*)(void** vtable, size_t index, void* replacement, void** out_orig);
 
@@ -281,6 +286,7 @@ private:
         UeProcessEventFn original_pe = nullptr;
         bool is_mesh_fallback = false;
         bool retired = false;
+        bool chained_by_downstream = false;
     };
 
     struct LifecycleVTableSlot {
@@ -312,6 +318,7 @@ private:
         void* ufunc = nullptr;
         UeWeakObjectHandle ufunc_weak{};
         UeNativeFuncPtr orig_func = nullptr;
+        UeNativeFuncPtr trampoline_fn = nullptr;
         uint32_t orig_flags = 0;
         bool modified_flags = false;
         UFuncHookKind kind = UFuncHookKind::GenericBpStep;

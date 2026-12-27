@@ -463,10 +463,23 @@ bool LoadGlobalConfig(const std::string& ini_path, GlobalConfig& out_cfg, std::s
         if (doc.sections.empty()) return false;
     }
     if (const auto* s = doc.FindSection("Hotkeys")) {
-        if (const auto* e = s->FindFirst("toggle_panel")) out_cfg.toggle_panel_key = ParseKeyBinding(e->value);
-        if (const auto* e = s->FindFirst("force_asi_panel")) out_cfg.force_asi_panel_key = ParseKeyBinding(e->value);
-        if (const auto* e = s->FindFirst("reload_controls")) out_cfg.reload_controls_key = ParseKeyBinding(e->value);
-        if (const auto* e = s->FindFirst("toggle_global_pause")) out_cfg.toggle_global_pause_key = ParseKeyBinding(e->value);
+        auto read_hotkey = [&](const char* key_name, KeyBindingSpec& dst, bool allow_unbind) {
+            const auto* e = s->FindFirst(key_name);
+            if (!e) return;
+            const std::string raw = TrimCopy(e->value);
+            if (EqualsIgnoreCase(raw, "none")) {
+                if (allow_unbind) dst = KeyBindingSpec{};
+                return;
+            }
+            const KeyBindingSpec parsed = ParseKeyBinding(raw);
+            if (parsed.IsBound()) {
+                dst = parsed;
+            }
+        };
+        read_hotkey("toggle_panel", out_cfg.toggle_panel_key, false);
+        read_hotkey("force_asi_panel", out_cfg.force_asi_panel_key, true);
+        read_hotkey("reload_controls", out_cfg.reload_controls_key, true);
+        read_hotkey("toggle_global_pause", out_cfg.toggle_global_pause_key, true);
         out_cfg.swallow_reload_key = s->GetBool("swallow_reload_key", out_cfg.swallow_reload_key);
         const std::string pol = ToLowerAscii(TrimCopy(s->GetString("hotkey_conflict_policy", out_cfg.hotkey_conflict_policy)));
         if (pol == "world_first" || pol == "all_active") out_cfg.hotkey_conflict_policy = pol;
